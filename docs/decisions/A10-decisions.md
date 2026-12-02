@@ -1,8 +1,8 @@
 # A10 — Registro de decisiones
 
-> **Estado: revisión 1 — especificación de A10 (antes de la implementación).** Decisiones aprobadas por el usuario en el encargo del 2026-12-02 (D-A10-01 a 05). Las elecciones técnicas (E-A10-nn) y las cuestiones abiertas (Q-A10-nn) se completan con la implementación.
+> **Estado: revisión 2 — A10 implementada; candidata `0.8.0rc1` preparada, no aceptada ni publicada.** Decisiones aprobadas por el usuario en el encargo del 2026-12-02 (D-A10-01 a 05); elecciones técnicas E-A10-01 a 08 (no son decisiones de producto) y cuestiones abiertas Q-A10-01 a 07.
 >
-> - **Documentos.** Alcance y matriz: [especificación de A10](../features/A10-distribucion-y-despliegue-independiente.md); evidencia (al implementarse): `docs/a10-implementation-report.md`.
+> - **Documentos.** Alcance y matriz: [especificación de A10](../features/A10-distribucion-y-despliegue-independiente.md); evidencia: [informe de A10](../a10-implementation-report.md); operación: [guía del operador](../operator-guide.md).
 
 Categorías (no mezclarlas): **decisiones aprobadas** (§2, solo las cambia el usuario) · **elecciones técnicas derivadas** (§3, no son decisiones de producto) · **cuestiones abiertas y pendientes** (§4).
 
@@ -11,6 +11,7 @@ Categorías (no mezclarlas): **decisiones aprobadas** (§2, solo las cambia el u
 | Rev. | Contenido |
 |---|---|
 | 1 | Especificación de A10 en `feature/a10-independent-release` desde `main` en `2c531fd` (merge del PR #15, que incluye la corrección de `score` `dc7842e`; `git fetch origin` sin cambios posteriores). D-A10-01 a 05 registran lo que el usuario fijó en el encargo. |
+| 2 | Implementación en la misma sesión: §3 (E-A10-01 a 08) y §4 (Q-A10-01 a 07). |
 
 ## 1. Base
 
@@ -30,8 +31,25 @@ Categorías (no mezclarlas): **decisiones aprobadas** (§2, solo las cambia el u
 
 ## 3. Elecciones técnicas derivadas
 
-*(Se completan con la implementación.)*
+| ID | Elección |
+|---|---|
+| E-A10-01 | **Configuración `llama_server` del servicio.** Variables `CAWBASE_CONTENT_ENGINE_INFERENCE_LLAMA_URL`, `…_MODEL_ALIAS`, `…_API_KEY` (o `…_API_KEY_FILE`, exclusivas), obligatorias; `…_MODEL_VERSION`, `…_CONTEXT_TOKENS`, `…_MAX_OUTPUT_TOKENS`, `…_MAX_CONCURRENCY` opcionales. Validación sin E/S con `LlamaServerConfig` antes de migrar (salida 2). Timeout por defecto 180 s con este adaptador (P-A09-13), 30 s con los demás (sin cambios). Ajustes `LLAMA_*` con otro adaptador ⇒ rechazo. El log de arranque registra solo el tipo de adaptador. |
+| E-A10-02 | **SPDX `Apache-2.0 AND OFL-1.1`** en `License-Expression` (PEP 639; hatchling ≥ 1.27): la wheel redistribuye el subconjunto de Noto Sans Condensed bajo OFL-1.1. `license-files`: `LICENSE`, `NOTICE`, `documents/data/OFL.txt`. |
+| E-A10-03 | **Salida de la entrega** `dist/release/<versión>/{artifacts/, release-manifest.json, SHA256SUMS}`, construida por `scripts/build_release.py` desde `git archive` del commit (nunca el árbol), con `SOURCE_DATE_EPOCH` del commit; se niega a sobrescribir una salida existente. Los `0.7.0` de `dist/` no se tocan. |
+| E-A10-04 | **Paquete de despliegue** `cawbase-content-engine-deploy-<versión>.tar.gz` determinista (miembros ordenados, dueño 0, modos 0644/0755, fecha del commit, gzip sin marca de tiempo), con `BUNDLE-FILES.sha256` interno. Incluye `deploy/inference/` (sin `controller/tests/` ni `eval/`), `deploy/service/`, `examples/worker_host.py`, la guía del operador y los documentos de operación, licencias y avisos. |
+| E-A10-05 | **Imagen de referencia** sobre `python:3.13-slim-bookworm`, usuario uid/gid 10001, wheel verificada con `sha256sum -c` (`WHEEL_SHA256` obligatorio), `EXTRAS` por argumento (por defecto `http,postgres`). **Compose** con `postgres:17-alpine`, secretos por archivo (`…_FILE`), puerto solo en loopback y `stop_grace_period` 30 s. |
+| E-A10-06 | **Recorrido y fixtures** en `scripts/`: los fixtures del mock se derivan con los extractores internos del motor (`documents.docx.extract`, `documents.pdf_extract.extract`) solo para producir la salida simulada esperada; el flujo usa únicamente la API pública. |
+| E-A10-07 | **Auditoría de secretos** por patrones (claves `cce1`, bloques de clave privada, credenciales AWS, tokens de GitHub/Slack/HF, ARN con cuenta, ids de VPC/subred/instancia, perfil AWS local, correo del titular, URLs de conexión con contraseña) sobre el árbol, los artefactos y las líneas añadidas del historial; solo se informan conteos y ubicaciones, nunca valores. |
+| E-A10-08 | **Inventario de licencias** por perfil con `scripts/license_inventory.py` (entornos descartables; metadatos y bibliotecas nativas incluidas en las wheels de terceros). |
 
 ## 4. Cuestiones abiertas y pendientes
 
-*(Se completan con la implementación.)*
+| ID | Cuestión | Estado |
+|---|---|---|
+| Q-A10-01 | **Canal privado de vulnerabilidades.** El informe privado de GitHub está **deshabilitado** en el repositorio (API de GitHub, 2026-12-02). Habilitarlo es un cambio de configuración de GitHub que requiere al usuario. `SECURITY.md` lo declara pendiente. | abierta (usuario) |
+| Q-A10-02 | **Regla S10b de A07/A08.** La protección DOCX/PDF acepta solo análisis con procedencia `mock`; con `llama-server` falla con `analysis_provenance_unsupported`. `0.8.0rc1` la conserva; habilitarla es decisión del usuario dentro de A09-2 o de una feature posterior. | abierta (usuario, A09-2) |
+| Q-A10-03 | **Proveedor del canal privado de artefactos de B01** (D-A10-03). | abierta (usuario) |
+| Q-A10-04 | **Publicación pública** y nombre en PyPI (no verificado). | abierta (usuario) |
+| Q-A10-05 | **Registro de imágenes**: la imagen de referencia se construye localmente; ninguna publicación autorizada. | abierta (usuario) |
+| Q-A10-06 | **Datos privados en el historial publicado.** La auditoría encontró en `main` un id de VPC y uno de subred de la cuenta del usuario (commit `503c97c`, ya retirados del árbol) y el nombre del perfil AWS local en cuatro commits de documentación (2026-11-20/24). No son credenciales; los artefactos de la entrega no los contienen. Reescribir el historial requiere la decisión del usuario; no se hizo. | abierta (usuario) |
+| Q-A10-07 | **CLI `worker`** no compone `ProtectionSetup`: los trabajos de protección DOCX/PDF necesitan un host Python (p. ej. `examples/worker_host.py`). Documentado; cambiar el CLI queda fuera de A10. | registrada |

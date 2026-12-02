@@ -128,7 +128,9 @@ def test_base_install_is_light_and_separate_from_http(artifacts, tmp_path):  # A
     base = make_env(tmp_path, "base", str(artifacts["wheel"]))
     pkgs = installed(base, cwd)
     assert not ({"fastapi", "uvicorn", "starlette", "alembic", "asyncpg", "aiosqlite", "httpx"} & pkgs), pkgs
-    assert py(base, "-c", "import cawbase_content_engine as c; print(c.__version__)", cwd=cwd).stdout.strip() == "0.8.0rc1"
+    assert (
+        py(base, "-c", "import cawbase_content_engine as c; print(c.__version__)", cwd=cwd).stdout.strip() == "0.8.0rc1"
+    )
     for mod in ("fastapi", "alembic", "cawbase_content_engine.http"):
         assert py(base, "-c", f"import {mod}", cwd=cwd, check=False).returncode != 0, mod
     # the CLI is available and degrades with a clear message instead of a traceback
@@ -354,3 +356,173 @@ def test_installed_import_cost_meets_the_decided_references(artifacts, tmp_path)
     assert data["installed_size_kib_excluding_pycache"] <= 40 * 1024, data
     forbidden = {"fastapi", "starlette", "uvicorn", "alembic", "asyncpg", "aiosqlite", "httpx"}
     assert not forbidden & set(data["third_party_top_level_modules_loaded_on_import"])
+
+
+# ---------------------------------------------------------------- A10 (0.8.0rc1): licenses, B01 profiles, walkthrough
+VERSION = "0.8.0rc1"
+WHEEL_LICENSES = ("LICENSE", "NOTICE", "src/cawbase_content_engine/documents/data/OFL.txt")
+HEAVY = {
+    "fastapi": "fastapi",
+    "uvicorn": "uvicorn",
+    "starlette": "starlette",
+    "alembic": "alembic",
+    "lxml": "lxml",
+    "pikepdf": "pikepdf",
+    "pypdf": "pypdf",
+    "cryptography": "cryptography",
+}
+PROBE = r"""
+import json, sys
+import cawbase_content_engine as c
+from cawbase_content_engine.inference import LlamaServerAdapter, LlamaServerConfig
+LlamaServerAdapter(LlamaServerConfig(base_url="http://10.0.0.1:8080", model_alias="m", api_key="k"))
+print(json.dumps({"version": c.__version__, "modules": sorted(m.split(".")[0] for m in sys.modules)}))
+"""
+
+
+def test_a10_license_metadata_and_files(artifacts):  # AC-A10-01, AC-A10-05
+    import tarfile
+
+    with zipfile.ZipFile(artifacts["wheel"]) as z:
+        names = set(z.namelist())
+        dist_info = next(n.split("/")[0] for n in names if n.endswith(".dist-info/METADATA"))
+        meta = z.read(f"{dist_info}/METADATA").decode()
+        entry = z.read(f"{dist_info}/entry_points.txt").decode()
+        notice = z.read(f"{dist_info}/licenses/NOTICE").decode()
+    assert f"Version: {VERSION}\n" in meta and "License-Expression: Apache-2.0 AND OFL-1.1\n" in meta
+    for lic in WHEEL_LICENSES:
+        assert f"License-File: {lic}\n" in meta and f"{dist_info}/licenses/{lic}" in names, lic
+    assert "Copyright 2026 Rodrigo Herrera Fernandez" in notice
+    assert "cawbase-content-engine = cawbase_content_engine.cli:main" in entry
+    assert not [n for n in names if n.startswith(("deploy/", "experiments/", "scripts/"))]
+    with tarfile.open(artifacts["sdist"]) as t:
+        top = t.getnames()[0].split("/")[0]
+        s = {n.split("/", 1)[1] for n in t.getnames() if "/" in n}
+        pkg_info = t.extractfile(f"{top}/PKG-INFO").read().decode()  # type: ignore[union-attr]
+    assert f"Version: {VERSION}\n" in pkg_info and "License-Expression: Apache-2.0 AND OFL-1.1\n" in pkg_info
+    for f in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md"):
+        assert f in s, f
+    assert not any(n.startswith(("deploy/inference/", "experiments/")) for n in s)
+    assert "docs/STAGE_3_PLAYBOOK.md" not in s
+
+
+B01_PROFILES = {
+    # profile: (extras, must be installed, must NOT be installed)
+    "api_lambda": ("postgres", {"asyncpg"}, set(HEAVY) | {"aiosqlite"}),
+    "worker": (
+        "postgres,documents,protection",
+        {"asyncpg", "lxml", "pikepdf", "pypdf", "cryptography"},
+        {"fastapi", "uvicorn", "starlette", "alembic"},
+    ),
+    "deploy_task": (
+        "postgres,migrations",
+        {"asyncpg", "alembic"},
+        {"fastapi", "uvicorn", "lxml", "pikepdf", "cryptography"},
+    ),
+}
+
+
+@pytest.mark.parametrize("profile", sorted(B01_PROFILES))
+async def test_a10_b01_profiles_in_separate_environments(artifacts, tmp_path, profile, pg_url):  # AC-A10-13
+    extras, present, absent = B01_PROFILES[profile]
+    cwd = tmp_path / "elsewhere"
+    cwd.mkdir()
+    env = make_env(tmp_path, profile, f"cawbase-content-engine[{extras}] @ {artifacts['wheel'].as_uri()}")
+    pkgs = installed(env, cwd)
+    assert present <= pkgs and not (absent & pkgs), (profile, sorted(pkgs))
+    probe = json.loads(py(env, "-c", PROBE, cwd=cwd).stdout)
+    assert probe["version"] == VERSION
+    assert not set(HEAVY) & set(probe["modules"]), probe["modules"]  # composing llama-server loads nothing heavy
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(("PYTHON", "CAWBASE", "VIRTUAL_ENV"))}
+    cli = str(env / "cawbase-content-engine")
+    assert run([cli, "version"], cwd=cwd, env=clean).stdout.strip() == VERSION
+    if profile == "deploy_task":  # the deployment task migrates PostgreSQL with the DDL credential
+        out = run([cli, "migrate"], cwd=cwd, env={**clean, "CAWBASE_CONTENT_ENGINE_DATABASE_URL": pg_url})
+        assert "0006" in out.stdout + out.stderr
+        assert (
+            run([cli, "check"], cwd=cwd, env={**clean, "CAWBASE_CONTENT_ENGINE_DATABASE_URL": pg_url}).returncode == 0
+        )
+    else:  # runtimes cannot migrate: no Alembic in their environment
+        out = run([cli, "migrate"], cwd=cwd, env={**clean, "CAWBASE_CONTENT_ENGINE_DATABASE_URL": pg_url}, check=False)
+        assert out.returncode != 0 and "alembic" in (out.stdout + out.stderr).lower()
+    if profile == "worker":
+        code = (
+            "from cawbase_content_engine import KeyRing, ProtectionSetup\n"
+            "from cawbase_content_engine.documents.runner import UnconfinedDevelopmentRunner\n"
+            "import pikepdf, lxml, pypdf, cryptography; print('ok')"
+        )
+        assert py(env, "-c", code, cwd=cwd).stdout.strip() == "ok"
+
+
+def test_a10_worker_profile_installs_from_the_sdist(artifacts, tmp_path):  # AC-A10-13 (sdist)
+    cwd = tmp_path / "elsewhere"
+    cwd.mkdir()
+    spec = f"cawbase-content-engine[sqlite,migrations,documents,protection] @ {artifacts['sdist'].as_uri()}"
+    env = make_env(tmp_path, "sdist-worker", spec)
+    assert {"aiosqlite", "alembic", "lxml", "pikepdf", "cryptography"} <= installed(env, cwd)
+    (cwd / "host.py").write_text(HOST_SCRIPT)
+    out = json.loads(py(env, str(cwd / "host.py"), str(cwd / "db.sqlite"), cwd=cwd).stdout)
+    assert out["version"] == VERSION and out["applied"][-1] == "0006"
+
+
+@pytest.fixture
+def walkthrough_env(artifacts, tmp_path) -> tuple[Path, Path, Path]:
+    cwd = tmp_path / "elsewhere"
+    cwd.mkdir()
+    spec = f"cawbase-content-engine[postgres,sqlite,migrations,documents,protection] @ {artifacts['wheel'].as_uri()}"
+    env = make_env(tmp_path, "walk", spec)
+    fixtures = tmp_path / "fx"  # synthetic fixtures are authored with the source tree's helpers, then used as data
+    import sys
+
+    run([sys.executable, str(ROOT / "scripts" / "make_walkthrough_fixtures.py"), str(fixtures)])
+    for name, src in (
+        ("release_walkthrough.py", ROOT / "scripts" / "release_walkthrough.py"),
+        ("worker_host.py", ROOT / "examples" / "worker_host.py"),
+        ("a10_worker_prepare.py", ROOT / "tests" / "a10_worker_prepare.py"),
+    ):
+        shutil.copy(src, cwd / name)
+    return env, cwd, fixtures
+
+
+def _walk(env: Path, cwd: Path, fixtures: Path, target: str, work: Path) -> dict:
+    out = py(env, str(cwd / "release_walkthrough.py"), target, str(fixtures), str(work), cwd=cwd, check=False)
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
+    data = json.loads(out.stdout)
+    assert data["passed"] is True and data["version"] == VERSION and all(data["checks"].values())
+    return data
+
+
+async def test_a10_walkthrough_and_worker_from_the_installed_wheel(walkthrough_env, tmp_path, pg_url):  # AC-A10-11/12
+    env, cwd, fixtures = walkthrough_env
+    assert _walk(env, cwd, fixtures, str(tmp_path / "walk.db"), tmp_path / "w1")["backend"] == "sqlite+aiosqlite"
+    assert _walk(env, cwd, fixtures, pg_url, tmp_path / "w2")["backend"] == "postgresql+asyncpg"
+    where = py(env, "-c", "import cawbase_content_engine as c; print(c.__file__)", cwd=cwd).stdout
+    assert "site-packages" in where and str(ROOT) not in where
+    # the generic worker example, from the installed wheel
+    url = f"sqlite+aiosqlite:///{tmp_path}/worker.db"
+    (tmp_path / "out").mkdir()
+    ids = json.loads(
+        py(
+            env, str(cwd / "a10_worker_prepare.py"), url, str(tmp_path / "objects"), str(tmp_path / "out"), cwd=cwd
+        ).stdout
+    )
+    clean = {k: v for k, v in os.environ.items() if not k.startswith(("PYTHON", "CAWBASE", "VIRTUAL_ENV"))}
+    cmd = [
+        str(env / "python"),
+        "-I",
+        str(cwd / "worker_host.py"),
+        "--storage-dir",
+        str(tmp_path / "objects"),
+        "--keys-file",
+        str(tmp_path / "out" / "keys.json"),
+        "--isolation",
+        "unconfined_development",
+        "--inference",
+        "mock",
+        "--mock-fixtures",
+        str(tmp_path / "out" / "fixtures.json"),
+        "--once",
+    ]
+    out = run(cmd, cwd=cwd, env={**clean, "CAWBASE_CONTENT_ENGINE_DATABASE_URL": url})
+    assert sorted(json.loads(line)["job_id"] for line in out.stdout.splitlines()) == sorted(ids)
+    assert all(json.loads(line)["state"] == "succeeded" for line in out.stdout.splitlines())

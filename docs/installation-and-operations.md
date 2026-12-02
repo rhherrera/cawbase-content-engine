@@ -1,6 +1,8 @@
 # Instalación y operación
 
 > **Estado: A01 implementada en `0.1.0`, cerrada y aceptada por el usuario (commit aceptado `1b5ffab`; GitHub Actions aprobado en `main` y en `feature/a01-product-foundation`, según confirmación explícita del usuario). A02 implementada en `0.2.0`: evidencia y niveles en el [informe de A02](a02-implementation-report.md); A02 cerrada y aceptada por el usuario (commit aceptado `f4ad3e7`; GitHub Actions pasó sobre ese commit, según su confirmación explícita).** Evidencia y alcance real de las pruebas: [informe de implementación](a01-implementation-report.md). Los comandos y variables de este documento existen y se ejercitan en `tests/test_processes.py`, `tests/test_distribution.py` y `examples/`. **El paquete no está publicado** (D-05): se instala desde wheel/sdist locales.
+>
+> **A10 (`0.8.0rc1`, candidata preparada; no aceptada ni publicada):** los comandos de instalación usan la wheel de la entrega verificada por SHA-256 (§20); perfiles de B01, migración explícita, orden de despliegue y recuperación en §20; operación completa en la [guía del operador](operator-guide.md).
 
 Relacionado: [API pública](public-api.md) · [persistencia y migraciones](persistence-and-migrations.md) · [seguridad y aislamiento](security-and-isolation.md) · [desarrollo](development.md).
 
@@ -13,14 +15,14 @@ Relacionado: [API pública](public-api.md) · [persistencia y migraciones](persi
 | `sqlite` | `aiosqlite` | SQLite |
 | `migrations` | `alembic` | quien ejecute migraciones |
 | `http` | `fastapi`, `uvicorn`, `migrations` | adaptador HTTP y servicio independiente |
-| `documents` | `lxml`, `pikepdf` (A05) | extracción DOCX/PDF |
+| `documents` | `lxml`, `pikepdf` (A05), `pypdf` (A08) | extracción, protección y verificación DOCX/PDF |
 | `protection` | `cryptography` (A06) | proteger y restaurar texto (cifrado de correspondencias); no se importa con el paquete |
-| `inference` | **reservado**, no se creó | A09 |
 
-Instalación desde artefactos locales (no hay publicación; `uv build` produce `dist/*.whl` y `dist/*.tar.gz`):
+No hay extra `inference`: el adaptador `llama-server` (A09-2) es parte de la base, usa la biblioteca estándar y se importa solo al componerlo.
+
+Instalación desde los artefactos de una entrega (no hay publicación; `scripts/build_release.py` los construye desde un `git archive` del commit, §20.1), después de `shasum -a 256 -c SHA256SUMS`:
 
 ```bash
-uv build                                                   # wheel + sdist en ./dist
 uv pip install "cawbase-content-engine[postgres] @ ./artifacts/cawbase_content_engine-0.8.0rc1-py3-none-any.whl"            # host embebido (sin HTTP ni Alembic)
 uv pip install "cawbase-content-engine[postgres,migrations] @ ./artifacts/cawbase_content_engine-0.8.0rc1-py3-none-any.whl"  # trabajo de despliegue que migra
 uv pip install "cawbase-content-engine[http,postgres] @ ./artifacts/cawbase_content_engine-0.8.0rc1-py3-none-any.whl"        # servicio independiente
@@ -223,7 +225,7 @@ Detalle en [persistencia y migraciones](persistence-and-migrations.md#6-diferenc
 ## 9. Integración con workers y Lambda (distribución de dependencias)
 
 - **API/Lambda de CAWbase**: base + `postgres`. Nunca `http`, `migrations`, inferencia ni documentos. El engine puede inyectarse desde el punto de composición del host. Migraciones fuera del cold start.
-- **Worker de CAWbase**: la misma versión del paquete; extras adicionales (`inference`, `documents`) cuando existan.
+- **Worker de CAWbase**: la misma versión del paquete con `documents,protection` (no hay extra `inference`; ver §20.2).
 - **Orden de despliegue**: migrar (credencial DDL) → actualizar API/workers. La versión del paquete que corre debe ser compatible con el esquema ([reglas](persistence-and-migrations.md#45-compatibilidad-p-10)).
 - El servidor de inferencia no forma parte de A01.
 
@@ -355,3 +357,40 @@ El servidor de inferencia (llama.cpp `b12329` + Qwen3.6-27B: Q8_0 en AWS, Q4_K_M
 - `ContentEngine.inference_status()` usa `probe()`: `/health` + alias, sin decodificar (no cuenta como actividad para el autoapagado de A09-1).
 - Desde `0.8.0rc1` (A10) el servicio HTTP independiente también compone `llama_server` por entorno (`CAWBASE_CONTENT_ENGINE_INFERENCE_ADAPTER=llama_server`, `…_INFERENCE_LLAMA_URL`, `…_INFERENCE_LLAMA_MODEL_ALIAS`, `…_INFERENCE_LLAMA_API_KEY[_FILE]`; opcionales `…_MODEL_VERSION`, `…_CONTEXT_TOKENS`, `…_MAX_OUTPUT_TOKENS`, `…_MAX_CONCURRENCY`; timeout por defecto 180 s). Configuración inválida ⇒ salida 2 antes de migrar. Referencia de imagen y Compose: [`deploy/service/README.md`](../deploy/service/README.md).
 - Evaluación contra el modelo real: [plan §5](a09-2-evaluation-plan.md#5-procedimiento-y-comando).
+
+## 20. A10 — Distribución e instalación de la candidata (`0.8.0rc1`)
+
+> **Preparada; no aceptada ni publicada.** Sin cambios de esquema (`0006`, `schema_level` 6), permisos (29) ni contratos del núcleo. Especificación: [A10](features/A10-distribucion-y-despliegue-independiente.md); decisiones: [A10-decisions](decisions/A10-decisions.md); evidencia: [informe de A10](a10-implementation-report.md); operación: [guía del operador](operator-guide.md).
+
+### 20.1 Construcción y verificación
+
+```bash
+uv run python scripts/build_release.py            # dist/release/<versión>/: artifacts/ + release-manifest.json + SHA256SUMS
+cd dist/release/0.8.0rc1 && shasum -a 256 -c SHA256SUMS
+```
+
+El builder exporta el commit con `git archive` (nunca usa el árbol de trabajo), construye wheel y sdist con `SOURCE_DATE_EPOCH` del commit, arma el paquete de despliegue determinista, audita los tres artefactos (`scripts/audit_artifacts.py`) y escribe el manifiesto **después**, fuera de `artifacts/`. Se niega a reescribir una salida existente: un candidato que cambia recibe el siguiente RC (D-A10-01).
+
+### 20.2 Perfiles (entornos separados)
+
+| Perfil | Extras | Qué no instala |
+|---|---|---|
+| API/Lambda (B01) | `postgres` | FastAPI/Uvicorn, Alembic, `lxml`/`pikepdf`/`pypdf`, `cryptography` |
+| Worker (B01) | `postgres,documents,protection` | FastAPI/Uvicorn, Alembic |
+| Tarea de despliegue (B01) | `postgres,migrations` | FastAPI/Uvicorn, documentos, `cryptography` |
+| Nodo único | `sqlite,migrations` (+ `documents,protection`) | — |
+| Servicio HTTP | `http,postgres` (o `http,sqlite`) | — |
+
+`tests/test_distribution.py` instala cada perfil desde la wheel (y desde el sdist) en un entorno limpio fuera del árbol y comprueba lo instalado y lo importado.
+
+### 20.3 Migración explícita y orden de despliegue
+
+- **Host embebido:** migra explícitamente desde su tarea de despliegue (`cawbase-content-engine migrate` o `await upgrade(config)` con el extra `migrations`); el router montado, la librería y Lambda no migran nunca. DDL con una credencial propia; los runtimes con una credencial sin DDL.
+- **Orden:** copia de seguridad → migrar una vez → actualizar todos los runtimes → recién entonces emitir claves con permisos nuevos (un runtime anterior falla al cargar grants desconocidos y revocar no lo corrige).
+- **Recuperación:** las migraciones son solo hacia adelante; ante una actualización fallida, restaurar la copia (`pg_restore` o el archivo SQLite) y volver a la versión anterior.
+- **Servicio independiente:** sigue migrando **antes de escuchar** cuando `MIGRATE_ON_START=true` (D-29).
+
+### 20.4 Servicio HTTP con `llama-server`, imagen y Compose
+
+Variables en §19. Imagen desde la wheel verificada y Compose mínimo con PostgreSQL y secretos por archivo: [`deploy/service/README.md`](../deploy/service/README.md). Prueba local: `bash scripts/compose_smoke.sh WHEEL OUT_DIR` (endpoint simulado).
+
