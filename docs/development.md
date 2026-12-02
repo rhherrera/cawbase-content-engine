@@ -165,3 +165,14 @@ cd deploy/inference/controller && uv run mypy --strict ../validation/aws_validat
 La validación AWS de A09-1 se ejecuta **localmente** (`deploy/inference/bin/a09-aws-validation`: `plan`, `setup [--apply]`, `run`, `cleanup`) con la identidad AWS del operador; la solicitud, con la cuenta, la red y el presupuesto, vive fuera del checkout. Se prueba con AWS simulado en `tests/test_aws_validation.py` del controlador (el `aws` falso, un STS falso para boto3 real y una trampa `gh`); ninguna prueba usa AWS, GitHub ni GPU. No hay workflow de GitHub con acceso a AWS. Contrato: [validación AWS](a09-1-aws-validation-automation.md).
 
 La prueba de la guardia de inactividad necesita Linux (`/proc/uptime`); en macOS se omite y no cuenta como aprobada. La secuencia de validación en GPU (`bench/gpu-validation.py`) y la evidencia de memoria (`bench/measure.py`, `bench/mem-sample.sh`) se prueban con herramientas simuladas (`tests/fake_aws.py`, `nvidia-smi` falso, host simulado): ninguna prueba usa AWS ni GPU. La evidencia en GPU real sigue la receta del [informe de A09-1](a09-1-implementation-report.md#4-validación-pendiente-en-gpu-real). Contrato: [despliegue de inferencia y operación](inference-deployment.md).
+
+## 18. A09-2 — Proceso (implementado)
+
+Las pruebas del adaptador y de la herramienta de evaluación usan un `llama-server` **simulado** en proceso (`tests/a09_2_fake_server.py`) y un benchmark sintético propio; ninguna usa GPU, red externa ni el benchmark privado:
+
+```bash
+uv run pytest -q tests/test_a09_2_adapter.py tests/test_a09_2_evaluation.py   # SQLite; PostgreSQL con CCE_TEST_POSTGRES_URL
+uv run ruff check deploy/inference/eval && uv run ruff format --check deploy/inference/eval
+```
+
+La evaluación real (`deploy/inference/eval/evaluate.py inventory|run|score`) se ejecuta desde la raíz con `uv run python …` contra un endpoint en marcha; ver el [plan de evaluación](a09-2-evaluation-plan.md#5-procedimiento-y-comando).

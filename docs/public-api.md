@@ -764,3 +764,11 @@ Se reutilizan `permission_denied`, `resource_not_accessible`, `validation_failed
 - `restore_text` de A06 puede devolver como texto el valor de un marcador emitido en un PDF, con todas sus condiciones.
 - Códigos de fallo nuevos: `uncovered_content`, `zone_plan_unjustified`, `replacement_overflow`, `localization_ambiguous`, `restoration_encoding_unavailable` y `restoration_layout_unavailable`. Se suman a los de A07 que aplican.
 - Mantenimiento: `engine.maintenance().run_pdf_cleanup()` y la CLI `cleanup-pdf`.
+
+## 17. A09-2 — Adaptador de inferencia `llama-server` (implementado; evaluación pendiente)
+
+> **Implementado en el paquete (`0.7.0`, sin cambio de versión, esquema, permisos ni dependencias); probado con un endpoint simulado en macOS (SQLite y PostgreSQL); evaluación formal contra Qwen3.6-27B Q8_0 pendiente de una GPU operativa; aceptación pendiente.** Contrato: [adaptador de inferencia](inference-adapter.md); especificación: [A09-2](features/A09-2-adaptador-de-inferencia-y-evaluacion.md); evaluación: [plan](a09-2-evaluation-plan.md); evidencia: [informe de A09-2](a09-2-implementation-report.md).
+
+- Nuevos en `cawbase_content_engine.inference` (carga perezosa; `import cawbase_content_engine` no los importa): `LlamaServerConfig` (configuración del host: `base_url`, `model_alias`, `api_key`, `model_version`, presupuesto de tokens y segmentación; [contrato §2](inference-adapter.md#2-composición-y-configuración)), `LlamaServerAdapter` (un `InferenceAdapter`), las excepciones `LlamaServerAuthenticationError` y `LlamaServerProtocolError` (configuración; el motor las informa como `internal_error`) y las constantes `PROMPT_VERSION` y `OUTPUT_SCHEMA_VERSION`.
+- Composición: `ContentEngine(config, inference=InferenceSetup(LlamaServerAdapter(LlamaServerConfig(...)), timeout_s=...))`. **Nada de A03–A08 cambia**: `analyze_text`, la ruta HTTP, los trabajos y la protección usan el adaptador por el mismo contrato; el resultado lleva `provenance.kind = "model"`.
+- Errores: el protocolo cerrado de A03 §8.4 ([contrato §8](inference-adapter.md#8-errores-timeout-cancelación-y-concurrencia)).

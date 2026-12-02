@@ -15,6 +15,8 @@ A08 quedó cerrada por el usuario y mergeada en `55fc607` (PR #7), con el alcanc
 
 ## A09-2 — Integración real y evaluación
 
+> **Implementada** (adaptador `llama-server` y herramienta de evaluación; probada con un endpoint simulado; evaluación formal contra Qwen3.6-27B Q8_0 pendiente de una GPU operativa; aceptación pendiente): [contrato](inference-adapter.md) · [especificación](features/A09-2-adaptador-de-inferencia-y-evaluacion.md) · [plan de evaluación](a09-2-evaluation-plan.md) · [decisiones](decisions/A09-decisions.md#6-a09-2--adaptador-de-inferencia-y-evaluación) · [informe](a09-2-implementation-report.md).
+
 - Integrar el adaptador con el contrato A03, prompts, esquema estructurado, límites de contexto/tokenización, segmentación, reconciliación, posiciones exactas y errores tipados. Tratar el contenido como datos no confiables y operar sin fallback externo.
 - Inspeccionar el benchmark y sus condiciones de publicación. Separar datos de ajuste y evaluación y fijar umbrales antes de correr la evaluación formal. Medir español e inglés, falsos negativos y positivos por tipo y categoría, precisión de posiciones, protección y restauración para texto, DOCX y PDF dentro de sus contratos. Medir latencia, throughput, CPU/GPU, memoria y documentos largos.
 - Verificar aislamiento, entradas adversariales, caídas, retención, copias y restauración operativa según el alcance. Entregar evidencia reproducible, límites y configuración soportada. La corrida externa y el smoke test de A09-1 son evidencia preliminar. Si el modelo no alcanza los umbrales, informar y consultar antes de evaluar un reemplazo.

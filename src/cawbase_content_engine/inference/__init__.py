@@ -1,4 +1,5 @@
-"""Inference contract, strict output validation, result models and the deterministic mock (A03).
+"""Inference contract, strict output validation, result models, the deterministic mock (A03) and the
+llama-server adapter (A09-2).
 
 Imported lazily: ``import cawbase_content_engine`` does not load this package.
 """
@@ -18,8 +19,15 @@ from .adapter import (
     InferenceStatus,
     definitions_digest,
 )
+from .llama_server import (
+    LlamaServerAdapter,
+    LlamaServerAuthenticationError,
+    LlamaServerConfig,
+    LlamaServerProtocolError,
+)
 from .mock import MockFixture, MockInferenceAdapter, full_coverage, locate, request_key
 from .prepared import build_request, prepare, request_for
+from .prompting import OUTPUT_SCHEMA_VERSION, PROMPT_VERSION
 from .results import (
     AnalysisResult,
     CapabilityNotRun,
@@ -57,9 +65,15 @@ __all__ = [
     "InferenceSetup",
     "InferenceStatus",
     "InputInfo",
+    "LlamaServerAdapter",
+    "LlamaServerAuthenticationError",
+    "LlamaServerConfig",
+    "LlamaServerProtocolError",
     "MockFixture",
     "MockInferenceAdapter",
     "ModelRef",
+    "OUTPUT_SCHEMA_VERSION",
+    "PROMPT_VERSION",
     "ProfileRef",
     "Provenance",
     "RankedCategory",
