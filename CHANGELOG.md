@@ -1,0 +1,57 @@
+# Registro de cambios
+
+Formato basado en *Keep a Changelog*; versiones según PEP 440. Las fechas de aceptación y el estado de cada feature
+viven en `docs/` (informes de implementación y registros de decisiones); este archivo no los reemplaza.
+
+## [0.8.0rc1] — candidata de A10 (preparada; no aceptada ni publicada)
+
+Distribución y despliegue independiente. Sin cambios de esquema (migración `0006`, `schema_level` 6), de permisos
+(29) ni de contratos del núcleo.
+
+### Añadido
+- Licencia **Apache-2.0** (`LICENSE`, `NOTICE`), metadatos SPDX `Apache-2.0 AND OFL-1.1` y archivos de licencia en
+  la wheel; `THIRD_PARTY_NOTICES.md`, `SECURITY.md`, `CONTRIBUTING.md` y este registro.
+- Servicio HTTP independiente: adaptador `llama_server` (A09-2) configurable por entorno
+  (`CAWBASE_CONTENT_ENGINE_INFERENCE_LLAMA_URL`, `…_MODEL_ALIAS`, `…_API_KEY[_FILE]` y opcionales), validado sin
+  E/S antes de migrar; el mock queda igual. El CLI `worker` también lo compone.
+- `examples/worker_host.py`: worker genérico (almacenamiento, aislamiento documental, claves de protección,
+  `llama-server`/mock), con modos `--job-id` y `--once` y drenaje con SIGTERM.
+- `scripts/release_walkthrough.py`: recorrido de la API pública (catálogo, análisis, protección y restauración de
+  texto, DOCX y PDF) con fixtures sintéticos y el mock.
+- Referencia de despliegue: `deploy/service/` (imagen desde la wheel verificada por SHA-256, Compose mínimo con
+  PostgreSQL y secretos por archivo) y `scripts/compose_smoke.sh`.
+- `scripts/build_release.py` (wheel, sdist y paquete de despliegue desde un `git archive` del commit, manifiesto y
+  `SHA256SUMS` fuera de lo hasheado) y `scripts/license_inventory.py`.
+- Guía del operador (`docs/operator-guide.md`).
+
+### Cambiado
+- Documentación de instalación actualizada a la candidata (perfiles de B01, verificación por hash, migración
+  explícita en hosts embebidos, orden de despliegue y recuperación).
+
+### Pendiente (no acreditado por esta candidata)
+- Validación con GPU real de A09-1 y evaluación formal de A09-2 con Qwen3.6-27B Q8_0; ver
+  `docs/a10-implementation-report.md`.
+
+## [0.7.0] — A08: protección y restauración PDF
+- Extractor PDF v2, verificador independiente y migración `0006`. A09-1 (despliegue de inferencia, fuera del paquete)
+  y A09-2 (adaptador `LlamaServerAdapter`) se integraron sobre esta versión sin cambiarla.
+
+## [0.6.0] — A07: protección y restauración DOCX
+- Migración `0005`; permisos `docx:*`.
+
+## [0.5.0] — A06: protección y restauración de texto
+- Migración `0004`; extra `protection`; API solo Python.
+
+## [0.4.0] — A05: trabajos, archivos y ciclo de vida
+- Migración `0003`; extra `documents`; trabajos, almacenamiento, limpieza y rutas HTTP.
+
+## [0.3.0] — A03: contrato de inferencia y análisis con mock
+- Contrato de inferencia versionado y adaptador simulado.
+
+## [0.2.0] — A02: perfiles, categorías y tipos sensibles
+- Migración `0002`; permisos `profiles:*`.
+
+## [0.1.0] — A01: base del producto e instalación independiente
+- Núcleo, persistencia PostgreSQL/SQLite, claves API, servicio HTTP y migraciones.
+
+A04 fue una investigación de viabilidad sin versión propia.
