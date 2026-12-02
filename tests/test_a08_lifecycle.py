@@ -427,7 +427,10 @@ async def test_key_absent_and_tampered_rows_fail_closed(world):  # AC-A08-38 (au
     await exec_sql(eng, sa.update(d).where(d.c.derivative_id == row.derivative_id).values(occurrences=occ))
     mrow = (await exec_sql(eng, sa.select(m)))[0]
     await exec_sql(
-        eng, sa.update(m).where(m.c.token == mrow.token).values(ciphertext=bytes(mrow.ciphertext)[:-1] + b"\x00")
+        eng,
+        sa.update(m)
+        .where(m.c.token == mrow.token)
+        .values(ciphertext=bytes(mrow.ciphertext)[:-1] + bytes([mrow.ciphertext[-1] ^ 0x01])),
     )
     racc2, _o2, _ = await restore(s, key="cipher")
     assert await code(s, racc2.job.job_id) == "mapping_integrity_failed"

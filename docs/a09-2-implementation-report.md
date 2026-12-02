@@ -46,7 +46,14 @@ Sin cambios de versión (`0.7.0`), esquema, migraciones, permisos (29), extras n
 
 En la suite completa (macOS, SQLite) falló una vez `tests/test_a08_lifecycle.py::test_key_absent_and_tampered_rows_fail_closed[sqlite]`: la restauración no falló con `mapping_integrity_failed`. Repetida cinco veces de forma aislada, pasó las cinco.
 
-La causa probable está en la propia prueba. La alteración `ciphertext[:-1] + b"\x00"` no modifica nada cuando el último byte del cifrado ya vale `0x00`, lo que ocurre con probabilidad 1/256 por corrida. A09-2 no toca el código de A08: fuera de `inference/` el único cambio del paquete es la exportación de `inference/__init__.py`. Queda como seguimiento de A08 y no se corrige aquí.
+La causa probable está en la propia prueba. La alteración `ciphertext[:-1] + b"\x00"` no modifica nada cuando el último byte del cifrado ya vale `0x00`, lo que ocurre con probabilidad 1/256 por corrida. A09-2 no toca el código de A08: fuera de `inference/` el único cambio del paquete es la exportación de `inference/__init__.py`.
+
+**Corrección (solo en las pruebas).** La prueba equivalente de A07 (`tests/test_a07_lifecycle.py`) tenía el mismo patrón. En las dos, la alteración ahora invierte un bit del último byte (`^ 0x01`), así que siempre modifica el cifrado. No cambian ni el código del paquete ni lo que se verifica.
+
+Tras la corrección:
+
+- `tests/test_a07_lifecycle.py` y `tests/test_a08_lifecycle.py` en SQLite y PostgreSQL: 53 pasan, 1 omitida (generación de evidencia de A07).
+- Las dos pruebas de manipulación repetidas ocho veces en ambos backends: 32 de 32 pasan.
 
 ## 3. Trazabilidad AC-A09-2
 
