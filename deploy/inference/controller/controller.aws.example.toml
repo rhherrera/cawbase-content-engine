@@ -28,5 +28,5 @@ canary_timeout_s = 180
 [backend]
 kind = "aws"
 instance_id = "i-0123456789abcdef0"           # CloudFormation output InstanceId
-region = "us-east-1"
+region = "us-east-1"                          # the stack's region (the local validation writes the request's aws.region)
 profile = ""                                  # named AWS profile of the operator, or empty for the default chain / role

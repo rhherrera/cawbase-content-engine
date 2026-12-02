@@ -19,6 +19,14 @@ finishes the creation N seconds later in a detached process, like AWS, whether o
 FAKE_AWS_KILL_CALLER_AFTER=create-stack (the caller, i.e. the runner, is SIGKILLed right after AWS accepted
 CreateStack and before it receives the StackId). `fake fire-schedules` does what EventBridge Scheduler would do with
 every armed schedule (the AWS-side watchdog), including the one CloudFormation creates with the instance.
+
+Regions, as in AWS: the region of a call is its --region, else AWS_REGION (recorded in calls.jsonl). Regional state
+(stacks, SSM parameters, subnets, route tables, AMIs, quota, instances, volumes, schedules) of the state's
+`home_region` (default us-east-1) lives at the top level of state.json, that of any other region under
+`regions.<region>`: an id of one region is not found in another. IAM (roles, managed policies) and identities are
+global: a base stack whose IAM names are taken by another stack fails to deploy. A deleted stack is found by its
+StackId (DELETE_COMPLETE, with its events), not by its name. `pricing get-products` answers from `prices` (by
+regionCode; default 1.861 USD/h in us-east-1 and us-west-2) and only at the Price List endpoint (us-east-1).
 """
 
 from __future__ import annotations
@@ -42,6 +50,20 @@ from typing import Any
 
 IID = "i-0sim"
 VOL = "vol-0simweights"
+REGION = os.environ.get("AWS_REGION", "")  # of this call: --region overrides it (main)
+DEFAULT_PRICES = {"us-east-1": "1.8610000000", "us-west-2": "1.8610000000"}
+
+
+def regional(st: dict[str, Any]) -> dict[str, Any]:
+    """The state of the call's region: the top level for the home region, `regions.<region>` for any other."""
+    if REGION in ("", st.get("home_region", "us-east-1")):
+        return st
+    rg: dict[str, Any] = st.setdefault("regions", {}).setdefault(REGION, {})
+    return rg
+
+
+def stack_arn(name: str, suffix: str) -> str:
+    return f"arn:aws:cloudformation:{REGION}:000000000000:stack/{name}/{suffix}"
 
 
 def opts(argv: list[str]) -> dict[str, str]:
@@ -102,14 +124,14 @@ def state() -> Iterator[dict[str, Any] | None]:
 
 def inst_state(st: dict[str, Any] | None, iid: str) -> str:
     if st is not None:
-        inst = st.get("instances", {}).get(iid)
+        inst = regional(st).get("instances", {}).get(iid)
         if inst and inst.get("terminated"):
             return "terminated"
     return sim("describe")
 
 
 def inst_json(st: dict[str, Any], iid: str) -> dict[str, Any]:
-    inst = st["instances"][iid]
+    inst = regional(st)["instances"][iid]
     return {
         "InstanceId": iid,
         "InstanceType": inst["type"],
@@ -141,7 +163,7 @@ def describe_instances(argv: list[str], o: dict[str, str]) -> int:
         if "query" in o or st is None:  # text form used by gpu-validation.py and the tunnel keeper
             print(inst_state(st, o.get("instance-ids", IID)))
             return 0
-        found = [inst_json(st, i) for i in st.get("instances", {})]
+        found = [inst_json(st, i) for i in regional(st).get("instances", {})]
         for other in filter(None, os.environ.get("FAKE_AWS_OTHER_GPU", "").split(";")):
             oid, otype, ostate = other.split(":")
             found.append({"InstanceId": oid, "InstanceType": otype, "State": {"Name": ostate}, "Tags": []})
@@ -158,24 +180,45 @@ def outputs(stack: dict[str, Any]) -> list[dict[str, str]]:
     return [{"OutputKey": k, "OutputValue": v} for k, v in stack.get("outputs", {}).items()]
 
 
+def failure_events(name: str, az: str) -> list[dict[str, Any]]:
+    """The events of a creation that failed for lack of capacity and was deleted (--on-failure DELETE), as AWS lists
+    them: newest first."""
+    stack = "AWS::CloudFormation::Stack"
+    capacity = (
+        f'Resource handler returned message: "We currently do not have sufficient g6e.xlarge capacity in the '
+        f'Availability Zone you requested ({az}). (simulated)" (HandlerErrorCode: GeneralServiceException)'
+    )
+    events = [
+        ("2026-11-25T14:11:25.000Z", name, stack, "CREATE_IN_PROGRESS", "User Initiated"),
+        ("2026-11-25T14:11:31.000Z", "WeightsVolume", "AWS::EC2::Volume", "CREATE_IN_PROGRESS", None),
+        ("2026-11-25T14:11:40.000Z", "Host", "AWS::EC2::Instance", "CREATE_FAILED", capacity),
+        ("2026-11-25T14:11:41.000Z", "WeightsVolume", "AWS::EC2::Volume", "CREATE_FAILED", "Resource creation cancelled"),
+        ("2026-11-25T14:11:42.000Z", name, stack, "DELETE_IN_PROGRESS",
+         "The following resource(s) failed to create: [WeightsVolume, Host]. Delete requested by user."),
+        ("2026-11-25T14:12:10.000Z", name, stack, "DELETE_COMPLETE", None),
+    ]  # fmt: skip
+    keys = ("Timestamp", "LogicalResourceId", "ResourceType", "ResourceStatus", "ResourceStatusReason")
+    return [{k: v for k, v in zip(keys, e, strict=True) if v is not None} for e in reversed(events)]
+
+
 def complete_creation(st: dict[str, Any], name: str) -> None:
     """What CloudFormation does after accepting CreateStack: the instance, the volume, the in-stack watchdog."""
     sim_dir = Path(os.environ["FAKE_AWS_SIM_DIR"])
-    stack = st["stacks"][name]
+    rg = regional(st)
+    stack = rg["stacks"][name]
     if stack["status"] != "CREATE_IN_PROGRESS":
         return
     if os.environ.get("FAKE_AWS_CREATE_FAIL") == "1":
         stack["status"] = "DELETE_IN_PROGRESS"
-        stack["events"] = [{"LogicalResourceId": "Host", "ResourceStatus": "CREATE_FAILED",
-                            "ResourceStatusReason": "simulated: insufficient capacity"}]  # fmt: skip
+        stack["events"] = failure_events(name, stack["params"].get("AvailabilityZone", ""))
         return
     params, tags, sid = stack["params"], stack["tags"], stack["id"]
     cfn = {"aws:cloudformation:stack-name": name, "aws:cloudformation:stack-id": sid}
-    st.setdefault("instances", {})[IID] = {
+    rg.setdefault("instances", {})[IID] = {
         "type": params["InstanceType"],
         "tags": {**tags, "cce:role": "inference", **cfn},
     }
-    st.setdefault("volumes", {})[VOL] = {"stack": name, "stack_id": sid}
+    rg.setdefault("volumes", {})[VOL] = {"stack": name, "stack_id": sid}
     stack["outputs"] = {
         "InstanceId": IID,
         "EndpointUrl": "http://10.0.0.10:8080",
@@ -185,7 +228,7 @@ def complete_creation(st: dict[str, Any], name: str) -> None:
     }
     if params.get("WatchdogStart"):  # AWS::Scheduler::Schedule of the template, created with the instance
         stack["outputs"]["WatchdogScheduleName"] = f"{name}-watchdog"
-        st.setdefault("schedules", {})[f"{params['WatchdogScheduleGroup']}/{name}-watchdog"] = {
+        rg.setdefault("schedules", {})[f"{params['WatchdogScheduleGroup']}/{name}-watchdog"] = {
             "schedule-expression": "rate(10 minutes)",
             "start-date": params["WatchdogStart"],
             "end-date": params["WatchdogEnd"],
@@ -209,12 +252,17 @@ def complete_creation(st: dict[str, Any], name: str) -> None:
 
 
 def find_stack(st: dict[str, Any], name_or_id: str) -> tuple[str, dict[str, Any] | None]:
+    """By StackId (also a deleted stack, as AWS keeps it) or by name (a deleted stack is not found by name)."""
+    stacks = regional(st).get("stacks", {})
     if name_or_id.startswith("arn:"):
-        for name, stack in st.get("stacks", {}).items():
+        for name, stack in stacks.items():
+            if stack.get("id") == name_or_id:
+                return name, stack
+        for name, stack in regional(st).get("deleted_stacks", {}).items():
             if stack.get("id") == name_or_id:
                 return name, stack
         return "", None
-    return name_or_id, st.get("stacks", {}).get(name_or_id)
+    return name_or_id, stacks.get(name_or_id)
 
 
 ROLE_NAMES = {
@@ -223,6 +271,39 @@ ROLE_NAMES = {
     "ValidationRole": ("cce-a09-github-validation", None),  # the former CI role: trusted by GitHub's OIDC provider
 }
 ACCT = "arn:aws:iam::000000000000"
+NAME_KEYS = ("RoleName", "ManagedPolicyName", "Name")
+
+
+def template_conditions(body: str) -> dict[str, bool]:
+    """`Name: !Equals [!Ref AWS::Region, value]` conditions of the template, evaluated in the call's region."""
+    if "\nConditions:\n" not in body:
+        return {}
+    part = body.split("\nConditions:\n", 1)[1].split("\nResources:\n", 1)[0]
+    found = re.findall(r"^  ([A-Za-z0-9]+): !Equals \[!Ref AWS::Region, ([a-z0-9-]+)\]", part, flags=re.M)
+    return {k: REGION == v for k, v in found}
+
+
+def template_name(body: str, logical: str) -> str | None:
+    """The physical name the template gives `logical` in the call's region (plain, or !If [Cond, plain, !Sub "…"])."""
+    part = body.split("\nResources:\n", 1)[1].split("\nOutputs:\n", 1)[0]
+    block = re.search(rf"^  {logical}:\n((?:    .*\n|\n)*)", part, flags=re.M)
+    assert block, logical
+    m = re.search(rf"^      (?:{'|'.join(NAME_KEYS)}): (.+)$", block.group(1), flags=re.M)
+    if not m:
+        return None
+    value = m.group(1).strip()
+    cond = re.fullmatch(r'!If \[([A-Za-z0-9]+), ([A-Za-z0-9-]+), !Sub "([^"]+)"\]', value)
+    if cond:
+        value = cond.group(2) if template_conditions(body)[cond.group(1)] else cond.group(3)
+    return value.replace("${AWS::Region}", REGION)
+
+
+def template_regions(body: str) -> set[str]:
+    """Regions the template's Rules allow (Assert of `!Equals [!Ref AWS::Region, …]` terms); empty: any."""
+    if "\nRules:\n" not in body:
+        return set()
+    part = body.split("\nRules:\n", 1)[1].split("\nResources:\n", 1)[0]
+    return set(re.findall(r"!Equals \[!Ref AWS::Region, ([a-z0-9-]+)\]", part.split("\nConditions:\n", 1)[0]))
 
 
 def base_resources(body: str) -> dict[str, str]:
@@ -230,8 +311,9 @@ def base_resources(body: str) -> dict[str, str]:
     return dict(re.findall(r"^  ([A-Za-z0-9]+):\n    Type: (\S+)", part, flags=re.M))
 
 
-def role_doc(logical: str) -> dict[str, Any]:
-    name, service = ROLE_NAMES[logical]
+def role_doc(logical: str, name: str | None = None) -> dict[str, Any]:
+    default, service = ROLE_NAMES[logical]
+    name = name or default
     principal: dict[str, str] = (
         {"Service": service} if service else {"Federated": f"{ACCT}:oidc-provider/token.actions.githubusercontent.com"}
     )
@@ -240,38 +322,55 @@ def role_doc(logical: str) -> dict[str, Any]:
     return {"Arn": f"{ACCT}:role/{name}", "AssumeRolePolicyDocument": {"Version": "2012-10-17", "Statement": [stmt]}}
 
 
+class DeployError(Exception):
+    pass
+
+
 def deployed_base(
     st: dict[str, Any], name: str, body: str, params: dict[str, str], old: dict[str, Any] | None
 ) -> dict[str, Any]:
-    """The base stack after a create/update: exactly the template's resources; roles that left the template are
-    deleted (as CloudFormation does on update), the others keep their names."""
+    """The base stack after a create/update in the call's region: exactly the template's resources, named as the
+    template names them in that region; roles that left the template are deleted (as CloudFormation does on update),
+    the others keep their names. IAM is global: a name owned by anything else fails the deployment (AlreadyExists)."""
+    allowed = template_regions(body)
+    if allowed and REGION not in allowed:
+        raise DeployError(f"Template error: rule SupportedRegions failed in {REGION} (allowed {sorted(allowed)})")
     kept = {**(old or {}).get("params", {}), **params} if old else dict(params)
+    sid = (old or {}).get("id") or stack_arn(name, str(uuid.uuid4()))
+    owned = {r["physical"] for r in (old or {}).get("resources", {}).values()}
     resources: dict[str, dict[str, str]] = {}
     roles = st.setdefault("roles", {})
+    policies = st.setdefault("policies", {})
     for logical, rtype in base_resources(body).items():
-        physical = ROLE_NAMES[logical][0] if logical in ROLE_NAMES else f"{name}-{logical}"
-        if logical == "HostPermissionsBoundary":
-            physical = f"{ACCT}:policy/cce-a09-host-boundary"
-        if logical == "WatchdogScheduleGroup":
-            physical = "cce-inference-watchdog"
+        given = template_name(body, logical)
+        physical = given or f"{name}-{logical}"
+        if rtype == "AWS::IAM::ManagedPolicy":
+            physical = f"{ACCT}:policy/{physical}"
+            if policies.get(physical) is not None and physical not in owned:
+                raise DeployError(f"{physical} already exists (AlreadyExists)")
+        if rtype == "AWS::IAM::Role" and roles.get(physical) is not None and physical not in owned:
+            raise DeployError(f"Role {physical} already exists (EntityAlreadyExists)")
         resources[logical] = {"type": rtype, "physical": physical}
-        if rtype == "AWS::IAM::Role":
-            roles[physical] = role_doc(logical)
+    for logical, res in resources.items():
+        if res["type"] == "AWS::IAM::Role":
+            roles[res["physical"]] = role_doc(logical, res["physical"]) | {"stack_id": sid}
+        if res["type"] == "AWS::IAM::ManagedPolicy":
+            policies[res["physical"]] = {"stack_id": sid}
     for logical, res in (old or {}).get("resources", {}).items():
         if logical not in resources and res["type"] == "AWS::IAM::Role":
             roles.pop(res["physical"], None)
     outputs = {
-        "CfnExecutionRoleArn": f"{ACCT}:role/cce-a09-cfn-execution",
-        "HostPermissionsBoundaryArn": f"{ACCT}:policy/cce-a09-host-boundary",
-        "WatchdogRoleArn": f"{ACCT}:role/cce-a09-watchdog",
-        "WatchdogScheduleGroup": "cce-inference-watchdog",
+        "CfnExecutionRoleArn": f"{ACCT}:role/{resources['CfnExecutionRole']['physical']}",
+        "HostPermissionsBoundaryArn": resources["HostPermissionsBoundary"]["physical"],
+        "WatchdogRoleArn": f"{ACCT}:role/{resources['WatchdogRole']['physical']}",
+        "WatchdogScheduleGroup": resources["WatchdogScheduleGroup"]["physical"],
         "AllowedVpcId": kept["VpcId"],
         "AllowedSubnetId": kept["SubnetId"],
     }
     if "ValidationRole" in resources:
         outputs["ValidationRoleArn"] = f"{ACCT}:role/cce-a09-github-validation"
     return {
-        "id": (old or {}).get("id") or f"arn:aws:cloudformation:us-east-1:000000000000:stack/{name}/{uuid.uuid4()}",
+        "id": sid,
         "status": "UPDATE_COMPLETE" if old else "CREATE_COMPLETE",
         "params": {k: v for k, v in kept.items() if k in ("VpcId", "SubnetId", "InstanceType")}
         | ({k: v for k, v in kept.items() if k.startswith("GitHub")} if "ValidationRole" in resources else {}),
@@ -299,16 +398,18 @@ def cloudformation(op: str, o: dict[str, str]) -> int:
     kill_caller = False
     with state() as st:
         assert st is not None, "cloudformation needs a seeded state.json"
-        stacks = st.setdefault("stacks", {})
-        name, stack = find_stack(st, o.get("stack-name", ""))
+        stacks = regional(st).setdefault("stacks", {})
+        ref = o.get("stack-name", "")
+        name, stack = find_stack(st, ref)
+        by_id = ref.startswith("arn:")
         if op == "describe-stacks":
             if stack and stack["status"] == "DELETE_IN_PROGRESS" and not stack.get("delete_failed"):
                 stack["status"] = "DELETE_COMPLETE"  # the deletion completes between two describes
-            if not stack or stack["status"] == "DELETE_COMPLETE":
+            if not stack or (stack["status"] == "DELETE_COMPLETE" and not by_id):
                 return fail("ValidationError", f"Stack with id {o.get('stack-name')} does not exist", "DescribeStacks")
             out = {
                 "StackName": name,
-                "StackId": stack.get("id", f"arn:aws:cloudformation:us-east-1:000000000000:stack/{name}/seeded"),
+                "StackId": stack.get("id", stack_arn(name, "seeded")),
                 "StackStatus": stack["status"],
                 "Outputs": outputs(stack),
                 "Tags": [{"Key": k, "Value": v} for k, v in stack.get("tags", {}).items()],
@@ -319,11 +420,13 @@ def cloudformation(op: str, o: dict[str, str]) -> int:
         if op == "create-stack":
             if stack and stack["status"] != "DELETE_COMPLETE":
                 return fail("AlreadyExistsException", f"Stack [{name}] already exists", "CreateStack")
+            if stack:  # the deleted stack stays reachable by its StackId
+                regional(st).setdefault("deleted_stacks", {})[stack.get("id", name)] = stack
             tpl = o["template-body"].removeprefix("file://")
             assert Path(tpl).is_file() and o.get("role-arn") and o.get("on-failure") == "DELETE", o
             params = {p["ParameterKey"]: p["ParameterValue"] for p in json.loads(o["parameters"])}
             tags = {t["Key"]: t["Value"] for t in json.loads(o["tags"])}
-            sid = f"arn:aws:cloudformation:us-east-1:000000000000:stack/{name}/{uuid.uuid4()}"
+            sid = stack_arn(name, str(uuid.uuid4()))
             stacks[name] = {
                 "id": sid,
                 "status": "CREATE_IN_PROGRESS",
@@ -362,7 +465,11 @@ def cloudformation(op: str, o: dict[str, str]) -> int:
                 return 0
             if os.environ.get("FAKE_AWS_DEPLOY_FAIL") == "1":
                 return fail("ValidationError", "simulated deploy failure", "CreateChangeSet")
-            stacks[name] = deployed_base(st, name, body, params, stack)
+            try:
+                stacks[name] = deployed_base(st, name, body, params, stack)
+            except DeployError as exc:  # CloudFormation rolls back: nothing of it stays
+                print(f"\nFailed to create/update the stack: {exc}", file=sys.stderr)
+                return 255
             print(f"\nSuccessfully created/updated stack - {name}")
             return 0
         elif op == "get-template":
@@ -385,7 +492,9 @@ def cloudformation(op: str, o: dict[str, str]) -> int:
             print(json.dumps({"StackResourceSummaries": res}))
             return 0
         elif op == "describe-stack-events":
-            print(json.dumps({"StackEvents": (stack or {}).get("events", [])}))
+            if not stack or (stack["status"] == "DELETE_COMPLETE" and not by_id):  # as AWS: by name it is gone
+                return fail("ValidationError", f"Stack [{ref}] does not exist", "DescribeStackEvents")
+            print(json.dumps({"StackEvents": stack.get("events", [])}))
             return 0
         elif op == "delete-stack":
             if not stack:
@@ -393,19 +502,20 @@ def cloudformation(op: str, o: dict[str, str]) -> int:
             if os.environ.get("FAKE_AWS_DELETE_FAIL") == "1":
                 stack["status"] = "DELETE_FAILED"
                 stack["delete_failed"] = True
-                if IID in st.get("instances", {}):
+                if IID in regional(st).get("instances", {}):
                     sim("stop")
-                    st["instances"][IID]["terminated"] = True  # the instance went; the volume did not
+                    regional(st)["instances"][IID]["terminated"] = True  # the instance went; the volume did not
                 return 0
             stack["status"] = "DELETE_IN_PROGRESS"
-            inst = st.get("instances", {}).get(IID)
+            rg = regional(st)
+            inst = rg.get("instances", {}).get(IID)
             if inst and inst["tags"].get("aws:cloudformation:stack-id") == stack.get("id"):
                 sim("stop")
                 inst["terminated"] = True
-            if st.get("volumes", {}).get(VOL, {}).get("stack_id") == stack.get("id"):
-                st["volumes"].pop(VOL)
-            for key in [k for k, v in st.get("schedules", {}).items() if v.get("stack_id") == stack.get("id")]:
-                st["schedules"].pop(key)  # the in-stack watchdog goes with its stack
+            if rg.get("volumes", {}).get(VOL, {}).get("stack_id") == stack.get("id"):
+                rg["volumes"].pop(VOL)
+            for key in [k for k, v in rg.get("schedules", {}).items() if v.get("stack_id") == stack.get("id")]:
+                rg["schedules"].pop(key)  # the in-stack watchdog goes with its stack
             return 0
         else:
             return fail("InvalidAction", op)
@@ -447,10 +557,10 @@ def ssm(op: str, o: dict[str, str]) -> int:
         os.execvp("sleep", ["sleep", "3600"])  # noqa: S606 - the port-forwarding session, killed with its group
     with state() as st:
         assert st is not None, f"ssm {op} needs a seeded state.json"
-        params = st.setdefault("params", {})
+        params = regional(st).setdefault("params", {})
         name = o.get("name", "")
         if op == "describe-instance-information":
-            online = IID in st.get("instances", {}) and inst_state(st, IID) == "running"
+            online = IID in regional(st).get("instances", {}) and inst_state(st, IID) == "running"
             print(
                 json.dumps({"InstanceInformationList": [{"InstanceId": IID, "PingStatus": "Online"}] if online else []})
             )
@@ -482,14 +592,14 @@ def ssm(op: str, o: dict[str, str]) -> int:
 def scheduler(op: str, o: dict[str, str]) -> int:
     with state() as st:
         assert st is not None
-        schedules = st.setdefault("schedules", {})
+        schedules = regional(st).setdefault("schedules", {})
         key = f"{o.get('group-name', 'default')}/{o.get('name')}"
         if op == "create-schedule":
             if key in schedules:
                 return fail("ConflictException", key, "CreateSchedule")
             schedules[key] = {k: o.get(k) for k in ("schedule-expression", "start-date", "end-date")}
             schedules[key]["target"] = json.loads(o["target"])
-            print(json.dumps({"ScheduleArn": f"arn:aws:scheduler:us-east-1:000000000000:schedule/{key}"}))
+            print(json.dumps({"ScheduleArn": f"arn:aws:scheduler:{REGION}:000000000000:schedule/{key}"}))
             return 0
         if op == "get-schedule":
             if key not in schedules:
@@ -510,7 +620,7 @@ def fire_schedules() -> int:
     """What EventBridge Scheduler does at the schedule's time: call the target API with its input."""
     with state() as st:
         assert st is not None
-        for sched in st.get("schedules", {}).values():
+        for sched in regional(st).get("schedules", {}).values():
             target = sched["target"]
             assert target["Arn"] == "arn:aws:scheduler:::aws-sdk:ec2:stopInstances", target
             for iid in json.loads(target["Input"])["InstanceIds"]:
@@ -523,23 +633,25 @@ def fire_schedules() -> int:
 def seeded(key: str, o: dict[str, str], flag: str, field: str) -> int:
     with state() as st:
         assert st is not None
-        items = [x for x in st.get(key, []) if x.get(field) == o.get(flag)]
+        items = [x for x in regional(st).get(key, []) if x.get(field) == o.get(flag)]
         out_key = {"subnets": "Subnets", "images": "Images"}[key]
         print(json.dumps({out_key: items}))
     return 0
 
 
 def main(argv: list[str]) -> int:
+    global REGION
     state_dir = Path(os.environ["FAKE_AWS_DIR"])
     state_dir.mkdir(parents=True, exist_ok=True)
+    service, op = argv[0], argv[1]
+    o = opts(argv[2:])
+    REGION = o.get("region") or os.environ.get("AWS_REGION", "")
     with open(state_dir / "calls.jsonl", "a", encoding="utf-8") as fh:
         rec = {"ts": time.time(), "argv": argv, "profile": os.environ.get("AWS_PROFILE")}
-        rec["region"] = os.environ.get("AWS_REGION")
+        rec["region"] = REGION
         rec["key"] = caller_key()
         rec["env_static_key"] = bool(os.environ.get("AWS_ACCESS_KEY_ID"))
         fh.write(json.dumps(rec) + "\n")
-    service, op = argv[0], argv[1]
-    o = opts(argv[2:])
     if (service, op) == ("fake", "fire-schedules"):
         return fire_schedules()
     if (service, op) == ("fake", "complete-stack"):  # detached: CloudFormation finishing a creation on its own
@@ -585,6 +697,11 @@ def main(argv: list[str]) -> int:
                     return fail("NoSuchEntity", o["role-name"], "GetRole")
                 print(json.dumps({"Role": {"RoleName": o["role-name"], **role}}))
                 return 0
+            if op == "get-policy":
+                if st.get("policies", {}).get(o["policy-arn"]) is None:
+                    return fail("NoSuchEntity", o["policy-arn"], "GetPolicy")
+                print(json.dumps({"Policy": {"Arn": o["policy-arn"]}}))
+                return 0
     if (service, op) == ("sts", "get-caller-identity"):
         with state() as st:
             identities = (st or {}).get("identities")
@@ -601,25 +718,49 @@ def main(argv: list[str]) -> int:
     if (service, op) == ("service-quotas", "get-service-quota"):
         with state() as st:
             assert st is not None
-            print(json.dumps({"Quota": {"QuotaCode": o["quota-code"], "Value": st["quota"]}}))
+            print(json.dumps({"Quota": {"QuotaCode": o["quota-code"], "Value": regional(st)["quota"]}}))
         return 0
     if (service, op) == ("ec2", "describe-instance-type-offerings"):
         loc = multi(argv, "--filters")[-1].split("Values=", 1)[1]
         with state() as st:
             assert st is not None
-            offers = [{"InstanceType": "g6e.xlarge", "Location": loc}] if loc in st["offered_azs"] else []
+            offers = [{"InstanceType": "g6e.xlarge", "Location": loc}] if loc in regional(st)["offered_azs"] else []
             print(json.dumps({"InstanceTypeOfferings": offers}))
         return 0
     if (service, op) == ("ec2", "describe-vpcs"):
         with state() as st:
             assert st is not None
-            vpcs = {s["VpcId"] for s in st.get("subnets", [])} | set(st.get("vpcs", []))
-            print(json.dumps({"Vpcs": [{"VpcId": o["vpc-ids"]}] if o["vpc-ids"] in vpcs else []}))
+            vpcs = {s["VpcId"] for s in regional(st).get("subnets", [])} | set(regional(st).get("vpcs", []))
+            if o["vpc-ids"] not in vpcs:  # as AWS: an id of another region does not exist here
+                return fail("InvalidVpcID.NotFound", f"The vpc ID '{o['vpc-ids']}' does not exist", "DescribeVpcs")
+            print(json.dumps({"Vpcs": [{"VpcId": o["vpc-ids"]}]}))
         return 0
     if (service, op) == ("ec2", "describe-subnets"):
+        with state() as st:
+            assert st is not None
+            if not any(s.get("SubnetId") == o.get("subnet-ids") for s in regional(st).get("subnets", [])):
+                return fail("InvalidSubnetID.NotFound", f"The subnet ID '{o.get('subnet-ids')}' does not exist")
         return seeded("subnets", o, "subnet-ids", "SubnetId")
     if (service, op) == ("ec2", "describe-images"):
+        with state() as st:
+            assert st is not None
+            if not any(i.get("ImageId") == o.get("image-ids") for i in regional(st).get("images", [])):
+                return fail("InvalidAMIID.NotFound", f"The image id '[{o.get('image-ids')}]' does not exist")
         return seeded("images", o, "image-ids", "ImageId")
+    if (service, op) == ("pricing", "get-products"):
+        if REGION != "us-east-1":  # the Price List Query API has no endpoint in most regions
+            return fail("EndpointConnectionError", f"no pricing endpoint in {REGION}", "GetProducts")
+        flt = {f.split("Field=", 1)[1].split(",", 1)[0]: f.split("Value=", 1)[1] for f in multi(argv, "--filters")}
+        with state() as st:
+            prices = {**DEFAULT_PRICES, **(st or {}).get("prices", {})}
+        price = prices.get(flt.get("regionCode", ""))
+        product = {
+            "product": {"attributes": {"regionCode": flt.get("regionCode"), "instanceType": flt.get("instanceType")}},
+            "terms": {"OnDemand": {"T1": {"effectiveDate": "2026-11-01T00:00:00Z", "priceDimensions": {
+                "T1.D1": {"unit": "Hrs", "pricePerUnit": {"USD": price}}}}}},
+        }  # fmt: skip
+        print(json.dumps({"PriceList": [json.dumps(product)] if price else []}))
+        return 0
     if (service, op) == ("ec2", "describe-route-tables"):
         filters = multi(argv, "--filters")
         with state() as st:
@@ -628,7 +769,7 @@ def main(argv: list[str]) -> int:
             vpc = next((f.split("Values=")[1] for f in filters if "Name=vpc-id" in f), None)
             tables = [
                 t
-                for t in st.get("route_tables", [])
+                for t in regional(st).get("route_tables", [])
                 if (subnet and t.get("subnet") == subnet) or (vpc and t.get("main") and t.get("vpc") == vpc)
             ]
             print(json.dumps({"RouteTables": tables}))
@@ -640,7 +781,9 @@ def main(argv: list[str]) -> int:
         with state() as st:
             assert st is not None
             vols = [
-                {"VolumeId": v, "State": "available"} for v, d in st.get("volumes", {}).items() if d.get(field) == value
+                {"VolumeId": v, "State": "available"}
+                for v, d in regional(st).get("volumes", {}).items()
+                if d.get(field) == value
             ]
             print(json.dumps({"Volumes": vols}))
         return 0

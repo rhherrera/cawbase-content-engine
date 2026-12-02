@@ -10,7 +10,10 @@ identity checks before any write (wrong account, CLI and boto3 disagreeing, no c
 keys); plan and invalid requests write nothing; the base stack setup (create, idempotent, revoking a former CI/OIDC
 role, refusing to run while it is there); a retry with the same id spends nothing; reuse of a kept stack; every
 preflight refusal creates nothing; validation failure and cleanup failure reported apart; SIGTERM and SIGINT; the
-process killed with SIGKILL while the AWS-side watchdog still stops the instance; secrets never reach the evidence."""
+process killed with SIGKILL while the AWS-side watchdog still stops the instance; secrets never reach the evidence.
+Regions: the whole flow in us-west-2 with every call (children included) in that region, the base stacks of both
+regions coexisting (global IAM names), cross-region ids refused before any write, the regional price checked against
+the Price List API, and a failed creation diagnosed from the deleted stack's events read by StackId."""
 
 from __future__ import annotations
 
@@ -39,6 +42,9 @@ WRAPPER = DEPLOY / "bin" / "a09-aws-validation"
 REPO = DEPLOY.parent.parent
 ACCOUNT = "000000000000"
 VPC, SUBNET, AZ, AMI = "vpc-0aaaaaaaaaaaaaaaa", "subnet-0bbbbbbbbbbbbbbbb", "us-east-1a", "ami-0ccccccccccccccc0"
+# Oregon: other (fictitious) ids; VPC, subnet and AMI ids are regional
+VPC2, SUBNET2, AZ2, AMI2 = "vpc-0dddddddddddddddd", "subnet-0eeeeeeeeeeeeeeee", "us-west-2a", "ami-0ffffffffffffffff0"
+NET = {"us-east-1": (VPC, SUBNET, AZ, AMI), "us-west-2": (VPC2, SUBNET2, AZ2, AMI2)}
 AMI_PARAM = "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-24.04/latest/ami-id"
 BASE = "cce-a09-validation-base"
 PROFILE_KEY, ENV_KEY, OTHER_KEY = "sim-profile-access-key", "sim-env-access-key", "sim-other-access-key"
@@ -50,6 +56,19 @@ BASE_OUT = {
     "WatchdogScheduleGroup": "cce-inference-watchdog",
 }
 ACCESS = BASE_OUT  # the outputs the validation stacks use
+
+
+def base_out(region: str) -> dict[str, str]:
+    """The outputs of a region's base stack: us-east-1 keeps its names, us-west-2 suffixes them (global IAM)."""
+    sfx = "" if region == "us-east-1" else f"-{region}"
+    return {
+        "CfnExecutionRoleArn": f"arn:aws:iam::{ACCOUNT}:role/cce-a09-cfn-execution{sfx}",
+        "HostPermissionsBoundaryArn": f"arn:aws:iam::{ACCOUNT}:policy/cce-a09-host-boundary{sfx}",
+        "WatchdogRoleArn": f"arn:aws:iam::{ACCOUNT}:role/cce-a09-watchdog{sfx}",
+        "WatchdogScheduleGroup": "cce-inference-watchdog",
+    }
+
+
 READ_ONLY = re.compile(r"^(describe-|get-|list-|validate-)")
 
 
@@ -65,11 +84,12 @@ def load_ci() -> Any:
 ci = load_ci()
 
 
-def request(rid: str = "a09-1-sim-001", **over: Any) -> dict[str, Any]:
+def request(rid: str = "a09-1-sim-001", region: str = "us-east-1", **over: Any) -> dict[str, Any]:
     doc = json.loads((DEPLOY / "validation" / "request.example.json").read_text())
     doc["id"] = rid
-    doc["aws"] = {"account_id": ACCOUNT, "region": "us-east-1", "instance_type": "g6e.xlarge", "base_stack": BASE}
-    doc["network"] = {"vpc_id": VPC, "subnet_id": SUBNET, "availability_zone": AZ, "assign_public_ip": True}
+    vpc, subnet, az, _ = NET[region]
+    doc["aws"] = {"account_id": ACCOUNT, "region": region, "instance_type": "g6e.xlarge", "base_stack": BASE}
+    doc["network"] = {"vpc_id": vpc, "subnet_id": subnet, "availability_zone": az, "assign_public_ip": True}
     doc["ami"] = "resolve-latest"
     doc["stack"] = {"name": f"cce-inference-{rid}", "mode": "create", "after_run": "delete"}
     doc["limits"] = {"max_runtime_minutes": 60, "bootstrap_timeout_minutes": 15}
@@ -77,6 +97,78 @@ def request(rid: str = "a09-1-sim-001", **over: Any) -> dict[str, Any]:
     for key, value in over.items():
         doc[key] = value
     return doc
+
+
+def regional_state(region: str) -> dict[str, Any]:
+    vpc, subnet, az, ami = NET[region]
+    return {
+        "quota": 4.0,
+        "offered_azs": [az],
+        "subnets": [
+            {
+                "SubnetId": subnet,
+                "SubnetArn": f"arn:aws:ec2:{region}:{ACCOUNT}:subnet/{subnet}",
+                "VpcId": vpc,
+                "AvailabilityZone": az,
+                "State": "available",
+            }
+        ],
+        "route_tables": [
+            {
+                "subnet": subnet,
+                "Routes": [{"DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-0sim", "State": "active"}],
+            }
+        ],
+        "images": [
+            {
+                "ImageId": ami,
+                "Name": "Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 24.04) 20261119",
+                "ImageOwnerAlias": "amazon",  # the DescribeImages field name (real response shape)
+                "OwnerId": "898082745236",
+                "Public": True,
+                "State": "available",
+                "Architecture": "x86_64",
+            }
+        ],
+        "params": {AMI_PARAM: {"Value": ami, "Type": "String"}},
+        "stacks": {},
+        "instances": {},
+        "volumes": {},
+        "schedules": {},
+    }
+
+
+def base_stack(st: dict[str, Any], rg: dict[str, Any], region: str) -> None:
+    """A ready base stack in `rg` (a region's state) deployed from validation-base.yaml, with its global IAM."""
+    vpc, subnet, _, _ = NET[region]
+    out = base_out(region)
+    sid = f"arn:aws:cloudformation:{region}:{ACCOUNT}:stack/{BASE}/seeded"
+    role_exec, role_wd = out["CfnExecutionRoleArn"].split("/")[-1], out["WatchdogRoleArn"].split("/")[-1]
+    rg["stacks"][BASE] = {
+        "id": sid,
+        "status": "CREATE_COMPLETE",
+        "params": {"VpcId": vpc, "SubnetId": subnet, "InstanceType": "g6e.xlarge"},
+        "outputs": {**out, "AllowedVpcId": vpc, "AllowedSubnetId": subnet},
+        "resources": {
+            "CfnExecutionRole": {"type": "AWS::IAM::Role", "physical": role_exec},
+            "HostPermissionsBoundary": {
+                "type": "AWS::IAM::ManagedPolicy",
+                "physical": out["HostPermissionsBoundaryArn"],
+            },
+            "WatchdogRole": {"type": "AWS::IAM::Role", "physical": role_wd},
+            "WatchdogScheduleGroup": {"type": "AWS::Scheduler::ScheduleGroup", "physical": "cce-inference-watchdog"},
+        },
+        "template": ci.BASE_TEMPLATE.read_text(),
+    }
+
+    def svc_role(name: str, service: str) -> dict[str, Any]:
+        stmt = {"Effect": "Allow", "Principal": {"Service": service}, "Action": "sts:AssumeRole"}
+        doc = {"Statement": [stmt]}
+        return {"Arn": f"arn:aws:iam::{ACCOUNT}:role/{name}", "AssumeRolePolicyDocument": doc, "stack_id": sid}
+
+    st["roles"][role_exec] = svc_role(role_exec, "cloudformation.amazonaws.com")
+    st["roles"][role_wd] = svc_role(role_wd, "scheduler.amazonaws.com")
+    st["policies"][out["HostPermissionsBoundaryArn"]] = {"stack_id": sid}
 
 
 class FakeSts:
@@ -172,70 +264,34 @@ class CiSim(Sim):
         )
         self.profile: str | None = "sim-operator"
 
-    def seed(self, **over: Any) -> None:
-        body = ci.BASE_TEMPLATE.read_text()
-        base = {
-            "id": f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:stack/{BASE}/seeded",
-            "status": "CREATE_COMPLETE",
-            "params": {"VpcId": VPC, "SubnetId": SUBNET, "InstanceType": "g6e.xlarge"},
-            "outputs": {**BASE_OUT, "AllowedVpcId": VPC, "AllowedSubnetId": SUBNET},
-            "resources": {
-                "CfnExecutionRole": {"type": "AWS::IAM::Role", "physical": "cce-a09-cfn-execution"},
-                "HostPermissionsBoundary": {
-                    "type": "AWS::IAM::ManagedPolicy",
-                    "physical": BASE_OUT["HostPermissionsBoundaryArn"],
-                },
-                "WatchdogRole": {"type": "AWS::IAM::Role", "physical": "cce-a09-watchdog"},
-                "WatchdogScheduleGroup": {
-                    "type": "AWS::Scheduler::ScheduleGroup",
-                    "physical": "cce-inference-watchdog",
-                },
-            },
-            "template": body,
-        }
-
-        def svc_role(name: str, service: str) -> dict[str, Any]:
-            stmt = {"Effect": "Allow", "Principal": {"Service": service}, "Action": "sts:AssumeRole"}
-            return {"Arn": f"arn:aws:iam::{ACCOUNT}:role/{name}", "AssumeRolePolicyDocument": {"Statement": [stmt]}}
-
+    def seed(self, region: str = "us-east-1", **over: Any) -> None:
+        """The account with `region` as the fake's home region: its network, AMI and a ready base stack (IAM is
+        global: the base stack's roles and boundary). Other regions are added with add_region."""
         st: dict[str, Any] = {
+            "home_region": region,
             "identities": {
                 PROFILE_KEY: {"Account": ACCOUNT, "Arn": OPERATOR},
                 ENV_KEY: {"Account": ACCOUNT, "Arn": f"arn:aws:sts::{ACCOUNT}:assumed-role/SimSSO/operator"},
                 OTHER_KEY: {"Account": "111111111111", "Arn": "arn:aws:iam::111111111111:user/someone"},
             },
-            "roles": {
-                "cce-a09-cfn-execution": svc_role("cce-a09-cfn-execution", "cloudformation.amazonaws.com"),
-                "cce-a09-watchdog": svc_role("cce-a09-watchdog", "scheduler.amazonaws.com"),
-            },
-            "quota": 4.0,
-            "offered_azs": [AZ],
-            "subnets": [{"SubnetId": SUBNET, "VpcId": VPC, "AvailabilityZone": AZ, "State": "available"}],
-            "route_tables": [
-                {
-                    "subnet": SUBNET,
-                    "Routes": [{"DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-0sim", "State": "active"}],
-                }
-            ],
-            "images": [
-                {
-                    "ImageId": AMI,
-                    "Name": "Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 24.04) 20261119",
-                    "ImageOwnerAlias": "amazon",  # the DescribeImages field name (real response shape)
-                    "OwnerId": "898082745236",
-                    "Public": True,
-                    "State": "available",
-                    "Architecture": "x86_64",
-                }
-            ],
-            "params": {AMI_PARAM: {"Value": AMI, "Type": "String"}},
-            "stacks": {BASE: base},
-            "instances": {},
-            "volumes": {},
-            "schedules": {},
+            "roles": {},
+            "policies": {},
+            **regional_state(region),
         }
+        base_stack(st, st, region)
         st.update(over)
         (self.fake / "state.json").write_text(json.dumps(st, indent=1))
+        self.region = region
+
+    def add_region(self, region: str, *, with_base: bool = False) -> None:
+        """Another region's network and AMI (and, optionally, its ready base stack) next to the home region's."""
+
+        def pre(s: dict[str, Any]) -> None:
+            rg = s.setdefault("regions", {}).setdefault(region, regional_state(region))
+            if with_base:
+                base_stack(s, rg, region)
+
+        self.patch_state(pre)
 
     def state(self) -> dict[str, Any]:
         return json.loads((self.fake / "state.json").read_text())
@@ -246,10 +302,12 @@ class CiSim(Sim):
         (self.fake / "state.json").write_text(json.dumps(st, indent=1))
 
     def host_reads_key_from_ssm(self, stack: str) -> None:
-        """server.env as bootstrap.sh writes it on AWS: the API key comes from SSM at every server start."""
+        """server.env as bootstrap.sh writes it on AWS: the API key comes from SSM at every server start, in the
+        stack's region (bootstrap.sh --region ${AWS::Region})."""
         with self.env_file.open("a") as fh:
             fh.write(f"CCE_API_KEY_FILE={self.tmp / 'host-api-key'}\n")
-            fh.write(f"CCE_API_KEY_SSM_PARAM=/cce/inference/validation/{stack}/api-key\nCCE_AWS_REGION=us-east-1\n")
+            fh.write(f"CCE_API_KEY_SSM_PARAM=/cce/inference/validation/{stack}/api-key\n")
+            fh.write(f"CCE_AWS_REGION={self.region}\n")
 
     def write_request(self, doc: dict[str, Any]) -> Path:
         path = self.tmp / "requests" / f"{doc['id']}.json"
@@ -344,7 +402,12 @@ def test_the_example_request_is_valid_fictitious_and_within_its_spend_ceiling():
         (lambda d: d["stack"].update(after_run="keep"), "stack.after_run"),
         (lambda d: d["authorization"].update(spend_approved=False), "spend_approved and network_approved"),
         (lambda d: d["authorization"].update(max_spend_usd=1), "below the worst case"),
-        (lambda d: d["aws"].update(region="us-west-2"), "aws.region"),
+        (lambda d: d["aws"].update(region="eu-west-1"), "aws.region: one of ['us-east-1', 'us-west-2']"),
+        (
+            lambda d: d["aws"].update(region="us-west-2"),
+            "network.availability_zone: an Availability Zone of aws.region",
+        ),
+        (lambda d: d["network"].update(availability_zone="us-west-2a"), "network.availability_zone"),
         (lambda d: d["aws"].update(instance_type="g6.xlarge"), "aws.instance_type"),
         (lambda d: d["aws"].pop("account_id"), "aws: missing ['account_id']"),
         (lambda d: d["aws"].update(account_id=123456789012), "aws.account_id"),
@@ -1039,7 +1102,7 @@ def test_plan_of_a_claimed_id_reports_the_duplicate_without_writing(cs: CiSim):
 
 
 def test_setup_creates_the_base_stack_idempotently_and_only_with_apply(cs: CiSim):
-    cs.patch_state(lambda s: (s["stacks"].pop(BASE), s.update(roles={})))
+    cs.patch_state(lambda s: (s["stacks"].pop(BASE), s.update(roles={}, policies={})))
     req = cs.write_request(request())
     r = cs.ci("setup", *cs.common(req, cs.tmp / "ev-s1"))
     assert r.returncode == 0 and "plan only" in r.stdout, r.stdout + r.stderr
@@ -1100,3 +1163,229 @@ def test_the_wrapper_runs_the_orchestrator_in_the_controller_environment():
     text = WRAPPER.read_text()
     assert os.access(WRAPPER, os.X_OK) and "validation/aws_validation.py" in text
     assert "--extra aws" in text and "--frozen" in text and "gh " not in text
+
+
+# --- regions: us-east-1 and us-west-2 ---------------------------------------------------------------------------------
+
+
+def test_the_supported_regions_are_the_manifest_price_table_and_the_base_template_rule():
+    assert ci.supported_regions() == ["us-east-1", "us-west-2"]
+    rule = ci.BASE_TEMPLATE.read_text().split("\nRules:\n", 1)[1].split("\nConditions:\n", 1)[0]
+    assert set(re.findall(r"!Equals \[!Ref AWS::Region, ([a-z0-9-]+)\]", rule)) == set(ci.supported_regions())
+    assert ci.base_iam_names("us-east-1") == {
+        "CfnExecutionRole": "cce-a09-cfn-execution",
+        "WatchdogRole": "cce-a09-watchdog",
+        "HostPermissionsBoundary": "cce-a09-host-boundary",
+    }  # the names the us-east-1 base stack was created with: never renamed (no replacement)
+    assert set(ci.base_iam_names("us-west-2").values()) == {
+        "cce-a09-cfn-execution-us-west-2",
+        "cce-a09-watchdog-us-west-2",
+        "cce-a09-host-boundary-us-west-2",
+    }
+    for region in ci.supported_regions():
+        assert ci.aws_env(None, region, base={})["AWS_REGION"] == region
+        assert ci.aws_env(None, region, base={"AWS_REGION": "eu-west-1"})["AWS_DEFAULT_REGION"] == region
+    with pytest.raises(ci.Refused, match="not supported"):
+        ci.aws_env(None, "eu-west-1", base={})
+
+
+def test_the_spend_ceiling_uses_the_price_of_the_request_region(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    m = json.loads(ci.MANIFEST.read_text())
+    m["aws"]["on_demand_usd_per_hour"]["regions"]["us-west-2"]["value"] = 3.0
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(m))
+    monkeypatch.setenv("CCE_MANIFEST", str(path))
+    east, west = request(), request(region="us-west-2")
+    minutes = 60 + ci.WATCHDOG_GRACE_MIN + ci.WATCHDOG_RATE_MIN
+    assert ci.worst_case_usd(east) == round(1.861 * minutes / 60, 2)
+    assert ci.worst_case_usd(west) == round(3.0 * minutes / 60, 2)
+    for doc in (east, west):
+        doc["limits"]["max_runtime_minutes"] = 240
+        doc["authorization"]["max_spend_usd"] = 10
+    assert ci.validate_request(east) == []  # 1.861 USD/h x 265 min = 8.22
+    (err,) = ci.validate_request(west)  # 3 USD/h x 265 min = 13.25
+    assert "below the worst case" in err and "13.25 USD of g6e.xlarge in us-west-2" in err
+
+
+def test_new_request_runs_end_to_end_in_us_west_2_with_every_call_in_that_region(cs: CiSim):
+    """The whole local flow in Oregon: the request's region reaches the CLI, boto3, SSM, CloudFormation, the
+    Scheduler, the controller and gpu-validation.py. Only the Price List read goes to its us-east-1 endpoint, filtered
+    by the request's region. The us-west-2 base stack uses its own (suffixed) IAM names."""
+    cs.seed(region="us-west-2")
+    doc = request("a09-1-sim-west", region="us-west-2")
+    cs.host_reads_key_from_ssm(doc["stack"]["name"])
+    req = cs.write_request(doc)
+    r = cs.run_ci(req)
+    assert r.returncode == 0, r.stdout + r.stderr + (cs.cievidence / "gpu-validation.log").read_text()
+    out = cs.evj("outcome.json")
+    assert out["validation"] == "validated" and out["region"] == "us-west-2" and out["cleanup_in_run"] == "verified"
+    assert "(us-west-2, stack" in r.stdout
+    pre = cs.evj("preflight.json")
+    assert pre["region"] == "us-west-2" and pre["identity"]["boto3_region"] == "us-west-2"
+    assert pre["network"]["availability_zone"] == AZ2 and pre["ami"] == pre["ami"] | {"ImageId": AMI2}
+    assert pre["price"] == pre["price"] | {"region": "us-west-2", "usd_per_hour_aws": 1.861, "usd_per_hour_used": 1.861}
+    assert pre["base_stack"]["iam_names"] == ci.base_iam_names("us-west-2") and pre["base_stack"]["ready"]
+    calls = cs.calls()
+    pricing = [c for c in calls if c["argv"][:2] == ["pricing", "get-products"]]
+    assert pricing and {c["region"] for c in pricing} == {"us-east-1"}
+    assert all("Type=TERM_MATCH,Field=regionCode,Value=us-west-2" in c["argv"] for c in pricing)
+    assert {c["region"] for c in calls if c not in pricing} == {"us-west-2"}  # children and host included
+    assert {c["region"] for c in cs.sts.calls} == {"us-west-2"}  # boto3's own chain
+    st = cs.state()
+    claim = json.loads(st["params"][ci.LEDGER_PREFIX + doc["id"]]["Value"])
+    assert claim["region"] == "us-west-2" and claim["status"] == "validated"
+    stack = st["stacks"][doc["stack"]["name"]]
+    assert ci.arn_region(stack["id"]) == "us-west-2" and stack["role"] == base_out("us-west-2")["CfnExecutionRoleArn"]
+    p = stack["params"]
+    assert (p["SubnetId"], p["AvailabilityZone"], p["ImageId"]) == (SUBNET2, AZ2, AMI2)
+    assert p["HostPermissionsBoundaryArn"].endswith("policy/cce-a09-host-boundary-us-west-2")
+    assert p["WatchdogRoleArn"].endswith("role/cce-a09-watchdog-us-west-2")
+    # the controller configuration (the real AWS example) gets the request's region
+    run = ci.Run(doc, cs.tmp / "ev-cfg", cs.tmp / "work-cfg")
+    run.iid = "i-0sim"
+    run.workdir.mkdir(parents=True)
+    run.ev.mkdir(parents=True)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.delenv("CCE_CI_CONTROLLER_TEMPLATE", raising=False)
+        assert '\nregion = "us-west-2"\n' in run.controller_config().read_text()
+    assert cs.evj("cleanup-run.json")["region"] == "us-west-2"
+
+
+def test_the_base_stacks_of_both_regions_coexist_with_their_own_iam_names(cs: CiSim):
+    """us-east-1 has its base stack (original names); setup in us-west-2 creates another one whose global IAM names
+    are suffixed with the region: nothing of us-east-1 changes and both regions are ready."""
+    cs.add_region("us-west-2")
+    east_before = cs.state()["stacks"][BASE]
+    west = cs.write_request(request("a09-1-sim-west", region="us-west-2"))
+    r = cs.ci("setup", *cs.common(west, cs.tmp / "ev-plan"))
+    assert r.returncode == 0 and "plan only" in r.stdout, r.stdout + r.stderr
+    before = cs.evj("setup.json", cs.tmp / "ev-plan")["before"]
+    assert before["region"] == "us-west-2" and before["action"] == "create" and before["iam_conflicts"] == []
+    assert before["iam_names"] == ci.base_iam_names("us-west-2") and cs.writes() == []
+    r = cs.ci("setup", *cs.common(west, cs.tmp / "ev-apply"), "--apply")
+    assert r.returncode == 0, r.stdout + r.stderr
+    after = cs.evj("setup.json", cs.tmp / "ev-apply")["after"]
+    assert after["ready"] is True and after["region_mismatch"] == [] and after["iam_conflicts"] == []
+    deploys = [c for c in cs.calls() if c["argv"][:2] == ["cloudformation", "deploy"]]
+    assert [c["region"] for c in deploys] == ["us-west-2"]
+    st = cs.state()
+    west_stack = st["regions"]["us-west-2"]["stacks"][BASE]
+    assert (
+        ci.arn_region(west_stack["id"]) == "us-west-2"
+        and west_stack["outputs"] | base_out("us-west-2") == (west_stack["outputs"])
+    )
+    assert st["stacks"][BASE] == east_before  # us-east-1: same stack, same names, nothing replaced
+    roles = set(st["roles"])
+    assert {"cce-a09-cfn-execution", "cce-a09-watchdog"} <= roles
+    assert {"cce-a09-cfn-execution-us-west-2", "cce-a09-watchdog-us-west-2"} <= roles
+    assert {base_out(r)["HostPermissionsBoundaryArn"] for r in ("us-east-1", "us-west-2")} <= set(st["policies"])
+    # both regions plan ready; setup in us-east-1 changes nothing there
+    for name, region in (("east", "us-east-1"), ("west", "us-west-2")):
+        req = cs.write_request(request(f"a09-1-sim-{name}", region=region))
+        r = cs.ci(*cs.run_args(req, cs.tmp / f"ev-plan-{name}", cmd="plan"))
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert cs.evj("plan.json", cs.tmp / f"ev-plan-{name}")["base_stack"]["region"] == region
+    east = cs.write_request(request("a09-1-sim-east"))
+    r = cs.ci("setup", *cs.common(east, cs.tmp / "ev-east"), "--apply")
+    assert r.returncode == 0 and cs.evj("setup.json", cs.tmp / "ev-east")["deploy"] == "no_changes"
+
+
+def test_a_base_stack_iam_name_taken_outside_it_is_refused_before_deploying(cs: CiSim):
+    """IAM is global: if a name the us-west-2 base stack needs already exists outside it, setup refuses (exit 2)
+    without writing, plan or --apply."""
+    cs.add_region("us-west-2")
+    cs.patch_state(
+        lambda s: s["roles"].update(
+            {"cce-a09-watchdog-us-west-2": {"Arn": f"arn:aws:iam::{ACCOUNT}:role/cce-a09-watchdog-us-west-2"}}
+        )
+    )
+    west = cs.write_request(request("a09-1-sim-west", region="us-west-2"))
+    for extra in ([], ["--apply"]):
+        r = cs.ci("setup", *cs.common(west, cs.tmp / f"ev{len(extra)}"), *extra)
+        assert r.returncode == 2, r.stdout + r.stderr
+        assert "role cce-a09-watchdog-us-west-2 exists outside base stack" in r.stderr
+    assert cs.writes() == [] and BASE not in cs.state()["regions"]["us-west-2"]["stacks"]
+
+
+@pytest.mark.parametrize(
+    ("case", "cmd", "expect"),
+    [
+        ("vpc_of_us_east_1", "setup", f"VPC {VPC} not found in us-west-2"),
+        ("subnet_of_us_east_1", "setup", f"subnet {SUBNET} not found in us-west-2"),
+        ("ami_of_us_east_1", "plan", f"AMI {AMI} not found in us-west-2 (AMI ids are regional)"),
+        ("base_outputs_of_us_east_1", "plan", "CfnExecutionRoleArn="),
+        ("base_stack_id_of_us_east_1", "plan", "StackId in 'us-east-1'"),
+        ("reused_stack_of_us_east_1", "plan", "is not in us-west-2"),
+        ("aws_price_higher", "plan", "more than the manifest's 1.861: update manifest.json"),
+        ("no_aws_price", "plan", "expected one Linux on-demand price of g6e.xlarge in us-west-2"),
+    ],
+)
+def test_cross_region_and_price_errors_are_refused_before_any_write(cs: CiSim, case: str, cmd: str, expect: str):
+    """A us-west-2 request whose ids belong to us-east-1 (or whose base stack or reused stack is not of us-west-2),
+    or whose regional price does not hold against AWS: refused by plan/setup, nothing written."""
+    cs.seed(region="us-west-2")
+    cs.add_region("us-east-1", with_base=True)  # Virginia's network, AMI and base stack exist too
+    doc = request("a09-1-sim-west", region="us-west-2")
+    if case == "vpc_of_us_east_1":
+        doc["network"]["vpc_id"] = VPC
+    elif case == "subnet_of_us_east_1":
+        doc["network"]["subnet_id"] = SUBNET
+    elif case == "ami_of_us_east_1":
+        doc["ami"] = AMI
+    elif case == "base_outputs_of_us_east_1":
+        cs.patch_state(lambda s: s["stacks"][BASE]["outputs"].update(base_out("us-east-1")))
+    elif case == "base_stack_id_of_us_east_1":
+        cs.patch_state(lambda s: s["stacks"][BASE].update(id=f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:stack/x/y"))
+    elif case == "reused_stack_of_us_east_1":
+        doc["stack"] = {"name": "cce-inference-a09-keep", "mode": "reuse", "after_run": "keep-stopped"}
+        sid = f"arn:aws:cloudformation:us-east-1:{ACCOUNT}:stack/cce-inference-a09-keep/z"
+        cs.patch_state(
+            lambda s: s["stacks"].update({"cce-inference-a09-keep": {"id": sid, "status": "CREATE_COMPLETE"}})
+        )
+    elif case == "aws_price_higher":
+        cs.patch_state(lambda s: s.update(prices={"us-west-2": "2.5000000000"}))
+    elif case == "no_aws_price":
+        cs.patch_state(lambda s: s.update(prices={"us-west-2": ""}))
+    req = cs.write_request(doc)
+    args = cs.run_args(req, cs.tmp / "ev", cmd="plan") if cmd == "plan" else ["setup", *cs.common(req, cs.tmp / "ev")]
+    r = cs.ci(*args)
+    assert r.returncode == 2, r.stdout + r.stderr
+    assert expect in r.stdout + r.stderr, r.stdout + r.stderr
+    assert cs.writes() == [] and not any(k.startswith("/cce/") for k in cs.state()["params"])
+    if cmd == "plan":  # the same request would not run either: refused before the claim
+        r = cs.run_ci(req)
+        assert r.returncode == 2 and "REFUSED (nothing claimed or created)" in r.stderr, r.stderr
+        assert cs.writes() == [] and cs.calls_of("cloudformation", "create-stack") == 0
+
+
+def test_a_failed_creation_is_diagnosed_from_the_deleted_stacks_events_by_stack_id(cs: CiSim):
+    """Regression (`DELETE_COMPLETE []`): CreateStack fails for lack of capacity and CloudFormation deletes the stack
+    (--on-failure DELETE). By name the stack and its events no longer exist; by the StackId saved at creation they
+    do: the failure names the resource and AWS's reason, the events are kept in the evidence, the cleanup verifies."""
+    doc = request()
+    r = cs.run_ci(cs.write_request(doc), env={"FAKE_AWS_CREATE_FAIL": "1"})
+    assert r.returncode == 1, r.stdout + r.stderr
+    out = cs.evj("outcome.json")
+    assert "DELETE_COMPLETE []" not in out["validation"]
+    assert "Host CREATE_FAILED" in out["validation"] and "not have sufficient g6e.xlarge capacity" in out["validation"]
+    assert f"({AZ})" in out["validation"] and out["cleanup_in_run"] == "verified"
+    prov = cs.evj("provision.json")
+    sid = prov["stack_id"]
+    assert sid.startswith("arn:aws:cloudformation:us-east-1:") and prov["owner"]["stack_id"] == sid
+    fail = prov["stack_failure"]
+    assert fail["status"] == "DELETE_COMPLETE" and fail["stack_ref"] == sid
+    assert fail["root_cause"]["LogicalResourceId"] == "Host"  # not the volume whose creation was cancelled
+    assert [e["LogicalResourceId"] for e in fail["failed_events"]] == ["Host", "WeightsVolume"]  # oldest first
+    events = cs.evj("stack-events.json")
+    assert events["stack_ref"] == sid and events["events"][-1]["ResourceStatus"] == "DELETE_COMPLETE"
+    reads = [c["argv"] for c in cs.calls() if c["argv"][:2] == ["cloudformation", "describe-stack-events"]]
+    assert reads and all(a[a.index("--stack-name") + 1] == sid for a in reads)  # never by name
+    # by name AWS would have answered "does not exist": the old diagnosis
+    by_name = subprocess.run(
+        [str(cs.tmp / "aws"), "cloudformation", "describe-stack-events", "--stack-name", doc["stack"]["name"]],
+        env={**cs.env, "AWS_REGION": "us-east-1"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert by_name.returncode != 0 and "does not exist" in by_name.stderr

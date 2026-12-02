@@ -111,14 +111,18 @@
     "vcpu": 4,
     "memory_mib": 32768,
     "on_demand_usd_per_hour": {
-      "value": 1.861,
-      "source": "AWS Price List API, us-east-1, Linux on-demand, effective 2026-11-01, checked 2026-11-20 (docs/inference-deployment.md §4.2); used by deploy/inference/validation for the spend ceiling of a validation request"
+      "source": "AWS Price List API (GetProducts: regionCode, Linux, Shared tenancy, no pre-installed software, capacitystatus Used), Linux on-demand per region (docs/inference-deployment.md §4.2). The supported regions of the local validation are the keys of `regions`; deploy/inference/validation uses the request's region for the spend ceiling and checks it against the Price List API before any write",
+      "regions": {
+        "us-east-1": {"value": 1.861, "effective": "2026-11-01", "checked": "2026-12-01"},
+        "us-west-2": {"value": 1.861, "effective": "2026-11-01", "checked": "2026-12-01"}
+      }
     },
     "model": "qwen3.6-27b-q8_0",
     "status": "target PENDING real validation (user decision 2026-11-20)",
     "ami_ssm_parameter": "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-24.04/latest/ami-id",
     "ami_seen": {
-      "us-east-1": "ami-0fcbed7f428844048 (Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 24.04) 20261119)"
+      "us-east-1": "ami-0fcbed7f428844048 (Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 24.04) 20261119)",
+      "us-west-2": "ami-07949cf3c630141f0 (Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 24.04) 20261120, read 2026-12-01)"
     },
     "historical": {
       "instance_type": "g6.xlarge",
