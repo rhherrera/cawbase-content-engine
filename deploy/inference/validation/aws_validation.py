@@ -16,11 +16,12 @@ The request is a LOCAL file outside the checkout (it holds the account, the netw
 the work directory are local too (default: $XDG_STATE_HOME or ~/.local/state, `cce-inference/a09-validation/<id>/`).
 AWS credentials come from the standard chain (environment, AWS_PROFILE, SSO, temporary credentials) or `--profile`;
 the same identity and the request's `aws.region` (the single source of the region: us-east-1 or us-west-2, the keys
-of manifest.json aws.on_demand_usd_per_hour.regions) are passed to the AWS CLI, to boto3 and to every child process
-(SSM, CloudFormation, EventBridge Scheduler, the controller, gpu-validation.py). The one call outside that region is
-the read of the AWS Price List API, whose endpoint is us-east-1 and whose filter is the request's region. Before any
-write, STS must report the same identity through the CLI and through boto3, in the request's `aws.account_id` and
-region; the plan refuses a VPC, subnet, Availability Zone, AMI or stack of another region.
+of manifest.json aws.instance_types.<primary>.on_demand_usd_per_hour.regions) are passed to the AWS CLI, to boto3 and
+to every child process (SSM, CloudFormation, EventBridge Scheduler, the controller, gpu-validation.py). The one call
+outside that region is the read of the AWS Price List API, whose endpoint is us-east-1 and whose filter is the
+request's region. Before any write, STS must report the same identity through the CLI and through boto3, in the
+request's `aws.account_id` and region; the plan refuses a VPC, subnet, Availability Zone, AMI or stack of another
+region.
 
 `run`: preflight with no side effects (identity, account and region, base stack, quota, network, AMI, configuration,
 regional price and spend ceiling, optional parity ZIP) -> claim the id -> step A (stack with its AWS-side watchdog,
@@ -95,6 +96,7 @@ WATCHDOG_GRACE_MIN = 15  # the watchdog starts this long after the run's time li
 WATCHDOG_RATE_MIN = 10
 WATCHDOG_WINDOW_H = 3
 CLEANUP_RESERVE_S = 25 * 60  # kept out of the gpu-validation budget for the in-run cleanup
+MIN_VALIDATION_S = 600  # gpu-validation.py needs at least this long (see Run.gpu_validation)
 BOOT_DONE = "units installed; server started"
 DEFAULT_PROFILES = ["reference-8k-1slot", "candidate-16k-1slot", "candidate-16k-2slot"]
 CREDENTIAL_ENV = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
@@ -137,6 +139,14 @@ class Duplicate(Exception):
 
 class ValidationFailed(Exception):
     pass
+
+
+class StackCreationFailed(ValidationFailed):
+    """The stack's creation failed (rollback, failure, deletion); `failure` holds its status and events."""
+
+    def __init__(self, message: str, failure: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.failure = failure
 
 
 class Interrupted(BaseException):
@@ -188,10 +198,29 @@ def manifest() -> dict[str, Any]:
     return data
 
 
-def regional_prices() -> dict[str, dict[str, Any]]:
-    """Linux on-demand price of the instance type per supported region (manifest.json); its keys are the regions the
-    validation supports (validation-base.yaml allows the same ones)."""
-    prices: dict[str, dict[str, Any]] = manifest()["aws"]["on_demand_usd_per_hour"]["regions"]
+def instance_types() -> dict[str, dict[str, Any]]:
+    """The instance types a validation may launch (manifest.json aws.instance_types): the primary target and its
+    capacity alternative, same GPU, model and profile."""
+    types: dict[str, dict[str, Any]] = manifest()["aws"]["instance_types"]
+    return types
+
+
+def primary_type() -> str:
+    return str(manifest()["aws"]["instance_type"])
+
+
+def capacity_sequence() -> list[str]:
+    """The only sequence a request may declare (manifest.json aws.capacity_fallback): the primary first, then the
+    alternative launched only after a confirmed EC2 capacity rejection of the primary."""
+    return [str(t) for t in manifest()["aws"]["capacity_fallback"]]
+
+
+def regional_prices(instance_type: str | None = None) -> dict[str, dict[str, Any]]:
+    """Linux on-demand price of an instance type (default: the primary) per supported region (manifest.json); the
+    primary's keys are the regions the validation supports (validation-base.yaml allows the same ones)."""
+    prices: dict[str, dict[str, Any]] = instance_types()[instance_type or primary_type()]["on_demand_usd_per_hour"][
+        "regions"
+    ]
     return prices
 
 
@@ -199,15 +228,23 @@ def supported_regions() -> list[str]:
     return sorted(regional_prices())
 
 
-def aws_target(region: str | None = None) -> dict[str, Any]:
-    """The AWS target of the manifest; with a supported `region`, also its hourly price there."""
+def request_types(req: dict[str, Any]) -> list[str]:
+    """The instance types of a request, in launch order: `aws.instance_types` (the declared capacity sequence) or
+    the single `aws.instance_type`."""
+    aws = req["aws"]
+    return list(aws["instance_types"]) if aws.get("instance_types") else [aws["instance_type"]]
+
+
+def aws_target(region: str | None = None, instance_type: str | None = None) -> dict[str, Any]:
+    """An AWS target of the manifest (default: the primary type); with a supported `region`, also its hourly price."""
     m = manifest()
+    itype = instance_type or primary_type()
     target: dict[str, Any] = {
-        "instance_type": m["aws"]["instance_type"],
-        "vcpu": int(m["aws"]["vcpu"]),
+        "instance_type": itype,
+        "vcpu": int(instance_types()[itype]["vcpu"]),
         "model": m["targets"]["aws"],
     }
-    prices = regional_prices()
+    prices = regional_prices(itype)
     if region in prices:
         target |= {"region": region, "usd_per_hour": float(prices[region]["value"])}
     return target
@@ -252,11 +289,14 @@ def _int(obj: dict[str, Any], key: str, lo: int, hi: int, where: str, errors: li
         errors.append(f"{where}.{key}: integer between {lo} and {hi}")
 
 
-def worst_case_usd(req: dict[str, Any], usd_per_hour: float | None = None) -> float:
+def worst_case_usd(req: dict[str, Any], usd_per_hour: float | None = None, instance_type: str | None = None) -> float:
     """Instance cost if it ran until the watchdog's first stop after the run's time limit (EBS apart), at the price of
-    the request's region (or `usd_per_hour`, the one the preflight verified against AWS)."""
+    `instance_type` (default: the request's first) in the request's region (or `usd_per_hour`, the one the preflight
+    verified against AWS). For a later attempt this bounds its cost from above: it starts after the run did, and the
+    time limit and the watchdog are those of the run (never reset)."""
     minutes = int(req["limits"]["max_runtime_minutes"]) + WATCHDOG_GRACE_MIN + WATCHDOG_RATE_MIN
-    price = usd_per_hour if usd_per_hour is not None else float(aws_target(req["aws"]["region"])["usd_per_hour"])
+    itype = instance_type or request_types(req)[0]
+    price = usd_per_hour if usd_per_hour is not None else float(aws_target(req["aws"]["region"], itype)["usd_per_hour"])
     return round(price * minutes / 60, 2)
 
 
@@ -297,7 +337,8 @@ def validate_request(doc: Any) -> list[str]:
         spend = auth.get("max_spend_usd")
         if not isinstance(spend, int | float) or isinstance(spend, bool) or not 0 < spend <= 100:
             e.append("authorization.max_spend_usd: number in (0, 100]")
-    aws = _keys(top.get("aws"), "aws", {"account_id", "region", "instance_type"}, {"base_stack"}, e)
+    aws = _keys(top.get("aws"), "aws", {"account_id", "region"}, {"base_stack", "instance_type", "instance_types"}, e)
+    sequence_ok = False
     if aws:
         if not isinstance(aws.get("account_id"), str) or not ACCOUNT_RE.match(aws["account_id"]):
             e.append(
@@ -307,9 +348,33 @@ def validate_request(doc: Any) -> list[str]:
         if not isinstance(base, str) or not BASE_STACK_RE.match(base):
             e.append("aws.base_stack: a CloudFormation stack name")
         if aws.get("region") not in supported_regions():
-            e.append(f"aws.region: one of {supported_regions()} (manifest.json aws.on_demand_usd_per_hour.regions)")
-        if aws.get("instance_type") != target["instance_type"]:
-            e.append(f"aws.instance_type: must be {target['instance_type']} (manifest.json aws.instance_type)")
+            e.append(
+                f"aws.region: one of {supported_regions()} "
+                "(manifest.json aws.instance_types.<type>.on_demand_usd_per_hour.regions)"
+            )
+        known_types = sorted(instance_types())
+        if ("instance_type" in aws) == ("instance_types" in aws):
+            e.append(
+                f"aws: exactly one of instance_type (one of {known_types}) or instance_types "
+                f"(the capacity sequence {capacity_sequence()})"
+            )
+        elif "instance_type" in aws:
+            if aws["instance_type"] not in known_types:
+                e.append(f"aws.instance_type: one of {known_types} (manifest.json aws.instance_types)")
+            else:
+                sequence_ok = True
+        elif aws["instance_types"] != capacity_sequence():
+            e.append(
+                f"aws.instance_types: exactly {capacity_sequence()} in that order (manifest.json aws.capacity_fallback:"
+                " the alternative is launched only after a confirmed capacity rejection of the first)"
+            )
+        else:
+            sequence_ok = True
+        if sequence_ok and aws.get("region") in supported_regions():
+            for itype in request_types(top):
+                if aws["region"] not in regional_prices(itype):
+                    e.append(f"aws.instance_types: no price of {itype} in {aws['region']} in manifest.json")
+                    sequence_ok = False
     if top.get("model") != target["model"]:
         e.append(f"model: must be {target['model']} (manifest.json targets.aws)")
     net = _keys(
@@ -350,6 +415,8 @@ def validate_request(doc: Any) -> list[str]:
             e.append('stack.mode: "create" (new stack) or "reuse" (an existing stopped stack)')
         if stack.get("after_run") not in ("keep-stopped", "delete"):
             e.append('stack.after_run: "keep-stopped" (kept for A09-2) or "delete" (removed after the run)')
+        if aws and "instance_types" in aws and stack.get("mode") == "reuse":
+            e.append("aws.instance_types: only with stack.mode create (a reused stack already has its instance type)")
     limits = _keys(top.get("limits"), "limits", {"max_runtime_minutes"}, {"bootstrap_timeout_minutes"}, e)
     if limits:
         _int(limits, "max_runtime_minutes", 60, 480, "limits", e)
@@ -386,12 +453,13 @@ def validate_request(doc: Any) -> list[str]:
             sha = par.get("sha256")
             if sha is not None and (not isinstance(sha, str) or not SHA_RE.match(sha)):
                 e.append("parity.sha256: 64 lowercase hex characters (optional)")
-    if not e and auth and limits:
-        cost = worst_case_usd(top)
+    if not e and auth and limits and sequence_ok:
+        first = request_types(top)[0]
+        cost = worst_case_usd(top, instance_type=first)
         if cost > auth["max_spend_usd"]:
             e.append(
                 f"authorization.max_spend_usd: {auth['max_spend_usd']} is below the worst case of the time limit "
-                f"({cost} USD of {target['instance_type']} in {top['aws']['region']} until the watchdog stops it)"
+                f"({cost} USD of {first} in {top['aws']['region']} until the watchdog stops it)"
             )
     return e
 
@@ -584,7 +652,7 @@ def verify_price(aws: Aws, instance_type: str) -> dict[str, Any]:
     """Read-only: the Linux on-demand price of `instance_type` in the request's region, from the AWS Price List API
     (endpoint us-east-1, filtered by regionCode), against the manifest's. A higher AWS price would understate the
     spend ceiling: refused. The ceiling uses the higher of the two."""
-    manifest_price = float(aws_target(aws.region)["usd_per_hour"])
+    manifest_price = float(aws_target(aws.region, instance_type)["usd_per_hour"])
     filters = {
         "instanceType": instance_type,
         "regionCode": aws.region,
@@ -629,7 +697,8 @@ def verify_price(aws: Aws, instance_type: str) -> dict[str, Any]:
     if live > manifest_price + 1e-9:
         raise Refused(
             f"{instance_type} costs {live} USD/h in {aws.region} (AWS Price List API), more than the manifest's "
-            f"{manifest_price}: update manifest.json aws.on_demand_usd_per_hour before spending"
+            f"{manifest_price}: update manifest.json aws.instance_types.{instance_type}.on_demand_usd_per_hour "
+            "before spending"
         )
     return rec
 
@@ -644,9 +713,12 @@ def template_resources(text: str) -> dict[str, str]:
     return dict(found)
 
 
-def base_parameters(req: dict[str, Any]) -> dict[str, str]:
+def base_parameters(req: dict[str, Any], instance_type: str | None = None) -> dict[str, str]:
+    """The base stack's parameters for the request: its network and the instance type the CloudFormation execution
+    role may launch (default: the request's first type; a run switches it to the type of each attempt)."""
     net = req["network"]
-    return {"VpcId": net["vpc_id"], "SubnetId": net["subnet_id"], "InstanceType": req["aws"]["instance_type"]}
+    itype = instance_type or request_types(req)[0]
+    return {"VpcId": net["vpc_id"], "SubnetId": net["subnet_id"], "InstanceType": itype}
 
 
 def federated_trust(doc: Any) -> list[str]:
@@ -704,17 +776,21 @@ def base_outputs_mismatch(region: str, outputs: dict[str, str]) -> list[str]:
     ]
 
 
-def base_stack_state(aws: Aws, req: dict[str, Any]) -> dict[str, Any]:
+def base_stack_state(
+    aws: Aws, req: dict[str, Any], instance_type: str | None = None, accept_types: list[str] | None = None
+) -> dict[str, Any]:
     """Read-only, in the request's region. `ready` only if the base stack is complete, is in that region, has exactly
     the resources of validation-base.yaml (so no federated/CI role is left), no role of it trusts a federated
-    principal, its outputs are there and name that region's IAM resources, its network is the request's, and no IAM
-    name it needs is taken by something else. The template body is compared too (fixed by `setup --apply`)."""
+    principal, its outputs are there and name that region's IAM resources, its network is the request's, its
+    instance type is `instance_type` (default: the request's first) or one of `accept_types` (the preflight of a
+    capacity sequence: the run sets it to each attempt's type), and no IAM name it needs is taken by something else.
+    The template body is compared too (fixed by `setup --apply`)."""
     name = req["aws"]["base_stack"]
     want = template_resources(BASE_TEMPLATE.read_text(encoding="utf-8"))
     state: dict[str, Any] = {
         "name": name,
         "region": aws.region,
-        "parameters_wanted": base_parameters(req),
+        "parameters_wanted": base_parameters(req, instance_type),
         "iam_names": base_iam_names(aws.region),
     }
     stack = aws.stack(name)
@@ -748,7 +824,13 @@ def base_stack_state(aws: Aws, req: dict[str, Any]) -> dict[str, Any]:
         template_matches = isinstance(tbody, str) and tbody.strip() == BASE_TEMPLATE.read_text(encoding="utf-8").strip()
     except AwsError:
         template_matches = False
-    params_changed = sorted(k for k, v in state["parameters_wanted"].items() if current.get(k) != v)
+    accepted = {"InstanceType": set(accept_types or [])}
+    params_changed = sorted(
+        k
+        for k, v in state["parameters_wanted"].items()
+        if current.get(k) != v and current.get(k) not in accepted.get(k, ())
+    )
+    state["instance_type"] = current.get("InstanceType")
     extra_params = sorted(set(current) - set(state["parameters_wanted"]))
     to_add = sorted(set(want) - set(have))
     to_remove = sorted(
@@ -839,16 +921,7 @@ def check_network(aws: Aws, vpc_id: str, subnet_id: str, az: str, instance_type:
         raise Refused(
             f"subnet {subnet_id} is in {sn.get('VpcId')}/{sn.get('AvailabilityZone')}, the request says {vpc_id}/{az}"
         )
-    offers = aws.json(
-        "ec2",
-        "describe-instance-type-offerings",
-        "--location-type",
-        "availability-zone",
-        "--filters",
-        f"Name=instance-type,Values={instance_type}",
-        f"Name=location,Values={az}",
-    ).get("InstanceTypeOfferings", [])
-    if not offers:
+    if not type_offered(aws, instance_type, az):
         raise Refused(f"{instance_type} is not offered in {az}")
     rts = aws.json("ec2", "describe-route-tables", "--filters", f"Name=association.subnet-id,Values={subnet_id}").get(
         "RouteTables", []
@@ -872,6 +945,87 @@ def check_network(aws: Aws, vpc_id: str, subnet_id: str, az: str, instance_type:
     if not via:
         raise Refused(f"subnet {subnet_id}: no active 0.0.0.0/0 route (bootstrap needs outbound HTTPS)")
     return {"region": region, "vpc_id": vpc_id, "subnet_id": subnet_id, "availability_zone": az, "outbound": via}
+
+
+def type_offered(aws: Aws, instance_type: str, az: str) -> bool:
+    """Read-only: EC2 offers `instance_type` in `az` (an offering is not capacity)."""
+    offers = aws.json(
+        "ec2",
+        "describe-instance-type-offerings",
+        "--location-type",
+        "availability-zone",
+        "--filters",
+        f"Name=instance-type,Values={instance_type}",
+        f"Name=location,Values={az}",
+    ).get("InstanceTypeOfferings", [])
+    return bool(offers)
+
+
+def g_quota(aws: Aws) -> dict[str, Any]:
+    """Read-only, in the request's region: the On-Demand G and VT vCPU quota and the vCPU of the G/VT instances that
+    count against it now (pending, running, stopping)."""
+    quota = float(
+        aws.json("service-quotas", "get-service-quota", "--service-code", "ec2", "--quota-code", G_QUOTA_CODE)["Quota"][
+            "Value"
+        ]
+    )
+    res = aws.json(
+        "ec2",
+        "describe-instances",
+        "--filters",
+        "Name=instance-state-name,Values=pending,running,stopping",
+        "Name=instance-type,Values=g*,vt*",
+    )
+    insts = [i for r in res.get("Reservations", []) for i in r.get("Instances", [])]
+    used = [{"id": i["InstanceId"], "type": i["InstanceType"], "state": i["State"]["Name"]} for i in insts]
+    vcpu_used = sum(
+        int(i.get("CpuOptions", {}).get("CoreCount", 2)) * int(i.get("CpuOptions", {}).get("ThreadsPerCore", 2))
+        for i in insts
+    )
+    return {
+        "g_vt_vcpu_quota": quota,
+        "vcpu_in_use": vcpu_used,
+        "vcpu_free": quota - vcpu_used,
+        "instances_in_use": used,
+    }
+
+
+# EC2's answer when an Availability Zone has no capacity of a type, as CloudFormation reports it in the Host's event
+CAPACITY_RE = re.compile(
+    r"InsufficientInstanceCapacity|We currently do not have sufficient (?P<type>[a-z0-9]+\.[a-z0-9]+) capacity"
+    r"(?: in the Availability Zone you requested \((?P<az>[a-z0-9-]+)\))?"
+)
+
+
+def capacity_rejection(failure: dict[str, Any], instance_type: str, az: str) -> tuple[bool, str]:
+    """(True, reason) only when the failed creation is an EC2 launch rejected for lack of capacity of `instance_type`
+    in `az`, as the stack's events (read by StackId) say: every CREATE_FAILED that is not a cancellation is the Host
+    instance, each with EC2's capacity message for that type (and that AZ when it names one). Anything else (IAM,
+    network, AMI, no events, a mix of causes, another type or AZ) is (False, why): never a reason to try another
+    size."""
+    if failure.get("events_error"):
+        return False, f"the stack's events could not be read ({failure['events_error']})"
+    causes = [
+        e
+        for e in failure.get("failed_events", [])
+        if e.get("ResourceStatus") == "CREATE_FAILED"
+        and "cancelled" not in str(e.get("ResourceStatusReason", "")).lower()
+    ]
+    if not causes:
+        return False, "no CREATE_FAILED event with a cause"
+    for ev in causes:
+        reason = str(ev.get("ResourceStatusReason") or "")
+        where = f"{ev.get('LogicalResourceId')} {ev.get('ResourceType')}"
+        if ev.get("LogicalResourceId") != "Host" or ev.get("ResourceType") != "AWS::EC2::Instance":
+            return False, f"{where} failed: {reason[:300]}"
+        m = CAPACITY_RE.search(reason)
+        if not m:
+            return False, f"the Host failed for another reason: {reason[:300]}"
+        if m.group("type") and m.group("type") != instance_type:
+            return False, f"capacity message about {m.group('type')}, the attempt launched {instance_type}"
+        if m.group("az") and m.group("az") != az:
+            return False, f"capacity message about {m.group('az')}, the request's Availability Zone is {az}"
+    return True, f"EC2 has no {instance_type} capacity in {az} (Host CREATE_FAILED, confirmed by the stack's events)"
 
 
 def poll_s() -> float:
@@ -984,11 +1138,21 @@ class Run:
         self.identity: dict[str, Any] = {}
         self.iid: str | None = None
         self.key_file = self.workdir / "secrets" / "api-key"
+        # the instance types in launch order: one, or the declared capacity sequence (primary, then alternative)
+        self.types: list[str] = request_types(req)
+        self.itype: str = self.types[0]  # the type of the current attempt
+        self.attempts: list[dict[str, Any]] = []  # one summary per launched attempt (evidence: attempts/<n>-<type>/)
+        self.attempt: dict[str, Any] = {}
+        self.alternative: dict[str, Any] | None = None  # what happened to the alternative of a capacity sequence
+        self.base_switched = False  # the run changed the base stack's InstanceType (restored at the end)
+        self.planned: list[dict[str, Any]] = []  # the preflight's plan of each attempt (prices, quota, budget)
         self.record: dict[str, Any] = {
             "id": self.id,
             "region": self.region,
             "stack": self.stack_name,
             "after_run": req["stack"]["after_run"],
+            "instance_types": self.types,
+            "attempts": self.attempts,
         }
         self.parity_pkg: Path | None = None
         self.token = secrets.token_hex(16)
@@ -1028,8 +1192,8 @@ class Run:
     # --- 0. preflight (read-only: nothing is created) ---
 
     def preflight(self) -> dict[str, Any]:
-        req, net, target = self.req, self.req["network"], aws_target(self.region)
-        pre: dict[str, Any] = {"region": self.region, "target": target, "checks": {}}
+        req, net, target = self.req, self.req["network"], aws_target(self.region, self.types[0])
+        pre: dict[str, Any] = {"region": self.region, "target": target, "instance_types": self.types, "checks": {}}
         checks = pre["checks"]
         if inside_checkout(self.ev) or inside_checkout(self.workdir):
             raise Refused("evidence and work directories must be outside the repository checkout")
@@ -1046,36 +1210,17 @@ class Run:
         pre["template_sha256"] = sha256_file(TEMPLATE)
         checks["template_up_to_date"] = True
         # base stack (setup): execution role, host boundary, watchdog and the network the roles were scoped to
-        base = pre["base_stack"] = base_stack_state(self.aws, req)
+        # (a capacity sequence accepts the base stack at any of its types: the run sets each attempt's type)
+        accept = self.types if len(self.types) > 1 else None
+        base = pre["base_stack"] = base_stack_state(self.aws, req, accept_types=accept)
         if not base["ready"]:
             raise Refused(base_not_ready(base))
         self.access = {k: str(v) for k, v in base["outputs"].items()}
         checks["base_stack"] = True
         checks["network_matches_base_stack"] = True
-        # quota and capacity: one validation at a time within 4 vCPU of G/VT
-        quota = float(
-            self.aws.json("service-quotas", "get-service-quota", "--service-code", "ec2", "--quota-code", G_QUOTA_CODE)[
-                "Quota"
-            ]["Value"]
-        )
-        res = self.aws.json(
-            "ec2",
-            "describe-instances",
-            "--filters",
-            "Name=instance-state-name,Values=pending,running,stopping",
-            "Name=instance-type,Values=g*,vt*",
-        )
-        used = [
-            {"id": i["InstanceId"], "type": i["InstanceType"], "state": i["State"]["Name"]}
-            for r in res.get("Reservations", [])
-            for i in r.get("Instances", [])
-        ]
-        vcpu_used = sum(
-            int(i.get("CpuOptions", {}).get("CoreCount", 2)) * int(i.get("CpuOptions", {}).get("ThreadsPerCore", 2))
-            for r in res.get("Reservations", [])
-            for i in r.get("Instances", [])
-        )
-        pre["quota"] = {"g_vt_vcpu_quota": quota, "vcpu_in_use": vcpu_used, "instances_in_use": used}
+        # quota (not capacity): the first type must fit in the free vCPU of G/VT now; the alternative is planned below
+        q = pre["quota"] = g_quota(self.aws)
+        quota, vcpu_used, used = q["g_vt_vcpu_quota"], q["vcpu_in_use"], q["instances_in_use"]
         if quota - vcpu_used < target["vcpu"]:
             raise Refused(
                 f"quota: {quota:g} vCPU of G/VT with {vcpu_used} in use ({used}); {target['instance_type']} needs "
@@ -1134,6 +1279,13 @@ class Run:
                     f"stack {self.stack_name} has no matching ownership record ({OWNER_PREFIX}{self.stack_name}): "
                     "only a stack created by a validation request can be adopted with mode reuse"
                 )
+            stack_type = {p["ParameterKey"]: p["ParameterValue"] for p in stack.get("Parameters", [])}.get(
+                "InstanceType"
+            )
+            if stack_type != self.itype:
+                raise Refused(
+                    f"stack {self.stack_name} runs {stack_type}, the request says aws.instance_type {self.itype}"
+                )
             pre["adopt_from"] = {k: owner.get(k) for k in ("owner_id", "stack_id", "instance_id")}
             state = self.aws.instance_state(iid)
             if state != "stopped":
@@ -1150,6 +1302,7 @@ class Run:
                 f"authorization.max_spend_usd {req['authorization']['max_spend_usd']}"
             )
         checks["price"] = True
+        pre["attempts"] = self.planned = self.plan_attempts(pre)
         pre["tools"] = local_tools(self.aws, self.python)
         if shutil.which("session-manager-plugin") is None:
             raise Refused("session-manager-plugin is not installed on this machine (needed for the SSM tunnel)")
@@ -1159,6 +1312,45 @@ class Run:
         else:
             pre["parity"] = {"status": "pending", "reason": "no parity ZIP given (parity.zip_path or --parity-zip)"}
         return pre
+
+    def plan_attempts(self, pre: dict[str, Any]) -> list[dict[str, Any]]:
+        """Read-only: order, quota, regional price and estimated worst case of each attempt. The first one was already
+        enforced by the preflight (it refuses otherwise); an alternative can be `blocked` (quota, offering, price or
+        budget) without refusing the run: before launching it the run checks the quota, the time and the remaining
+        budget again."""
+        az, budget = self.req["network"]["availability_zone"], self.req["authorization"]["max_spend_usd"]
+        out = []
+        for n, itype in enumerate(self.types, 1):
+            vcpu = int(instance_types()[itype]["vcpu"])
+            att: dict[str, Any] = {"order": n, "instance_type": itype, "vcpu": vcpu}
+            att["launch"] = "first" if n == 1 else "only after a confirmed EC2 capacity rejection of the previous type"
+            blocked: list[str] = []
+            price: dict[str, Any] | None = pre["price"] if n == 1 else None
+            if n > 1:
+                if not type_offered(self.aws, itype, az):
+                    blocked.append(f"offering: {itype} is not offered in {az}")
+                try:
+                    price = verify_price(self.aws, itype)
+                except Refused as exc:
+                    blocked.append(f"price: {exc}")
+            free = pre["quota"]["vcpu_free"]
+            att["quota"] = {"vcpu_free": free, "vcpu_needed": vcpu, "enough_now": free >= vcpu}
+            if free < vcpu:
+                blocked.append(
+                    f"quota: {free:g} vCPU of G/VT free ({pre['quota']['g_vt_vcpu_quota']:g} quota, "
+                    f"{pre['quota']['vcpu_in_use']} in use); {itype} needs {vcpu}"
+                )
+            if price:
+                att["price"] = price
+                att["worst_case_usd"] = worst_case_usd(self.req, price["usd_per_hour_used"], itype)
+                if att["worst_case_usd"] > budget:
+                    blocked.append(f"budget: worst case {att['worst_case_usd']} USD > max_spend_usd {budget}")
+            att["status"] = "blocked" if blocked else "ready"
+            att["blocked"] = blocked
+            if n > 1:
+                att["rechecked_before_launch"] = ["quota", "time limit", "remaining budget (with the watchdog margin)"]
+            out.append(att)
+        return out
 
     def unpack_parity(self) -> Path:
         """The optional results ZIP (outside Git), verified again and unpacked in the work directory, outside the
@@ -1237,7 +1429,7 @@ class Run:
             "ClientSecurityGroupId": net["client_security_group_id"],
             "ClientCidr": net["client_cidr"],
             "ImageId": self.record["ami"],
-            "InstanceType": self.req["aws"]["instance_type"],
+            "InstanceType": self.itype,  # the attempt's type: the base stack's execution role may launch only it
             "ServerProfile": self.req["validation"].get("server_profile", "reference-8k-1slot"),
             "ApiKeyParameterName": self.key_param,
             "HostPermissionsBoundaryArn": self.access["HostPermissionsBoundaryArn"],
@@ -1252,6 +1444,7 @@ class Run:
             "cce:validation-id": self.id,
             "cce:template-sha256": pre["template_sha256"],
             "cce:after-run": self.req["stack"]["after_run"],
+            "cce:instance-type": self.itype,
         }
         self.record["stack_parameters"] = params
         wd = {
@@ -1264,7 +1457,9 @@ class Run:
         }
         self.record["watchdog"] = wd
         save(self.ev, "watchdog.json", wd)
-        self.write_owner(created_by=self.id)  # before CreateStack: a lost process leaves a record to clean by
+        # before CreateStack: a lost process leaves a record to clean by. A later attempt resets the ids of the
+        # previous (deleted) stack, so a lost process finds the new stack by its claim-token tag
+        self.write_owner(created_by=self.id, stack_id=None, instance_id=None, instance_type=self.itype)
         out = self.aws.json(
             "cloudformation",
             "create-stack",
@@ -1286,6 +1481,8 @@ class Run:
         self.record["timeline"]["create_stack"] = now()
         self.stack_id = str(out.get("StackId") or "") or None
         self.record["stack_id"] = self.stack_id
+        if self.stack_id and self.alternative and self.attempt["order"] > 1:
+            self.alternative["status"] = "launched"
         self.write_owner(stack_id=self.stack_id)
         if self.stack_id and arn_region(self.stack_id) != self.region:
             raise ValidationFailed(f"stack {self.stack_id} was created outside {self.region}")
@@ -1310,6 +1507,7 @@ class Run:
         try:
             events = self.aws.stack_events(self.stack_ref)
             save(self.ev, "stack-events.json", {"stack_ref": self.stack_ref, "events": events})
+            save(self.attempt_dir, "stack-events.json", {"stack_ref": self.stack_ref, "events": events})
             failed = [e for e in events if "FAILED" in str(e.get("ResourceStatus"))]
             causes = [e for e in failed if "cancelled" not in str(e.get("ResourceStatusReason", "")).lower()]
             failure["failed_events"] = failed[:20]
@@ -1325,7 +1523,7 @@ class Run:
             if cause
             else f"no failed event found ({failure.get('events_error', 'see stack-events.json')})"
         )
-        raise ValidationFailed(f"stack {self.stack_name}: {status}; {why}")
+        raise StackCreationFailed(f"stack {self.stack_name} ({self.itype}): {status}; {why}", failure)
 
     def host_id(self) -> str | None:
         try:
@@ -1338,10 +1536,13 @@ class Run:
                 "Host",
             )
         except AwsError:
-            self.stack_failed(self.aws.stack(self.stack_ref))
-            return None
+            res = {}
         pid = str(res.get("StackResourceDetail", {}).get("PhysicalResourceId") or "")
-        return pid if pid.startswith("i-") else None
+        if pid.startswith("i-"):
+            return pid
+        # CloudFormation can return the failed Host resource without a physical ID.
+        self.stack_failed(self.aws.stack_any(self.stack_ref))
+        return None
 
     def arm_watchdog(self) -> None:
         """A recurring stop of THIS instance, run by EventBridge Scheduler in AWS from the run's time limit on: it
@@ -1422,7 +1623,7 @@ class Run:
             save(self.ev, "provision.json", self.record)
             return
         self.create_stack(pre)
-        self.ledger_update(status="provisioning")
+        self.ledger_update(status="provisioning", instance_type=self.itype, attempt=self.attempt.get("order", 1))
         self.iid = wait_for("the instance of the stack", self.host_id, 1200, deadline=self.deadline)
         tl["instance_created"] = now()
         self.write_owner(instance_id=self.iid)
@@ -1473,6 +1674,301 @@ class Run:
         tl["stopped_for_validation"] = now()
         save(self.ev, "provision.json", self.record)
         log(f"step A done: {self.iid} bootstrapped, first load verified on the GPU, instance stopped")
+
+    # --- A'. attempts: the declared capacity sequence (primary, then alternative) or the single type ---
+
+    @property
+    def attempt_dir(self) -> Path:
+        """attempts/<n>-<type>/: what belongs to one attempt (its stack events, base stack switch, pre-launch checks,
+        provisioning record and cleanup), apart from the other attempt's."""
+        return self.ev / "attempts" / f"{self.attempt.get('order', 1)}-{self.itype}"
+
+    def start_attempt(self, n: int, itype: str) -> None:
+        self.itype = itype
+        self.attempt = {"order": n, "instance_type": itype, "started_at": iso(now())}
+        self.attempts.append(self.attempt)
+        self.stack_id = self.iid = None
+        for key in ("stack_failure", "outputs", "first_load_gpu_offload", "stack_id", "stack_parameters", "watchdog"):
+            self.record.pop(key, None)
+        self.record |= {"instance_type": itype, "attempt": n}
+        self.attempt_dir.mkdir(parents=True, exist_ok=True)
+        if len(self.types) > 1:
+            log(f"attempt {n}/{len(self.types)}: {itype} in {self.req['network']['availability_zone']}")
+
+    def end_attempt(self) -> None:
+        self.attempt |= {"ended_at": iso(now()), "stack_id": self.stack_id, "instance_id": self.iid}
+        self.attempt["timeline"] = dict(self.record.get("timeline", {}))
+        save(self.attempt_dir, "provision.json", {k: v for k, v in self.record.items() if k != "attempts"})
+
+    def provision_attempts(self, pre: dict[str, Any]) -> None:
+        """Step A for each type in order, at most once each. The next type is launched ONLY when the previous
+        creation was an EC2 launch rejected for lack of capacity (confirmed by the stack's events, read by StackId),
+        that attempt is verified clean (stack deleted, no instance or volume left), and the quota, the run's time
+        limit and its remaining budget (watchdog margin included; never reset) still allow it. Any other failure
+        stops the run (the cleanup of the run follows, as for a single type)."""
+        az = self.req["network"]["availability_zone"]
+        for n, itype in enumerate(self.types, 1):
+            self.start_attempt(n, itype)
+            try:
+                if len(self.types) > 1:
+                    self.ensure_base_type(itype)
+                if n > 1:
+                    blocked = self.alternative_blocked(n, itype, pre)
+                    if blocked:
+                        raise ValidationFailed(f"alternative {itype} omitted: {'; '.join(blocked)}")
+                self.provision(pre)
+                self.attempt["result"] = "provisioned"
+                return
+            except StackCreationFailed as exc:
+                self.attempt["result"] = "creation_failed"
+                self.attempt["failure"] = {k: exc.failure.get(k) for k in ("status", "status_reason", "root_cause")}
+                if n == len(self.types):
+                    raise
+                nxt = self.types[n]
+                capacity, why = capacity_rejection(exc.failure, itype, az)
+                self.attempt["capacity_rejection"] = {"confirmed": capacity, "reason": why}
+                if not capacity:
+                    self.alternative = {
+                        "instance_type": nxt,
+                        "status": "omitted",
+                        "reason": f"not a capacity rejection: {why}",
+                    }
+                    raise
+                final = self.clean_failed_attempt()  # raises when not verified: the alternative is not launched
+                capacity, why = capacity_rejection(final, itype, az)  # confirmed again on the final events
+                self.attempt["capacity_rejection"] = {"confirmed": capacity, "reason": why}
+                if not capacity:
+                    self.alternative = {
+                        "instance_type": nxt,
+                        "status": "omitted",
+                        "reason": f"not a capacity rejection: {why}",
+                    }
+                    raise
+                blocked = self.alternative_blocked(n + 1, nxt, pre)
+                if blocked:
+                    self.alternative = {"instance_type": nxt, "status": "omitted", "reason": "; ".join(blocked)}
+                    raise ValidationFailed(f"{exc}; alternative {nxt} omitted: {'; '.join(blocked)}") from exc
+                self.alternative = {"instance_type": nxt, "status": "not_launched", "after": f"{itype}: {why}"}
+                log(f"{itype} rejected for capacity in {az}; attempt {n} verified clean: preparing {nxt}")
+            except BaseException as exc:
+                self.attempt.setdefault("result", f"failed: {exc}"[:300])
+                if n > 1 and self.alternative and self.alternative["status"] == "not_launched":
+                    self.alternative.update(status="omitted", reason=str(exc)[:400])
+                if n < len(self.types) and self.alternative is None:
+                    self.alternative = {
+                        "instance_type": self.types[n],
+                        "status": "omitted",
+                        "reason": f"{itype} did not fail for capacity at its launch: {exc}"[:400],
+                    }
+                raise
+            finally:
+                self.end_attempt()
+
+    def clean_failed_attempt(self) -> dict[str, Any]:
+        """Before another attempt: the failed stack (deleted by --on-failure DELETE) must reach DELETE_COMPLETE by its
+        StackId, no instance or volume of it may be left in any state but terminated, and its name must be free. Its
+        final events and this verification are saved in the attempt's directory. Returns the failure as the final
+        events show it; raises ValidationFailed when the cleanup is not verified."""
+        sid, n = self.stack_id, self.attempt["order"]
+        rec: dict[str, Any] = {"attempt": n, "instance_type": self.itype, "stack_id": sid}
+        errors: list[str] = []
+        final: dict[str, Any] = {"events_error": "StackId unknown"}
+        if not sid:
+            errors.append("StackId unknown: the attempt's stack cannot be verified")
+        else:
+
+            def settled() -> str | bool:
+                s = self.aws.stack_any(sid)
+                st = str(s.get("StackStatus")) if s else "absent"
+                return False if st.endswith("_IN_PROGRESS") else st
+
+            try:
+                rec["stack_status"] = wait_for(f"deletion of {sid}", settled, 1800, deadline=self.deadline)
+            except ValidationFailed as exc:
+                rec["stack_status"] = f"not settled: {exc}"
+            if rec["stack_status"] != "DELETE_COMPLETE":
+                errors.append(f"stack {sid}: {rec['stack_status']} (expected DELETE_COMPLETE)")
+            try:
+                events = self.aws.stack_events(sid)
+                save(self.attempt_dir, "stack-events.json", {"stack_ref": sid, "events": events})
+                final = {"failed_events": [e for e in events if "FAILED" in str(e.get("ResourceStatus"))]}
+                deletes = [e for e in final["failed_events"] if e.get("ResourceStatus") == "DELETE_FAILED"]
+                if deletes:
+                    errors.append(f"deletion failures: {[e.get('LogicalResourceId') for e in deletes]}")
+            except AwsError as exc:
+                final = {"events_error": str(exc)}
+                errors.append(f"events not readable: {exc}")
+            tag = f"Name=tag:aws:cloudformation:stack-id,Values={sid}"
+            res = self.aws.json("ec2", "describe-instances", "--filters", tag)
+            insts = [i for r in res.get("Reservations", []) for i in r.get("Instances", [])]
+            rec["instances"] = [{"id": i["InstanceId"], "state": i["State"]["Name"]} for i in insts]
+            left = [i for i in rec["instances"] if i["state"] != "terminated"]
+            if left:
+                errors.append(f"instances of the attempt left: {left}")
+            vols = self.aws.json("ec2", "describe-volumes", "--filters", tag).get("Volumes", [])
+            rec["volumes_left"] = [v["VolumeId"] for v in vols]
+            if vols:
+                errors.append(f"volumes of the attempt left: {rec['volumes_left']}")
+            other = self.aws.stack(self.stack_name)
+            if other is not None:
+                errors.append(f"stack name {self.stack_name} is taken ({other.get('StackId')})")
+        tl = self.record.get("timeline", {})
+        if tl.get("create_stack"):  # conservative: as if the instance had been billed from CreateStack until now
+            price = float(self.attempt_price())
+            self.attempt["charged_usd_upper_bound"] = round(price * (now() - tl["create_stack"]) / 3600, 4)
+        rec["errors"] = errors
+        rec["outcome"] = "verified" if not errors else "FAILED"
+        rec["verified_at"] = iso(now())
+        save(self.attempt_dir, "cleanup.json", rec)
+        self.attempt["cleanup"] = rec["outcome"]
+        if errors:
+            self.alternative = {
+                "instance_type": self.types[n],
+                "status": "omitted",
+                "reason": f"cleanup of attempt {n} ({self.itype}) not verified",
+            }
+            raise ValidationFailed(f"cleanup of attempt {n} ({self.itype}) not verified: {'; '.join(errors)}")
+        log(f"attempt {n} ({self.itype}) verified clean: stack DELETE_COMPLETE, no instance, no volume")
+        return final
+
+    def attempt_price(self, itype: str | None = None) -> float:
+        """USD/h of a type in the request's region: the one the preflight verified, else the manifest's."""
+        itype = itype or self.itype
+        for att in self.planned:
+            if att["instance_type"] == itype and att.get("price"):
+                return float(att["price"]["usd_per_hour_used"])
+        return float(aws_target(self.region, itype)["usd_per_hour"])
+
+    def alternative_blocked(self, n: int, itype: str, pre: dict[str, Any]) -> list[str]:
+        """Read-only, right before launching the alternative: what the plan found blocking it for good (offering,
+        price), then the G/VT quota now (its vCPU free), the run's time limit (bootstrap, minimum validation and the
+        cleanup reserve must fit before it) and the remaining budget: what the earlier attempts may have cost (upper
+        bound) plus the alternative running until the watchdog's first stop after the SAME time limit must stay within
+        max_spend_usd. Saved as attempts/<n>-<type>/precheck.json."""
+        planned = next(a for a in pre["attempts"] if a["instance_type"] == itype)
+        blocked = [b for b in planned["blocked"] if not b.startswith(("quota:", "budget:"))]
+        rec: dict[str, Any] = {"attempt": n, "instance_type": itype, "checked_at": iso(now())}
+        vcpu = int(instance_types()[itype]["vcpu"])
+        q = rec["quota"] = g_quota(self.aws)
+        if q["vcpu_free"] < vcpu:
+            blocked.append(
+                f"quota: {q['vcpu_free']:g} vCPU of G/VT free ({q['g_vt_vcpu_quota']:g} quota, {q['vcpu_in_use']} "
+                f"in use); {itype} needs {vcpu}"
+            )
+        left = self.deadline - now()
+        need = self.req["limits"]["bootstrap_timeout_minutes"] * 60 + MIN_VALIDATION_S + CLEANUP_RESERVE_S
+        rec["time"] = {"deadline": iso(self.deadline), "seconds_left": round(left), "seconds_needed": need}
+        if left < need:
+            blocked.append(
+                f"time: {left / 60:.0f} min left until the run's limit, {itype} needs {need / 60:.0f} "
+                "(bootstrap, validation, cleanup)"
+            )
+        budget = float(self.req["authorization"]["max_spend_usd"])
+        spent = round(sum(float(a.get("charged_usd_upper_bound", 0)) for a in self.attempts), 4)
+        until = self.deadline + (WATCHDOG_GRACE_MIN + WATCHDOG_RATE_MIN) * 60
+        price = (planned.get("price") or {}).get("usd_per_hour_used")
+        worst = round(float(price) * max(0.0, until - now()) / 3600, 2) if price else None
+        rec["budget"] = {
+            "max_spend_usd": budget,
+            "earlier_attempts_usd_upper_bound": spent,
+            "remaining_usd": round(budget - spent, 2),
+            "usd_per_hour": price,
+            "worst_case_until": iso(until),
+            "worst_case_usd": worst,
+        }
+        if worst is None:
+            blocked.append(f"budget: no verified price of {itype}")
+        elif spent + worst > budget:
+            blocked.append(
+                f"budget: {worst} USD worst case of {itype} until the watchdog ({iso(until)}) + {spent} USD of the "
+                f"earlier attempts > max_spend_usd {budget}"
+            )
+        rec["blocked"] = blocked
+        rec["decision"] = "launch" if not blocked else "omit"
+        save(self.ev / "attempts" / f"{n}-{itype}", "precheck.json", rec)
+        return blocked
+
+    def ensure_base_type(self, itype: str) -> None:
+        """The base stack's execution role may launch only one instance type: before an attempt of a capacity
+        sequence it must be the attempt's. If not, `cloudformation deploy` of the same template with the request's
+        network and that type (as `setup --apply` does), then the change is VERIFIED (ready, type) before launching.
+        Recorded as attempts/<n>-<type>/base-stack.json."""
+        state = base_stack_state(self.aws, self.req, instance_type=itype)
+        rec: dict[str, Any] = {"instance_type": itype, "before": state.get("instance_type")}
+        self.attempt["base_stack"] = rec
+        if state["ready"] and state.get("instance_type") == itype:
+            rec["change"] = "none"
+            save(self.attempt_dir, "base-stack.json", rec)
+            return
+        try:
+            rec["deploy"] = deploy_base(self.aws, self.req, itype)
+        except AwsError as exc:
+            rec["change"] = f"FAILED: {exc}"
+            save(self.attempt_dir, "base-stack.json", rec)
+            raise ValidationFailed(f"base stack switch to {itype} failed: {exc}") from exc
+        self.base_switched = True
+        after = base_stack_state(self.aws, self.req, instance_type=itype)
+        rec["after"] = {k: after.get(k) for k in ("status", "ready", "instance_type", "parameters_changed")}
+        rec["change"] = "verified" if after["ready"] and after.get("instance_type") == itype else "NOT VERIFIED"
+        save(self.attempt_dir, "base-stack.json", rec)
+        if rec["change"] != "verified":
+            raise ValidationFailed(f"base stack switch to {itype} not verified: {base_not_ready(after)}")
+        self.access = {k: str(v) for k, v in after["outputs"].items()}
+        settle = float(os.environ.get("CCE_IAM_SETTLE_S", "30"))  # IAM is eventually consistent
+        log(f"base stack {after['name']}: execution role now limited to {itype} (verified); waiting {settle:.0f}s")
+        time.sleep(settle)
+
+    def restore_base_type(self, cleanup_ok: bool) -> str:
+        """After the run: back to the request's first type (the state `setup --apply` leaves), only once the cleanup
+        was verified."""
+        first = self.types[0]
+        if not cleanup_ok:
+            return f"skipped: cleanup not verified; `setup --apply` restores {first} after a verified `cleanup`"
+        try:
+            deploy_base(self.aws, self.req, first)
+            after = base_stack_state(self.aws, self.req, instance_type=first)
+        except AwsError as exc:
+            return f"FAILED: {exc}; `setup --apply` restores {first}"
+        if after["ready"] and after.get("instance_type") == first:
+            return f"verified ({first})"
+        return f"FAILED: {base_not_ready(after)}"
+
+    def attempts_outcome(self, validation: Any) -> dict[str, Any]:
+        """The summary of the attempts: the type provisioned (and validated), each attempt apart, and for a capacity
+        sequence what happened to the alternative and why."""
+        done = next((a for a in self.attempts if a.get("result") == "provisioned"), None)
+        keys = (
+            "order",
+            "instance_type",
+            "result",
+            "stack_id",
+            "capacity_rejection",
+            "cleanup",
+            "cleanup_run",
+            "charged_usd_upper_bound",
+        )
+        out: dict[str, Any] = {
+            "instance_types": self.types,
+            "instance_type": done["instance_type"] if done else None,
+            "validated_instance_type": done["instance_type"] if done and validation == "validated" else None,
+            "attempts": [{k: a[k] for k in keys if k in a} for a in self.attempts],
+        }
+        if len(self.types) > 1:
+            if self.alternative:
+                out["alternative"] = self.alternative
+            elif done and done["order"] == 1:
+                out["alternative"] = {
+                    "instance_type": self.types[1],
+                    "status": "not_needed",
+                    "reason": f"{self.types[0]} was launched",
+                }
+            else:
+                out["alternative"] = {
+                    "instance_type": self.types[1],
+                    "status": "not_launched",
+                    "reason": "the run stopped before the first attempt's launch was decided",
+                }
+        return out
 
     # --- B. validation through gpu-validation.py ---
 
@@ -1612,8 +2108,8 @@ class Run:
         code = 1
         try:
             self.claim()
-            self.provision(pre)
-            self.ledger_update(status="validating", instance_id=self.iid)
+            self.provision_attempts(pre)
+            self.ledger_update(status="validating", instance_id=self.iid, instance_type=self.itype)
             rc = self.gpu_validation()
             code = {0: 0, 130: 130}.get(rc, 1)
             outcome["gpu_validation_exit"] = rc
@@ -1635,6 +2131,18 @@ class Run:
             if code != 3:
                 cleaned = Cleanup(self.req, self.ev, aws=self.aws).main(name="cleanup-run.json")
                 outcome["cleanup_in_run"] = "verified" if cleaned == 0 else "FAILED"
+                if self.attempts and (self.ev / "cleanup-run.json").exists():
+                    # the run's cleanup is the last attempt's; if that attempt already had its own (verified before an
+                    # alternative, and not verified), the run's retry is kept beside it
+                    last = self.attempts[-1]
+                    own = "cleanup" in last
+                    last["cleanup_run" if own else "cleanup"] = outcome["cleanup_in_run"]
+                    target = "cleanup-run.json" if own else "cleanup.json"
+                    shutil.copy(self.ev / "cleanup-run.json", self.attempt_dir / target)
+                if self.base_switched:
+                    outcome["base_stack_restore"] = self.restore_base_type(cleaned == 0)
+            outcome |= self.attempts_outcome(outcome.get("validation"))
+            save(self.ev, "attempts.json", {k: outcome.get(k) for k in ATTEMPT_KEYS})
             outcome["parity"] = self.parity_status()
             summary = self.ev / "gpu-validation" / "summary.json"
             if summary.exists():
@@ -1654,8 +2162,18 @@ class Run:
         return 5 if outcome.get("cleanup_in_run") == "FAILED" else code
 
 
+ATTEMPT_KEYS = (
+    "instance_types",
+    "instance_type",
+    "validated_instance_type",
+    "attempts",
+    "alternative",
+    "base_stack_restore",
+)
+
+
 def report(ev: Path, outcome: dict[str, Any]) -> None:
-    """The two results, apart: the validation (tests) and the cleanup."""
+    """The two results, apart: the validation (tests) and the cleanup; and which instance type got there."""
     clean_file = ev / "cleanup-run.json"
     clean = json.loads(clean_file.read_text()) if clean_file.exists() else {}
     lines = [
@@ -1665,8 +2183,20 @@ def report(ev: Path, outcome: dict[str, Any]) -> None:
         f"   CLEANUP:            {outcome.get('cleanup_in_run')}"
         + (f" instance={clean.get('instance')} stack={clean.get('stack_status')}" if clean else ""),
         f"   PARITY:             {(outcome.get('parity') or {}).get('status', 'pending')}",
-        f"   evidence:           {ev}",
     ]
+    if outcome.get("attempts"):
+        tried = " -> ".join(f"{a['instance_type']}: {a.get('result')}" for a in outcome["attempts"])
+        lines.append(
+            f"   INSTANCE TYPE:      {outcome.get('instance_type') or 'none provisioned'}"
+            f" (validated: {outcome.get('validated_instance_type') or 'none'}; {tried})"
+        )
+    alt = outcome.get("alternative")
+    if alt:
+        why = alt.get("reason") or alt.get("after", "")
+        lines.append(f"   ALTERNATIVE:        {alt['instance_type']} {alt['status']}: {why}"[:400])
+    if outcome.get("base_stack_restore"):
+        lines.append(f"   BASE STACK TYPE:    restore {outcome['base_stack_restore']}")
+    lines.append(f"   evidence:           {ev}")
     if outcome.get("cleanup_in_run") == "FAILED":
         lines.append("   CLEANUP FAILED: repeat `a09-aws-validation cleanup --request …` (the AWS-side watchdog")
         lines.append("   keeps stopping the instance meanwhile); see cleanup-run.json for what is left")
@@ -2001,6 +2531,27 @@ def redact(ev: Path, secret_files: list[Path]) -> int:
 # --- setup and plan --------------------------------------------------------------------------------------------
 
 
+def deploy_base(aws: Aws, req: dict[str, Any], instance_type: str | None = None) -> str:
+    """`cloudformation deploy` of validation-base.yaml with the request's network and `instance_type` (default: the
+    request's first type): `setup --apply`, and the run when it switches the type the execution role may launch."""
+    overrides = [f"{k}={v}" for k, v in base_parameters(req, instance_type).items()]
+    out_text = aws.raw(
+        "cloudformation",
+        "deploy",
+        "--stack-name",
+        req["aws"]["base_stack"],
+        "--template-file",
+        str(BASE_TEMPLATE),
+        "--capabilities",
+        "CAPABILITY_NAMED_IAM",
+        "--no-fail-on-empty-changeset",
+        "--parameter-overrides",
+        *overrides,
+        timeout=1800,
+    )
+    return "no_changes" if "No changes to deploy" in out_text else "created_or_updated"
+
+
 def setup(aws: Aws, req: dict[str, Any], python: str, out: Path, apply: bool) -> int:
     """The base stack, idempotent: plan (read-only) or, with apply, `cloudformation deploy` of validation-base.yaml and
     its verification (ready: exactly the template's resources, no role trusted by a federated principal, outputs,
@@ -2014,7 +2565,7 @@ def setup(aws: Aws, req: dict[str, Any], python: str, out: Path, apply: bool) ->
         rec["identity"] = verify_identity(aws, python, req["aws"]["account_id"])
         net = req["network"]
         rec["network"] = check_network(
-            aws, net["vpc_id"], net["subnet_id"], net["availability_zone"], req["aws"]["instance_type"]
+            aws, net["vpc_id"], net["subnet_id"], net["availability_zone"], request_types(req)[0]
         )
         rec["before"] = base_stack_state(aws, req)
     except (Refused, AwsError) as exc:
@@ -2037,23 +2588,8 @@ def setup(aws: Aws, req: dict[str, Any], python: str, out: Path, apply: bool) ->
             else "plan only: apply it with `setup --apply`"
         )
         return 0
-    overrides = [f"{k}={v}" for k, v in base_parameters(req).items()]
     try:
-        out_text = aws.raw(
-            "cloudformation",
-            "deploy",
-            "--stack-name",
-            req["aws"]["base_stack"],
-            "--template-file",
-            str(BASE_TEMPLATE),
-            "--capabilities",
-            "CAPABILITY_NAMED_IAM",
-            "--no-fail-on-empty-changeset",
-            "--parameter-overrides",
-            *overrides,
-            timeout=1800,
-        )
-        rec["deploy"] = "no_changes" if "No changes to deploy" in out_text else "created_or_updated"
+        rec["deploy"] = deploy_base(aws, req)
         after = rec["after"] = base_stack_state(aws, req)
     except AwsError as exc:
         rec["failed"] = str(exc)
@@ -2092,7 +2628,13 @@ def plan(run: Run) -> int:
     run.ev.mkdir(parents=True, exist_ok=True)
     try:
         pre = run.preflight()
-        pre["plan"] = "ready: `run` would claim the id and create the stack"
+        pre["plan"] = f"ready: `run` would claim the id and create the stack ({run.types[0]})"
+        for att in pre["attempts"][1:]:
+            pre["plan"] += (
+                f"; alternative {att['instance_type']} {att['status']}"
+                + (f" ({'; '.join(att['blocked'])})" if att["blocked"] else "")
+                + ": launched only after a confirmed capacity rejection, quota/time/budget rechecked first"
+            )
         code = 0
     except Duplicate:
         pre = {"plan": f"duplicate: {run.ledger} is already claimed (no new spend; use a new id)"}
@@ -2115,6 +2657,7 @@ def plan(run: Run) -> int:
                     "price",
                     "parity",
                     "worst_case_instance_usd",
+                    "attempts",
                     "base_stack",
                 )
                 if k in pre

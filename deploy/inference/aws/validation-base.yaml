@@ -20,8 +20,11 @@ Parameters:
   InstanceType:
     Type: String
     Default: g6e.xlarge
-    AllowedValues: [g6e.xlarge]
-    Description: The only instance type the validation stacks may launch (manifest.json aws.instance_type).
+    AllowedValues: [g6e.xlarge, g6e.2xlarge]
+    Description: >-
+      The only instance type the validation stacks may launch while it is set (manifest.json aws.instance_types).
+      `setup --apply` sets the request's first type; a run with the capacity sequence switches it to the type of each
+      attempt, verifies the change before launching and restores the first type at the end.
 
 Rules:
   SupportedRegions:

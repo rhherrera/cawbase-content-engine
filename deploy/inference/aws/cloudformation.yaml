@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
-  CAWbase content engine A09-1 inference host: one g6e.xlarge (NVIDIA L40S) with llama.cpp b12329 and
+  CAWbase content engine A09-1 inference host: one g6e.xlarge or alternative (NVIDIA L40S) with llama.cpp b12329 and
   Qwen3.6-27B Q8_0 (qwen3.6-27b-q8_0, all weights on the GPU) on a persistent EBS weights volume, private endpoint,
   server started at every boot, stopped (not terminated) when idle. GENERATED (do not edit) by build_template.py from cloudformation.template.yaml.
 
@@ -36,8 +36,10 @@ Parameters:
   InstanceType:
     Type: String
     Default: g6e.xlarge
+    AllowedValues: [g6e.xlarge, g6e.2xlarge]
     Description: >-
-      Validation target (pending): g6e.xlarge with qwen3.6-27b-q8_0. Another type must fit the whole model in
+      Validation target (pending): g6e.xlarge with qwen3.6-27b-q8_0; the other allowed types are its capacity
+      alternatives (manifest.json aws.instance_types: same GPU, model and profile). The whole model must fit in
       VRAM (-ngl all --fit off): if it does not, the server fails explicitly.
   ServerProfile:
     Type: String

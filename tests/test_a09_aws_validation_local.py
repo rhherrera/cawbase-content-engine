@@ -190,7 +190,11 @@ def test_the_execution_role_creates_only_bounded_host_roles_and_the_authorized_i
         "StringEquals": {"ec2:InstanceType": {"Ref": "InstanceType"}}
     }
     assert "subnet/${SubnetId}" in str(sts["RunOnlyInTheAuthorizedSubnet"]["Resource"])
-    assert BASE["Parameters"]["InstanceType"]["AllowedValues"] == ["g6e.xlarge"]
+    # one type at a time: the manifest's sizes are allowed, the role launches only the one the parameter holds
+    manifest = json.loads((ROOT / "deploy" / "inference" / "manifest.json").read_text())
+    assert BASE["Parameters"]["InstanceType"]["AllowedValues"] == list(manifest["aws"]["instance_types"])
+    assert BASE["Parameters"]["InstanceType"]["AllowedValues"] == ["g6e.xlarge", "g6e.2xlarge"]
+    assert BASE["Parameters"]["InstanceType"]["Default"] == manifest["aws"]["instance_type"] == "g6e.xlarge"
 
 
 def test_the_watchdog_stops_validation_instances_only():

@@ -9,8 +9,8 @@ Bundled: manifest.json reduced to the AWS target model (generated from the full 
 and SHA-256), server/ (scripts, units, profiles), aws/bootstrap.sh, bench/host-facts.sh, bench/boot-timings.sh and
 bench/mem-sample.sh. In the bundled shell scripts the documentation header (the comment block right after the
 shebang) is replaced by a pointer to the file in the repository; the code is unchanged. The AWS target comes from
-manifest.json (`targets.aws` and `aws`): instance type, model id, file and the minimum weights volume, computed
-from the exact artifact size. EC2 limits raw
+manifest.json (`targets.aws` and `aws`): instance type and its allowed capacity alternatives (`aws.instance_types`),
+model id, file and the minimum weights volume, computed from the exact artifact size. EC2 limits raw
 user data to 16 KiB: the build renders the user data script with the bundle and the longest values the parameters
 allow, and fails if it would exceed the limit.
 """
@@ -60,6 +60,7 @@ def aws_target() -> dict[str, str | int]:
     min_gib = math.ceil(model_gib / FS_USABLE_FRACTION + HEADROOM_GIB)
     return {
         "__INSTANCE_TYPE__": m["aws"]["instance_type"],
+        "__INSTANCE_TYPES__": "[" + ", ".join(m["aws"]["instance_types"]) + "]",
         "__GPU__": m["aws"]["gpu"].split(",")[0],
         "__MODEL_ID__": model_id,
         "__QUANT__": model["quantization"],
@@ -154,6 +155,7 @@ def report() -> dict[str, int | str]:
     size = user_data_size(tpl, b64)
     return {
         "instance_type": str(target["__INSTANCE_TYPE__"]),
+        "instance_types": str(target["__INSTANCE_TYPES__"]),
         "model": str(target["__MODEL_ID__"]),
         "weights_min_gib": int(target["__WEIGHTS_MIN_GIB__"]),
         "weights_default_gib": int(target["__WEIGHTS_DEFAULT_GIB__"]),

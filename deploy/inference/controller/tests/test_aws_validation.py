@@ -255,6 +255,7 @@ class CiSim(Sim):
                 "AWS_ENDPOINT_URL_STS": self.sts.url,
                 "AWS_EC2_METADATA_DISABLED": "true",
                 "CCE_CI_CONTROLLER_TEMPLATE": str(self.cfg),
+                "CCE_IAM_SETTLE_S": "0",
                 "CCE_CI_HOST_BOOTSTRAP_CMD": f"cat {tmp / 'bootstrap.log'}",
                 "CCE_CI_HOST_CLOUD_INIT_CMD": f"cat {tmp / 'cloud-init-status'}",
                 "CCE_CI_HOST_SERVICE_CMD": f"{SIM_HOST} {tmp} describe | sed s/running/active/",
@@ -409,6 +410,8 @@ def test_the_example_request_is_valid_fictitious_and_within_its_spend_ceiling():
         ),
         (lambda d: d["network"].update(availability_zone="us-west-2a"), "network.availability_zone"),
         (lambda d: d["aws"].update(instance_type="g6.xlarge"), "aws.instance_type"),
+        (lambda d: d["aws"].update(instance_types=["g6e.xlarge", "g6e.2xlarge"]), "exactly one of instance_type"),
+        (lambda d: d["aws"].pop("instance_type"), "exactly one of instance_type"),
         (lambda d: d["aws"].pop("account_id"), "aws: missing ['account_id']"),
         (lambda d: d["aws"].update(account_id=123456789012), "aws.account_id"),
         (lambda d: d["aws"].update(base_stack="bad name"), "aws.base_stack"),
@@ -461,6 +464,11 @@ def test_new_request_runs_end_to_end_and_deletes_with_verification(cs: CiSim):
     assert r.returncode == 0, r.stdout + r.stderr + (cs.cievidence / "gpu-validation.log").read_text()
     out = cs.evj("outcome.json")
     assert out["validation"] == "validated" and out["exit"] == 0 and out["cleanup_in_run"] == "verified"
+    # a single-type request: one attempt, its type validated, no alternative, the base stack never touched
+    assert out["instance_types"] == ["g6e.xlarge"] and out["validated_instance_type"] == "g6e.xlarge"
+    assert "alternative" not in out and "base_stack_restore" not in out and cs.calls_of("cloudformation", "deploy") == 0
+    assert [a["result"] for a in out["attempts"]] == ["provisioned"] and "INSTANCE TYPE:      g6e.xlarge" in r.stdout
+    assert (cs.cievidence / "attempts" / "1-g6e.xlarge" / "cleanup.json").exists()
     # preflight checked quota, network, AMI, template and recorded them; the id was claimed before anything else
     pre = cs.evj("preflight.json")
     assert pre["quota"]["g_vt_vcpu_quota"] == 4.0 and pre["network"]["outbound"] == "igw"
@@ -1191,7 +1199,7 @@ def test_the_supported_regions_are_the_manifest_price_table_and_the_base_templat
 
 def test_the_spend_ceiling_uses_the_price_of_the_request_region(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     m = json.loads(ci.MANIFEST.read_text())
-    m["aws"]["on_demand_usd_per_hour"]["regions"]["us-west-2"]["value"] = 3.0
+    m["aws"]["instance_types"]["g6e.xlarge"]["on_demand_usd_per_hour"]["regions"]["us-west-2"]["value"] = 3.0
     path = tmp_path / "manifest.json"
     path.write_text(json.dumps(m))
     monkeypatch.setenv("CCE_MANIFEST", str(path))
@@ -1358,17 +1366,25 @@ def test_cross_region_and_price_errors_are_refused_before_any_write(cs: CiSim, c
         assert cs.writes() == [] and cs.calls_of("cloudformation", "create-stack") == 0
 
 
-def test_a_failed_creation_is_diagnosed_from_the_deleted_stacks_events_by_stack_id(cs: CiSim):
+@pytest.mark.parametrize("failed_host_detail", ["0", "1"])
+def test_a_failed_creation_is_diagnosed_from_the_deleted_stacks_events_by_stack_id(cs: CiSim, failed_host_detail: str):
     """Regression (`DELETE_COMPLETE []`): CreateStack fails for lack of capacity and CloudFormation deletes the stack
     (--on-failure DELETE). By name the stack and its events no longer exist; by the StackId saved at creation they
     do: the failure names the resource and AWS's reason, the events are kept in the evidence, the cleanup verifies."""
     doc = request()
-    r = cs.run_ci(cs.write_request(doc), env={"FAKE_AWS_CREATE_FAIL": "1"})
+    r = cs.run_ci(
+        cs.write_request(doc),
+        env={"FAKE_AWS_CREATE_FAIL": "1", "FAKE_AWS_FAILED_HOST_DETAIL": failed_host_detail},
+    )
     assert r.returncode == 1, r.stdout + r.stderr
     out = cs.evj("outcome.json")
     assert "DELETE_COMPLETE []" not in out["validation"]
     assert "Host CREATE_FAILED" in out["validation"] and "not have sufficient g6e.xlarge capacity" in out["validation"]
     assert f"({AZ})" in out["validation"] and out["cleanup_in_run"] == "verified"
+    # a single-type request never tries another size, whatever the cause
+    assert cs.calls_of("cloudformation", "create-stack") == 1 and "alternative" not in out
+    assert out["instance_type"] is None and out["attempts"][0]["result"] == "creation_failed"
+    assert (cs.cievidence / "attempts" / "1-g6e.xlarge" / "stack-events.json").exists()
     prov = cs.evj("provision.json")
     sid = prov["stack_id"]
     assert sid.startswith("arn:aws:cloudformation:us-east-1:") and prov["owner"]["stack_id"] == sid
@@ -1389,3 +1405,363 @@ def test_a_failed_creation_is_diagnosed_from_the_deleted_stacks_events_by_stack_
         check=False,
     )
     assert by_name.returncode != 0 and "does not exist" in by_name.stderr
+
+
+# --- capacity sequence: g6e.xlarge, then g6e.2xlarge only after a confirmed capacity rejection ------------------------
+
+SEQ = ["g6e.xlarge", "g6e.2xlarge"]
+
+
+def seq_request(rid: str = "a09-1-sim-seq", region: str = "us-west-2", **over: Any) -> dict[str, Any]:
+    """A request that declares the capacity sequence explicitly (aws.instance_types)."""
+    doc = request(rid, region=region, **over)
+    doc["aws"].pop("instance_type")
+    doc["aws"]["instance_types"] = list(SEQ)
+    return doc
+
+
+def seq_sim(cs: CiSim, quota: float = 8.0) -> None:
+    cs.seed(region="us-west-2")
+    cs.patch_state(lambda s: s.update(quota=quota))
+
+
+def created_params(cs: CiSim) -> list[dict[str, str]]:
+    """The parameters of every CreateStack call, in order."""
+    out = []
+    for c in cs.calls():
+        if c["argv"][:2] == ["cloudformation", "create-stack"]:
+            argv = c["argv"]
+            out.append(
+                {p["ParameterKey"]: p["ParameterValue"] for p in json.loads(argv[argv.index("--parameters") + 1])}
+            )
+    return out
+
+
+def base_type(cs: CiSim) -> str:
+    return str(cs.state()["stacks"][BASE]["params"]["InstanceType"])
+
+
+def test_both_sizes_are_parametrized_in_the_manifest_the_templates_and_the_generator():
+    m = json.loads(ci.MANIFEST.read_text())
+    assert m["aws"]["instance_type"] == "g6e.xlarge" and m["aws"]["capacity_fallback"] == SEQ
+    assert list(m["aws"]["instance_types"]) == SEQ and ci.capacity_sequence() == SEQ
+    assert {t: ci.instance_types()[t]["vcpu"] for t in SEQ} == {"g6e.xlarge": 4, "g6e.2xlarge": 8}
+    for t in SEQ:  # every size is priced in every supported region
+        assert sorted(ci.regional_prices(t)) == ci.supported_regions()
+    assert ci.aws_target("us-west-2", "g6e.2xlarge")["usd_per_hour"] == 2.24208
+    # the model, its hash and the reference profile do not depend on the size
+    assert m["targets"]["aws"] == Q8 and m["models"][Q8]["sha256"].startswith("7cdc25ae")
+    assert m["reference_profile"]["server_args"][:6] == ["-c", "8192", "-ngl", "all", "--parallel", "1"]
+    base = ci.BASE_TEMPLATE.read_text()
+    assert "    AllowedValues: [g6e.xlarge, g6e.2xlarge]\n" in base and "ec2:InstanceType: !Ref InstanceType" in base
+    tpl = ci.TEMPLATE.read_text()
+    block = tpl.split("\n  InstanceType:\n", 1)[1].split("\n  ServerProfile:", 1)[0]
+    assert "Default: g6e.xlarge" in block and "AllowedValues: [g6e.xlarge, g6e.2xlarge]" in block
+    r = subprocess.run([sys.executable, str(ci.BUILD_TEMPLATE), "--check"], capture_output=True, text=True, check=False)
+    assert r.returncode == 0, r.stderr
+
+
+@pytest.mark.parametrize(
+    ("mutate", "error"),
+    [
+        (lambda d: d["aws"].update(instance_types=["g6e.2xlarge", "g6e.xlarge"]), "aws.instance_types: exactly"),
+        (lambda d: d["aws"].update(instance_types=["g6e.xlarge"]), "aws.instance_types: exactly"),
+        (lambda d: d["aws"].update(instance_types=["g6e.xlarge", "g6e.4xlarge"]), "aws.instance_types: exactly"),
+        (lambda d: d["aws"].update(instance_type="g6e.xlarge"), "exactly one of instance_type"),
+        (lambda d: d["stack"].update(mode="reuse"), "only with stack.mode create"),
+    ],
+)
+def test_invalid_capacity_sequences_are_refused_offline(mutate: Any, error: str):
+    assert ci.validate_request(seq_request()) == []
+    doc = seq_request()
+    mutate(doc)
+    errors = ci.validate_request(doc)
+    assert any(error in e for e in errors), errors
+
+
+def test_single_type_requests_accept_either_size_offline():
+    """The existing flow of one instance: aws.instance_type, any manifest size (e.g. to reuse a kept alternative)."""
+    for itype in SEQ:
+        doc = request(region="us-west-2")
+        doc["aws"]["instance_type"] = itype
+        assert ci.validate_request(doc) == [] and ci.request_types(doc) == [itype]
+
+
+def test_setup_of_a_sequence_request_sets_and_restores_the_first_type(cs: CiSim):
+    """`setup` of a request with aws.instance_types reads the network for the first type (regression: it read
+    aws.instance_type and crashed) and leaves the base stack at that type, also when a run left it at the
+    alternative (a restore that could not run, e.g. after a failed cleanup)."""
+    seq_sim(cs, quota=4.0)
+    req = cs.write_request(seq_request())
+    r = cs.ci("setup", *cs.common(req, cs.tmp / "ev-s1"))
+    assert r.returncode == 0 and "base stack ready: nothing to do" in r.stdout, r.stdout + r.stderr
+    rec = cs.evj("setup.json", cs.tmp / "ev-s1")
+    assert rec["network"]["outbound"] == "igw" and rec["before"]["instance_type"] == "g6e.xlarge"
+    assert cs.calls_of("describe-instance-type-offerings", "Name=instance-type,Values=g6e.xlarge") == 1
+    assert cs.writes() == []
+    cs.patch_state(lambda s: s["stacks"][BASE]["params"].update(InstanceType="g6e.2xlarge"))
+    r = cs.ci("setup", *cs.common(req, cs.tmp / "ev-s2"))
+    assert r.returncode == 0 and "plan only" in r.stdout, r.stdout + r.stderr
+    before = cs.evj("setup.json", cs.tmp / "ev-s2")["before"]
+    assert before["parameters_changed"] == ["InstanceType"] and before["ready"] is False and cs.writes() == []
+    r = cs.ci("setup", *cs.common(req, cs.tmp / "ev-s3"), "--apply")
+    assert r.returncode == 0, r.stdout + r.stderr
+    after = cs.evj("setup.json", cs.tmp / "ev-s3")["after"]
+    assert after["ready"] is True and after["instance_type"] == "g6e.xlarge" and base_type(cs) == "g6e.xlarge"
+    deploy = next(c for c in cs.calls() if c["argv"][:2] == ["cloudformation", "deploy"])
+    assert "InstanceType=g6e.xlarge" in deploy["argv"]
+
+
+def test_plan_shows_each_attempt_and_blocks_the_alternative_without_quota(cs: CiSim):
+    """4 vCPU free: the primary is ready, the alternative (8 vCPU) is shown blocked; 8 free: both ready; a budget
+    below the alternative's worst case blocks it too. Read-only throughout."""
+    seq_sim(cs, quota=4.0)
+    req = cs.write_request(seq_request())
+    r = cs.ci(*cs.run_args(req, cs.tmp / "ev-q4", cmd="plan"))
+    assert r.returncode == 0, r.stdout + r.stderr
+    plan = cs.evj("plan.json", cs.tmp / "ev-q4")
+    first, alt = plan["attempts"]
+    assert (first["order"], first["instance_type"], first["status"]) == (1, "g6e.xlarge", "ready")
+    assert (alt["order"], alt["instance_type"], alt["status"]) == (2, "g6e.2xlarge", "blocked")
+    assert alt["blocked"] == ["quota: 4 vCPU of G/VT free (4 quota, 0 in use); g6e.2xlarge needs 8"]
+    assert alt["quota"] == {"vcpu_free": 4.0, "vcpu_needed": 8, "enough_now": False}
+    assert first["price"]["usd_per_hour_used"] == 1.861 and alt["price"]["usd_per_hour_used"] == 2.24208
+    minutes = 60 + ci.WATCHDOG_GRACE_MIN + ci.WATCHDOG_RATE_MIN
+    assert first["worst_case_usd"] == round(1.861 * minutes / 60, 2)
+    assert alt["worst_case_usd"] == round(2.24208 * minutes / 60, 2)
+    assert "alternative g6e.2xlarge blocked (quota" in plan["plan"] and '"attempts"' in r.stdout
+    pricing = [c["argv"] for c in cs.calls() if c["argv"][:2] == ["pricing", "get-products"]]
+    assert {a[a.index("--filters") + 1] for a in pricing} == {
+        f"Type=TERM_MATCH,Field=instanceType,Value={x}" for x in SEQ
+    }
+    cs.patch_state(lambda s: s.update(quota=8.0))
+    r = cs.ci(*cs.run_args(req, cs.tmp / "ev-q8", cmd="plan"))
+    assert r.returncode == 0 and [a["status"] for a in cs.evj("plan.json", cs.tmp / "ev-q8")["attempts"]] == [
+        "ready",
+        "ready",
+    ]
+    doc = seq_request("a09-1-sim-seq-budget")
+    doc["authorization"]["max_spend_usd"] = 3.0  # g6e.xlarge 2.64 fits, g6e.2xlarge 3.18 does not
+    r = cs.ci(*cs.run_args(cs.write_request(doc), cs.tmp / "ev-b", cmd="plan"))
+    assert r.returncode == 0, r.stdout + r.stderr
+    (blocked,) = cs.evj("plan.json", cs.tmp / "ev-b")["attempts"][1]["blocked"]
+    assert blocked == "budget: worst case 3.18 USD > max_spend_usd 3.0"
+    assert cs.writes() == [] and not any(k.startswith("/cce/") for k in cs.state()["params"])
+
+
+def test_primary_success_never_launches_the_alternative(cs: CiSim):
+    seq_sim(cs)
+    doc = seq_request()
+    cs.host_reads_key_from_ssm(doc["stack"]["name"])
+    r = cs.run_ci(cs.write_request(doc))
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = cs.evj("outcome.json")
+    assert out["validation"] == "validated" and out["validated_instance_type"] == "g6e.xlarge"
+    assert out["alternative"]["status"] == "not_needed" and "base_stack_restore" not in out
+    assert [p["InstanceType"] for p in created_params(cs)] == ["g6e.xlarge"]  # one launch only
+    assert cs.calls_of("cloudformation", "deploy") == 0 and base_type(cs) == "g6e.xlarge"
+    assert cs.evj("attempts/1-g6e.xlarge/base-stack.json")["change"] == "none"
+    assert not (cs.cievidence / "attempts" / "2-g6e.2xlarge").exists()
+    assert "ALTERNATIVE:        g6e.2xlarge not_needed" in r.stdout
+
+
+@pytest.mark.parametrize("after_run", ["delete", "keep-stopped"])
+def test_a_capacity_rejection_then_the_alternative_validates(cs: CiSim, after_run: str):
+    """g6e.xlarge is rejected for capacity in the request's AZ: its stack is verified gone (by StackId, no instance,
+    no volume), the quota, time and remaining budget are checked again, the base stack is switched to g6e.2xlarge and
+    the switch verified, and g6e.2xlarge is launched ONCE in the same region, AZ and subnet, with the same time limit
+    and watchdog. Events and cleanup of each attempt are kept apart; the base stack is restored at the end."""
+    seq_sim(cs)
+    doc = seq_request(stack={"name": "cce-inference-a09-1-sim-seq", "mode": "create", "after_run": after_run})
+    cs.host_reads_key_from_ssm(doc["stack"]["name"])
+    req = cs.write_request(doc)
+    r = cs.run_ci(req, env={"FAKE_AWS_CREATE_FAIL": "g6e.xlarge"})
+    assert r.returncode == 0, r.stdout + r.stderr + (cs.cievidence / "gpu-validation.log").read_text()
+    out = cs.evj("outcome.json")
+    assert out["validation"] == "validated" and out["cleanup_in_run"] == "verified"
+    assert out["instance_type"] == out["validated_instance_type"] == "g6e.2xlarge"
+    assert [(a["instance_type"], a["result"]) for a in out["attempts"]] == [
+        ("g6e.xlarge", "creation_failed"),
+        ("g6e.2xlarge", "provisioned"),
+    ]
+    assert out["attempts"][0]["capacity_rejection"]["confirmed"] is True and out["attempts"][0]["cleanup"] == "verified"
+    assert (
+        out["alternative"]["status"] == "launched"
+        and "no g6e.xlarge capacity in us-west-2a" in out["alternative"]["after"]
+    )
+    assert "INSTANCE TYPE:      g6e.2xlarge" in r.stdout and "ALTERNATIVE:        g6e.2xlarge launched" in r.stdout
+    # two launches, same region, AZ, subnet, AMI and limits; the watchdog of the second is NOT pushed back
+    first, second = created_params(cs)
+    assert (first["InstanceType"], second["InstanceType"]) == ("g6e.xlarge", "g6e.2xlarge")
+    same = ("SubnetId", "VpcId", "AvailabilityZone", "ImageId", "ServerProfile", "WatchdogStart", "WatchdogEnd")
+    assert {k: first[k] for k in same} == {k: second[k] for k in same}
+    assert second["ServerProfile"] == "reference-8k-1slot" and second["AvailabilityZone"] == AZ2
+    assert {c["region"] for c in cs.calls() if c["argv"][0] != "pricing"} == {"us-west-2"}
+    # order: create #1 -> attempt 1 verified clean -> quota read again -> base stack switched -> create #2 -> restore
+    writes = [w[1] for w in cs.writes() if w[:2] in (["cloudformation", "create-stack"], ["cloudformation", "deploy"])]
+    assert writes == ["create-stack", "deploy", "create-stack", "deploy"]
+    assert out["base_stack_restore"] == "verified (g6e.xlarge)"
+    assert base_type(cs) == "g6e.xlarge"  # restored: the execution role may launch only the primary again
+    a1, a2 = cs.cievidence / "attempts" / "1-g6e.xlarge", cs.cievidence / "attempts" / "2-g6e.2xlarge"
+    ev1 = json.loads((a1 / "stack-events.json").read_text())
+    assert (
+        ev1["stack_ref"] == out["attempts"][0]["stack_id"] and ev1["events"][-1]["ResourceStatus"] == "DELETE_COMPLETE"
+    )
+    c1 = json.loads((a1 / "cleanup.json").read_text())
+    assert c1["outcome"] == "verified" and c1["stack_status"] == "DELETE_COMPLETE"
+    assert c1["instances"] == [] and c1["volumes_left"] == []
+    pre2 = json.loads((a2 / "precheck.json").read_text())
+    assert pre2["decision"] == "launch" and pre2["quota"]["vcpu_free"] == 8.0 and pre2["blocked"] == []
+    # the alternative's budget runs to the SAME watchdog's first stop (deadline + grace + one period): never reset
+    watchdog_start = ci.dt.datetime.fromisoformat(second["WatchdogStart"].replace("Z", "+00:00")).timestamp()
+    assert pre2["budget"]["worst_case_until"] == ci.iso(watchdog_start + ci.WATCHDOG_RATE_MIN * 60)
+    assert pre2["budget"]["max_spend_usd"] == 10
+    assert pre2["budget"]["remaining_usd"] <= 10 and pre2["time"]["seconds_left"] >= pre2["time"]["seconds_needed"]
+    sw = json.loads((a2 / "base-stack.json").read_text())
+    assert (sw["before"], sw["change"], sw["after"]["instance_type"]) == ("g6e.xlarge", "verified", "g6e.2xlarge")
+    c2 = json.loads((a2 / "cleanup.json").read_text())
+    assert c2 == cs.evj("cleanup-run.json") and c2["outcome"] == "verified"
+    st = cs.state()
+    assert (
+        st["instances"]["i-0sim"]["type"] == "g6e.2xlarge"
+        and cs.evj("provision.json")["instance_type"] == "g6e.2xlarge"
+    )
+    if after_run == "keep-stopped":  # the kept stack is the alternative's, owned by this request; cleanup re-verifies
+        owner = json.loads(st["params"][ci.OWNER_PREFIX + doc["stack"]["name"]]["Value"])
+        assert owner["stack_id"] == out["attempts"][1]["stack_id"] and owner["instance_type"] == "g6e.2xlarge"
+        assert c2["kept"] is True and cs.host_state() == "stopped"
+        r2 = cs.cleanup(req, cs.tmp / "ev-cleanup")
+        assert r2.returncode == 0 and cs.evj("cleanup.json", cs.tmp / "ev-cleanup")["kept"] is True
+    else:
+        assert c2["stack_deleted"] is True and st["volumes"] == {}
+
+
+@pytest.mark.parametrize("why", ["quota", "budget", "time"])
+def test_a_capacity_rejection_without_quota_budget_or_time_omits_the_alternative(cs: CiSim, why: str):
+    """The first launch is rejected for capacity, but the alternative cannot start: the run stops with the reason,
+    nothing else is launched and the base stack is not touched."""
+    seq_sim(cs, quota=4.0 if why == "quota" else 8.0)
+    doc = seq_request()
+    if why == "budget":
+        doc["authorization"]["max_spend_usd"] = 3.0
+    if why == "time":
+        doc["limits"] = {"max_runtime_minutes": 60, "bootstrap_timeout_minutes": 45}
+    r = cs.run_ci(cs.write_request(doc), env={"FAKE_AWS_CREATE_FAIL": "g6e.xlarge"})
+    assert r.returncode == 1, r.stdout + r.stderr
+    out = cs.evj("outcome.json")
+    assert out["alternative"]["status"] == "omitted" and out["alternative"]["reason"].startswith(f"{why}:")
+    assert "alternative g6e.2xlarge omitted" in out["validation"] and out["cleanup_in_run"] == "verified"
+    assert out["instance_type"] is None and out["validated_instance_type"] is None
+    assert [p["InstanceType"] for p in created_params(cs)] == ["g6e.xlarge"]
+    assert cs.calls_of("cloudformation", "deploy") == 0 and base_type(cs) == "g6e.xlarge"
+    pre2 = cs.evj("attempts/2-g6e.2xlarge/precheck.json")
+    assert pre2["decision"] == "omit" and pre2["blocked"][0].startswith(f"{why}:")
+    assert cs.evj("attempts/1-g6e.xlarge/cleanup.json")["outcome"] == "verified"
+    assert f"ALTERNATIVE:        g6e.2xlarge omitted: {why}:" in r.stdout
+
+
+@pytest.mark.parametrize("final_cleanup", ["fails", "recovers"])
+def test_a_failed_cleanup_of_the_first_attempt_stops_the_run(cs: CiSim, final_cleanup: str):
+    """Capacity rejection, but the failed stack ends DELETE_FAILED with its volume: the alternative is never
+    launched. The run's own cleanup retries the deletion: if it fails too, exit 5 (resources may be left)."""
+    seq_sim(cs)
+    env = {"FAKE_AWS_CREATE_FAIL": "g6e.xlarge", "FAKE_AWS_FAILED_DELETE": "1"}
+    if final_cleanup == "fails":
+        env["FAKE_AWS_DELETE_FAIL"] = "1"
+    r = cs.run_ci(cs.write_request(seq_request()), env=env)
+    assert r.returncode == (5 if final_cleanup == "fails" else 1), r.stdout + r.stderr
+    out = cs.evj("outcome.json")
+    assert "cleanup of attempt 1 (g6e.xlarge) not verified" in out["validation"]
+    assert out["alternative"] == out["alternative"] | {"status": "omitted", "instance_type": "g6e.2xlarge"}
+    c1 = cs.evj("attempts/1-g6e.xlarge/cleanup.json")
+    assert c1["outcome"] == "FAILED" and c1["stack_status"] == "DELETE_FAILED" and c1["volumes_left"]
+    assert any("WeightsVolume" in e for e in c1["errors"]) and out["attempts"][0]["cleanup"] == "FAILED"
+    # the run's own cleanup retried the deletion; kept beside the attempt's
+    assert cs.evj("attempts/1-g6e.xlarge/cleanup-run.json") == cs.evj("cleanup-run.json")
+    assert out["attempts"][0]["cleanup_run"] == out["cleanup_in_run"]
+    assert [p["InstanceType"] for p in created_params(cs)] == ["g6e.xlarge"] and cs.calls_of(
+        "cloudformation", "deploy"
+    ) == 0
+    assert out["cleanup_in_run"] == ("FAILED" if final_cleanup == "fails" else "verified")
+
+
+@pytest.mark.parametrize(
+    ("case", "env", "expect"),
+    [
+        ("iam", {"FAKE_AWS_CREATE_FAIL": "g6e.xlarge", "FAKE_AWS_CREATE_FAIL_KIND": "iam"}, "not authorized"),
+        ("other", {"FAKE_AWS_CREATE_FAIL": "g6e.xlarge", "FAKE_AWS_CREATE_FAIL_KIND": "other"}, "another reason"),
+        ("other_az", {"FAKE_AWS_CREATE_FAIL": "g6e.xlarge", "FAKE_AWS_CREATE_FAIL_KIND": "other-az"}, "us-west-2b"),
+        ("no_events", {"FAKE_AWS_CREATE_FAIL": "g6e.xlarge", "FAKE_AWS_EVENTS_FAIL": "1"}, "could not be read"),
+        ("bootstrap", {"FAKE_AWS_BOOTSTRAP": "fail"}, "did not fail for capacity"),
+        ("gpu_offload", {"FAKE_LLAMA_OFFLOAD": "40/65"}, "did not fail for capacity"),
+    ],
+)
+def test_failures_other_than_capacity_never_launch_the_alternative(
+    cs: CiSim, case: str, env: dict[str, str], expect: str
+):
+    seq_sim(cs)
+    doc = seq_request()
+    cs.host_reads_key_from_ssm(doc["stack"]["name"])
+    r = cs.run_ci(cs.write_request(doc), env=env)
+    assert r.returncode == 1, r.stdout + r.stderr
+    out = cs.evj("outcome.json")
+    assert out["alternative"]["status"] == "omitted" and expect in out["alternative"]["reason"], out["alternative"]
+    assert [p["InstanceType"] for p in created_params(cs)] == ["g6e.xlarge"]  # never the second size
+    assert cs.calls_of("cloudformation", "deploy") == 0 and base_type(cs) == "g6e.xlarge"
+    assert out["cleanup_in_run"] == "verified" and not (cs.cievidence / "attempts" / "2-g6e.2xlarge").exists()
+    if case not in ("bootstrap", "gpu_offload"):
+        assert out["attempts"][0]["result"] == "creation_failed"
+
+
+def test_the_alternative_is_tried_at_most_once(cs: CiSim):
+    """Both sizes rejected for capacity: two launches, then the run stops (no third, no retry of either)."""
+    seq_sim(cs)
+    r = cs.run_ci(cs.write_request(seq_request()), env={"FAKE_AWS_CREATE_FAIL": "1"})
+    assert r.returncode == 1, r.stdout + r.stderr
+    out = cs.evj("outcome.json")
+    assert [p["InstanceType"] for p in created_params(cs)] == SEQ
+    assert [a["result"] for a in out["attempts"]] == ["creation_failed", "creation_failed"]
+    assert "not have sufficient g6e.2xlarge capacity" in out["validation"] and out["instance_type"] is None
+    assert out["alternative"]["status"] == "launched" and out["base_stack_restore"] == "verified (g6e.xlarge)"
+    assert cs.evj("attempts/2-g6e.2xlarge/stack-events.json")["events"] and base_type(cs) == "g6e.xlarge"
+
+
+def test_the_execution_role_only_launches_the_type_the_base_stack_allows(cs: CiSim):
+    """Simulated IAM: a base stack left at g6e.2xlarge makes a single-type g6e.xlarge request refused by the plan
+    (not ready); a sequence accepts it and switches it back to g6e.xlarge, verified, before the first launch."""
+    seq_sim(cs)
+    cs.patch_state(lambda s: s["stacks"][BASE]["params"].update(InstanceType="g6e.2xlarge"))
+    single = request("a09-1-sim-one", region="us-west-2")
+    r = cs.ci(*cs.run_args(cs.write_request(single), cs.tmp / "ev-one", cmd="plan"))
+    assert r.returncode == 2 and "parameters_changed=['InstanceType']" in r.stdout + r.stderr
+    doc = seq_request()
+    cs.host_reads_key_from_ssm(doc["stack"]["name"])
+    r = cs.run_ci(cs.write_request(doc))
+    assert r.returncode == 0, r.stdout + r.stderr
+    sw = cs.evj("attempts/1-g6e.xlarge/base-stack.json")
+    assert (sw["before"], sw["change"]) == ("g6e.2xlarge", "verified") and base_type(cs) == "g6e.xlarge"
+    assert [p["InstanceType"] for p in created_params(cs)] == ["g6e.xlarge"]
+
+
+def test_review_failed_switch_does_not_report_a_launched_alternative(cs: CiSim):
+    seq_sim(cs)
+    r = cs.run_ci(
+        cs.write_request(seq_request()),
+        env={"FAKE_AWS_CREATE_FAIL": "g6e.xlarge", "FAKE_AWS_DEPLOY_FAIL": "1"},
+    )
+    assert r.returncode == 1 and [p["InstanceType"] for p in created_params(cs)] == ["g6e.xlarge"]
+    out = cs.evj("outcome.json")
+    assert "base stack switch to g6e.2xlarge failed" in out["validation"]
+    assert out["alternative"]["status"] != "launched"
+
+
+def test_review_checks_quota_after_the_switch_before_the_alternative_launch(cs: CiSim):
+    seq_sim(cs)
+    doc = seq_request()
+    cs.host_reads_key_from_ssm(doc["stack"]["name"])
+    cs.run_ci(cs.write_request(doc), env={"FAKE_AWS_CREATE_FAIL": "g6e.xlarge"})
+    calls = [c["argv"][:2] for c in cs.calls()]
+    first = calls.index(["cloudformation", "create-stack"])
+    switch = calls.index(["cloudformation", "deploy"], first + 1)
+    alternative = calls.index(["cloudformation", "create-stack"], first + 1)
+    assert ["service-quotas", "get-service-quota"] in calls[switch + 1 : alternative]

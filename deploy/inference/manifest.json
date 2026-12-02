@@ -107,16 +107,52 @@
   },
   "aws": {
     "instance_type": "g6e.xlarge",
-    "gpu": "NVIDIA L40S, 48 GB (exact MiB recorded by host-facts.sh at validation)",
-    "vcpu": 4,
-    "memory_mib": 32768,
-    "on_demand_usd_per_hour": {
-      "source": "AWS Price List API (GetProducts: regionCode, Linux, Shared tenancy, no pre-installed software, capacitystatus Used), Linux on-demand per region (docs/inference-deployment.md §4.2). The supported regions of the local validation are the keys of `regions`; deploy/inference/validation uses the request's region for the spend ceiling and checks it against the Price List API before any write",
-      "regions": {
-        "us-east-1": {"value": 1.861, "effective": "2026-11-01", "checked": "2026-12-01"},
-        "us-west-2": {"value": 1.861, "effective": "2026-11-01", "checked": "2026-12-01"}
+    "instance_types": {
+      "g6e.xlarge": {
+        "vcpu": 4,
+        "memory_mib": 32768,
+        "role": "primary (D-A09-08): single-type requests and the first attempt of the capacity sequence",
+        "on_demand_usd_per_hour": {
+          "regions": {
+            "us-east-1": {
+              "value": 1.861,
+              "effective": "2026-11-01",
+              "checked": "2026-12-01"
+            },
+            "us-west-2": {
+              "value": 1.861,
+              "effective": "2026-11-01",
+              "checked": "2026-12-01"
+            }
+          }
+        }
+      },
+      "g6e.2xlarge": {
+        "vcpu": 8,
+        "memory_mib": 65536,
+        "role": "capacity alternative (D-A09-11): launched only after a confirmed EC2 capacity rejection of g6e.xlarge in the same run, region, AZ and subnet; same GPU, model and profile",
+        "on_demand_usd_per_hour": {
+          "regions": {
+            "us-east-1": {
+              "value": 2.24208,
+              "effective": "2026-11-01",
+              "checked": "2026-12-02"
+            },
+            "us-west-2": {
+              "value": 2.24208,
+              "effective": "2026-11-01",
+              "checked": "2026-12-02"
+            }
+          }
+        }
       }
     },
+    "capacity_fallback": [
+      "g6e.xlarge",
+      "g6e.2xlarge"
+    ],
+    "price_source": "AWS Price List API (GetProducts: regionCode, Linux, Shared tenancy, no pre-installed software, capacitystatus Used), Linux on-demand per instance type and region (docs/inference-deployment.md §4.2). The supported regions of the local validation are the keys of `instance_types.<aws.instance_type>.on_demand_usd_per_hour.regions` (every type has the same ones); deploy/inference/validation uses the request's region for the spend ceiling and checks it against the Price List API before any write",
+    "gpu": "NVIDIA L40S, 48 GB, one per instance in g6e.xlarge and g6e.2xlarge (exact MiB recorded by host-facts.sh at validation)",
     "model": "qwen3.6-27b-q8_0",
     "status": "target PENDING real validation (user decision 2026-11-20)",
     "ami_ssm_parameter": "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-24.04/latest/ami-id",
