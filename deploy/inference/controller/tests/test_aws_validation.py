@@ -1741,3 +1741,27 @@ def test_the_execution_role_only_launches_the_type_the_base_stack_allows(cs: CiS
     sw = cs.evj("attempts/1-g6e.xlarge/base-stack.json")
     assert (sw["before"], sw["change"]) == ("g6e.2xlarge", "verified") and base_type(cs) == "g6e.xlarge"
     assert [p["InstanceType"] for p in created_params(cs)] == ["g6e.xlarge"]
+
+
+def test_review_failed_switch_does_not_report_a_launched_alternative(cs: CiSim):
+    seq_sim(cs)
+    r = cs.run_ci(
+        cs.write_request(seq_request()),
+        env={"FAKE_AWS_CREATE_FAIL": "g6e.xlarge", "FAKE_AWS_DEPLOY_FAIL": "1"},
+    )
+    assert r.returncode == 1 and [p["InstanceType"] for p in created_params(cs)] == ["g6e.xlarge"]
+    out = cs.evj("outcome.json")
+    assert "base stack switch to g6e.2xlarge failed" in out["validation"]
+    assert out["alternative"]["status"] != "launched"
+
+
+def test_review_checks_quota_after_the_switch_before_the_alternative_launch(cs: CiSim):
+    seq_sim(cs)
+    doc = seq_request()
+    cs.host_reads_key_from_ssm(doc["stack"]["name"])
+    cs.run_ci(cs.write_request(doc), env={"FAKE_AWS_CREATE_FAIL": "g6e.xlarge"})
+    calls = [c["argv"][:2] for c in cs.calls()]
+    first = calls.index(["cloudformation", "create-stack"])
+    switch = calls.index(["cloudformation", "deploy"], first + 1)
+    alternative = calls.index(["cloudformation", "create-stack"], first + 1)
+    assert ["service-quotas", "get-service-quota"] in calls[switch + 1 : alternative]

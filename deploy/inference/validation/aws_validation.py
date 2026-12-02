@@ -1481,6 +1481,8 @@ class Run:
         self.record["timeline"]["create_stack"] = now()
         self.stack_id = str(out.get("StackId") or "") or None
         self.record["stack_id"] = self.stack_id
+        if self.stack_id and self.alternative and self.attempt["order"] > 1:
+            self.alternative["status"] = "launched"
         self.write_owner(stack_id=self.stack_id)
         if self.stack_id and arn_region(self.stack_id) != self.region:
             raise ValidationFailed(f"stack {self.stack_id} was created outside {self.region}")
@@ -1710,6 +1712,10 @@ class Run:
             try:
                 if len(self.types) > 1:
                     self.ensure_base_type(itype)
+                if n > 1:
+                    blocked = self.alternative_blocked(n, itype, pre)
+                    if blocked:
+                        raise ValidationFailed(f"alternative {itype} omitted: {'; '.join(blocked)}")
                 self.provision(pre)
                 self.attempt["result"] = "provisioned"
                 return
@@ -1742,10 +1748,12 @@ class Run:
                 if blocked:
                     self.alternative = {"instance_type": nxt, "status": "omitted", "reason": "; ".join(blocked)}
                     raise ValidationFailed(f"{exc}; alternative {nxt} omitted: {'; '.join(blocked)}") from exc
-                self.alternative = {"instance_type": nxt, "status": "launched", "after": f"{itype}: {why}"}
-                log(f"{itype} rejected for capacity in {az}; attempt {n} verified clean: launching {nxt}")
+                self.alternative = {"instance_type": nxt, "status": "not_launched", "after": f"{itype}: {why}"}
+                log(f"{itype} rejected for capacity in {az}; attempt {n} verified clean: preparing {nxt}")
             except BaseException as exc:
                 self.attempt.setdefault("result", f"failed: {exc}"[:300])
+                if n > 1 and self.alternative and self.alternative["status"] == "not_launched":
+                    self.alternative.update(status="omitted", reason=str(exc)[:400])
                 if n < len(self.types) and self.alternative is None:
                     self.alternative = {
                         "instance_type": self.types[n],
