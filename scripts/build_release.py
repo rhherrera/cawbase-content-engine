@@ -100,6 +100,12 @@ def build_bundle(src: Path, version: str, mtime: int, dest: Path) -> int:
     return len(files)
 
 
+def release_files(artifacts: Path) -> list[Path]:
+    files = sorted(p for p in artifacts.iterdir() if p.name.endswith((".whl", ".tar.gz")))
+    assert len(files) == 3, [p.name for p in artifacts.iterdir()]  # wheel, sdist, deployment bundle
+    return files
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--ref", default="HEAD")
@@ -125,10 +131,11 @@ def main() -> int:
         artifacts.mkdir(parents=True)
         env = {**os.environ, "SOURCE_DATE_EPOCH": str(commit_time)}
         sh("uv", "build", "--no-cache", "--out-dir", str(artifacts), str(src), env=env)
+        (artifacts / ".gitignore").unlink(missing_ok=True)  # written by uv build; not an artifact
         bundle = artifacts / f"cawbase-content-engine-deploy-{version}.tar.gz"
         n_files = build_bundle(src, version, commit_time, bundle)
         audit = subprocess.run(
-            [sys.executable, str(src / "scripts" / "audit_artifacts.py"), *map(str, sorted(artifacts.iterdir()))],
+            [sys.executable, str(src / "scripts" / "audit_artifacts.py"), *map(str, release_files(artifacts))],
             capture_output=True,
             text=True,
         )
@@ -137,7 +144,7 @@ def main() -> int:
             raise SystemExit("audit failed:\n" + audit.stdout + audit.stderr)
     # the manifest comes AFTER the build and lives outside the hashed directory
     items = []
-    for path in sorted(artifacts.iterdir()):
+    for path in release_files(artifacts):
         kind = "wheel" if path.suffix == ".whl" else ("deployment" if "-deploy-" in path.name else "sdist")
         items.append({"name": path.name, "kind": kind, "bytes": path.stat().st_size, "sha256": sha256(path)})
     manifest = {
