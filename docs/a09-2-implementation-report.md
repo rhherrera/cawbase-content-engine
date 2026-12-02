@@ -12,7 +12,9 @@ Rama `feature/a09-2-inference-adapter`, creada desde `main` en `9c0da4f`. Solo c
 |---|---|
 | `0656a05` | Documentación previa: contrato del adaptador, plan de evaluación, matriz AC-A09-2, decisiones (rev. 12, §6), estado en el plan de A09 |
 | `545e692` | Adaptador `LlamaServerAdapter` / `LlamaServerConfig`, cliente HTTP mínimo, prompt y esquema versionados, segmentación y reconciliación, `llama-server` simulado y pruebas del adaptador |
-| commit de este informe | Herramienta de evaluación `deploy/inference/eval/evaluate.py` y sus pruebas, umbrales propuestos, documentos permanentes y README, este informe |
+| `2b0aff0` | Herramienta de evaluación `deploy/inference/eval/evaluate.py` y sus pruebas, documentos permanentes y README, este informe |
+| `80beb28` | Pruebas de A07/A08: la manipulación del cifrado siempre cambia un byte (§2.1) |
+| commit de la corrección de `score` | Corrección de dos defectos de `score` (§2.2, E-A09-54), pruebas de regresión, `CLAUDE.md`, plan, matriz y decisiones (rev. 13) |
 
 Sin cambios de versión (`0.7.0`), esquema, migraciones, permisos (29), extras ni dependencias. El paquete no importa AWS ni ningún SDK de proveedores. La herramienta de evaluación vive en `deploy/inference/eval/`, fuera de la wheel y del sdist.
 
@@ -27,15 +29,15 @@ Sin cambios de versión (`0.7.0`), esquema, migraciones, permisos (29), extras n
 
 - `tests/a09_2_fake_server.py`
 - `tests/test_a09_2_adapter.py`: 40 pruebas; las de motor corren en SQLite y en PostgreSQL.
-- `tests/test_a09_2_evaluation.py`: 9 pruebas.
+- `tests/test_a09_2_evaluation.py`: 12 pruebas.
 
 ## 2. Ambientes y checks
 
 | Ambiente | Qué se ejecutó | Resultado |
 |---|---|---|
-| macOS, SQLite | `uv run pytest -q -rs tests/test_a09_2_adapter.py tests/test_a09_2_evaluation.py` | pasa; las pruebas parametrizadas con PostgreSQL se omiten sin servidor |
-| macOS, SQLite + PostgreSQL 17 descartable (`CCE_TEST_POSTGRES_URL`, `CCE_REQUIRE_POSTGRES=1`, bases `cce_t_*`) | las mismas pruebas de A09-2 | 129 pasan, 0 omitidas |
-| macOS, SQLite | suite completa `uv run pytest -q -rs` | 1159 pasan, 662 omitidas (529 por falta de `CCE_TEST_POSTGRES_URL`), **1 fallo intermitente preexistente de A08** (§2.1) |
+| macOS, SQLite | `uv run pytest -q -rs tests/test_a09_2_adapter.py tests/test_a09_2_evaluation.py` | 85 pasan, 47 omitidas (las parametrizadas con PostgreSQL, sin servidor) |
+| macOS, SQLite + PostgreSQL 17 descartable (`CCE_TEST_POSTGRES_URL`, `CCE_REQUIRE_POSTGRES=1`, bases `cce_t_*`) | las mismas pruebas de A09-2 | 132 pasan, 0 omitidas (tras la corrección de §2.2; antes, 129) |
+| macOS, SQLite | suite completa `uv run pytest -q -rs` (sobre `2b0aff0`, antes de §2.1 y §2.2) | 1159 pasan, 662 omitidas (529 por falta de `CCE_TEST_POSTGRES_URL`), **1 fallo intermitente preexistente de A08** (§2.1) |
 | macOS | `uv run pytest -m dist -q -rs` | 9 pasan, 1 omitida (sin PostgreSQL) |
 | macOS | `uv run ruff check .`, `uv run ruff format --check src tests examples scripts deploy/inference/eval`, `uv run mypy`, `python scripts/check_doc_links.py` | sin errores |
 | Linux local (Docker) | — | **no ejecutado** para A09-2 |
@@ -54,6 +56,27 @@ Tras la corrección:
 
 - `tests/test_a07_lifecycle.py` y `tests/test_a08_lifecycle.py` en SQLite y PostgreSQL: 53 pasan, 1 omitida (generación de evidencia de A07).
 - Las dos pruebas de manipulación repetidas ocho veces en ambos backends: 32 de 32 pasan.
+
+### 2.2 Corrección de `score` (dos defectos reproducidos)
+
+1. **`pass` formal sin predicciones.** `score` tomaba los casos de los propios archivos de predicciones: un directorio con archivos vacíos (o sin ellos) no tenía casos ni idiomas, no evaluaba ningún umbral y daba `pass`.
+   - Ahora `run` registra en `run.json`, antes de la primera inferencia, el alcance esperado: split, límite, IDs de casos, idiomas, IDs de documentos largos y protección.
+   - `score` recalcula ese alcance desde el benchmark y lo exige idéntico. Verifica cada repetición: un archivo, caso, idioma, documento largo, fila de protección o registro de operación faltante, o una corrida no terminada, ⇒ `incomplete`, con los motivos en `repetitions[].coverage`.
+   - Un ID ajeno al alcance (otro split incluido), un ID duplicado, un archivo de una repetición no registrada o un `run.json` sin alcance ⇒ rechazo explícito (`EvalError`, salida 2).
+2. **Umbrales con otra huella.** `score` aceptaba umbrales distintos de los registrados en `run.json` y además reemplazaba la huella registrada por la nueva.
+   - Ahora el veredicto formal exige la huella registrada al iniciar la corrida, umbrales aprobados por el usuario y el benchmark fijado. Recalcular con otros umbrales está permitido, pero el resultado es siempre `preliminary:`.
+   - `summary.json` conserva la huella original en `thresholds_sha256` y anota en `scoring` la usada, si coincide y los motivos (`formal_blockers`). Una corrida iniciada sin umbrales nunca se vuelve formal.
+
+Al alinear el código con este informe (§4) se aplicó también lo que ya estaba documentado: con un benchmark no fijado (`--allow-unpinned`) el veredicto nunca es formal. Las pruebas que necesitan un veredicto formal simulan un paquete fijado (`pinned()` en las pruebas); el benchmark sintético no puede coincidir con las huellas reales. `score` por CLI ahora sale con 1 si el veredicto no es `pass` ni `preliminary:pass` (antes, siempre 0).
+
+**Pruebas de regresión:**
+
+- `test_score_verifies_every_expected_prediction`: corrida completa ⇒ `pass` formal. Variantes vacía, sin un archivo, parcial en casos, parcial en protección, sin documentos largos y no terminada ⇒ `incomplete`. Variantes con ID ajeno, ID de otro split, duplicado, repetición extra, sin alcance o con alcance distinto ⇒ rechazo.
+- `test_score_requires_every_expected_language`: alcance con `es` y `en`; sin las filas `en` ⇒ `incomplete`.
+- `test_score_formal_verdict_only_with_the_thresholds_recorded_at_start`: otros umbrales aprobados (por API y por CLI) ⇒ `preliminary:pass` con la huella original conservada; los registrados ⇒ `pass`; corrida iniciada sin umbrales ⇒ nunca formal.
+- `test_run_with_approved_thresholds_and_a_model_that_misses_a_type` ahora usa un archivo de umbrales aprobado con su huella real; el mismo directorio con el benchmark no fijado ⇒ `preliminary:fail`.
+
+Resultado: `tests/test_a09_2_evaluation.py`, 12 pasan. Con las pruebas del adaptador en SQLite y PostgreSQL, 132 pasan. La suite completa no se volvió a ejecutar tras §2.2: el cambio está en `deploy/inference/eval/` y sus pruebas, fuera del paquete.
 
 ## 3. Trazabilidad AC-A09-2
 
@@ -79,8 +102,8 @@ Leyenda: **S** = simulado (endpoint falso, por la entrada real del motor); **U**
 | 16 | S | `test_text_protection_round_trip_with_adapter_detection` | cumplido (simulado) |
 | 17 | U | `test_package_stays_independent_of_aws_and_new_dependencies` | cumplido |
 | 18 | D | [plan de evaluación §1](a09-2-evaluation-plan.md) | cumplido (documental) |
-| 19 | D, S | [plan §2–§4](a09-2-evaluation-plan.md), `deploy/inference/eval/thresholds.proposed.json` (`approved_by_user: false`), `test_run_with_a_perfect_simulated_model` (`preliminary:pass`), `test_run_with_approved_thresholds_and_a_model_that_misses_a_type` (`fail`), `test_verdict_and_worst` | cumplido. **Umbrales pendientes de aprobación** |
-| 20 | S, D | [plan §5](a09-2-evaluation-plan.md); `test_inventory_refuses_unpinned_files_and_reports_counts`, `test_run_refusals`, `test_errors_are_recorded_by_code`, `test_calibration_split_and_memory_commands`, `test_compose_long_shifts_gold_offsets`, `test_cli_run_end_to_end` | cumplido (simulado). DOCX/PDF todavía fuera de la herramienta (§5) |
+| 19 | D, S | [plan §2–§4](a09-2-evaluation-plan.md), `deploy/inference/eval/thresholds.proposed.json` (`approved_by_user: false`), `test_run_with_a_perfect_simulated_model` (`preliminary:pass`), `test_run_with_approved_thresholds_and_a_model_that_misses_a_type` (`fail`), `test_verdict_and_worst`, `test_score_formal_verdict_only_with_the_thresholds_recorded_at_start` | cumplido (simulado). **Umbrales pendientes de aprobación** |
+| 20 | S, D | [plan §5](a09-2-evaluation-plan.md); `test_inventory_refuses_unpinned_files_and_reports_counts`, `test_run_refusals`, `test_errors_are_recorded_by_code`, `test_calibration_split_and_memory_commands`, `test_compose_long_shifts_gold_offsets`, `test_cli_run_end_to_end`, `test_score_verifies_every_expected_prediction`, `test_score_requires_every_expected_language` | cumplido (simulado). DOCX/PDF todavía fuera de la herramienta (§5) |
 | 21 | G | — | **pendiente**: requiere GPU, umbrales aprobados y Q-A09-09 a 11 |
 
 ## 4. Benchmark: inventario y condiciones
@@ -107,15 +130,24 @@ La cifra de 43/50 es de **Q4_K_M** (A09-1) y no dice nada sobre Q8_0.
 - **Solo simulado.** El `llama-server` falso reproduce el contrato HTTP de b12329 que usa el adaptador, no el comportamiento del modelo. No hay medición de calidad, posiciones reales, resistencia a inyección del modelo real, latencia, tokens/s ni memoria.
 - **Conteo de tokens del simulador.** El falso aproxima un token cada 4 caracteres. El presupuesto real depende del tokenizador servido; el adaptador siempre lo consulta (`/apply-template` + `/tokenize`) cuando `exact_token_count` está activo.
 - **DOCX y PDF.** La herramienta evalúa texto (análisis y protección/restauración A06). La evaluación DOCX (A07) y PDF (A08) con el modelo real está planificada (plan §2.4) y no implementada.
+- **Documentos largos con varios idiomas.** `compose_long` concatena casos del split sin separar por idioma y analiza el documento con el perfil del primer caso. Con el benchmark actual (solo español) no importa. Con un corpus inglés habrá que componer los largos por idioma antes de la corrida formal.
 - **Memoria.** La herramienta no la mide por sí misma: invoca los comandos externos de muestreo de A09-1 (`--memory-start-cmd` / `--memory-stop-cmd`).
 - **Servicio HTTP independiente.** Configurar el adaptador desde el entorno del servicio independiente queda para A10. En A09-2 el host lo compone en Python (`InferenceSetup`).
 - **Integración con CAWbase.** Es B01: cola, workers y backend, después de A10.
+
+### 5.1 Pendientes explícitos
+
+- **Aprobación de los umbrales** P-A09-08 a P-A09-13 (y del corpus y la separación), antes de la corrida formal.
+- **Evaluación con Q8_0 real** en GPU (AC-A09-2-21; capacidad, Q-A09-08). Ninguna cifra de calidad, posiciones, latencia, throughput ni memoria de Q8_0 existe todavía.
+- **Cobertura de inglés** (no hay corpus con gold, Q-A09-10), **DOCX** y **PDF** (sin corpus DOCX; los PDF del benchmark sin comprobar contra el subconjunto de A05/A08; la herramienta no los evalúa todavía, Q-A09-11).
+- Licencia y condiciones de publicación del benchmark (Q-A09-09).
+- Linux local y GitHub Actions no ejecutados para A09-2; revisión y aceptación del usuario.
 
 ## 6. Receta de la corrida real (pendiente)
 
 1. El usuario aprueba (o ajusta) P-A09-08 a 13 y resuelve Q-A09-09 a 11. Los umbrales aprobados se copian **fuera del repositorio** con `approved_by_user: true`.
 2. Se levanta A09-1 en `g6e.xlarge` (o `g6e.2xlarge`, D-A09-11) con `qwen3.6-27b-q8_0`, solo con autorización expresa del usuario, porque cada corrida es gasto. Se abre el túnel al puerto 8080.
-3. Se corre `evaluate.py inventory`, luego `run --split calibracion` (ajuste) y, con la configuración congelada, `run --split evaluacion --thresholds …`, como indica el [plan §5](a09-2-evaluation-plan.md). Todo `--out` va fuera del repositorio.
+3. Se corre `evaluate.py inventory`, luego `run --split calibracion` (ajuste) y, con la configuración congelada, `run --split evaluacion --thresholds …` con el archivo aprobado, como indica el [plan §5](a09-2-evaluation-plan.md). Todo `--out` va fuera del repositorio. El veredicto formal solo vale con ese mismo archivo (huella registrada en `run.json`).
 4. Se para la instancia y se verifica que quedó `stopped`.
 5. Al repositorio entran solo los agregados y el veredicto, si el usuario lo aprueba.
 

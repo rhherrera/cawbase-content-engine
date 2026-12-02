@@ -152,6 +152,21 @@ def compose_long(cases: list[dict[str, Any]], seed: int, max_chars: int = MAX_DO
     return {"id": f"long-{seed}", "texto_canonico": text, "entidades": gold, "cases": ids, "idioma": order[0]["idioma"]}
 
 
+def expected_scope(bench: Benchmark, split: str, limit: int | None, long: int, protect: bool) -> dict[str, Any]:
+    """What one run must produce: recorded in ``run.json`` before any inference and recomputed by ``score``."""
+    cases = bench.split(split)
+    if limit:
+        cases = cases[:limit]
+    return {
+        "split": split,
+        "limit": limit,
+        "case_ids": [c["id"] for c in cases],
+        "languages": sorted({c["idioma"] for c in cases}),
+        "long_ids": [f"long-{seed}" for seed in range(1, long + 1)],
+        "protect": protect,
+    }
+
+
 # --- metrics (pure) -------------------------------------------------------------------------------------------------
 
 
@@ -377,8 +392,22 @@ def get_path(metrics: dict[str, Any], path: str) -> Any:
     return cur
 
 
-def verdict(per_lang: dict[str, dict[str, Any]], thresholds: dict[str, Any] | None) -> dict[str, Any]:
+def verdict(
+    per_lang: dict[str, dict[str, Any]],
+    thresholds: dict[str, Any] | None,
+    *,
+    formal: bool = True,
+    coverage: list[str] | tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Verdict of one repetition.
+
+    ``formal`` is False when something outside the metrics forbids a formal verdict (thresholds other than the ones
+    recorded when the run started, unpinned benchmark): the status is then ``preliminary:``. ``coverage`` lists the
+    expected files, cases or languages that are missing: the status is then ``incomplete`` whatever the metrics say.
+    """
     if thresholds is None:
+        if coverage:
+            return {"status": "incomplete", "checks": [], "coverage": list(coverage)}
         return {"status": "no_thresholds", "checks": []}
     checks = []
     for lang, m in sorted(per_lang.items()):
@@ -391,15 +420,18 @@ def verdict(per_lang: dict[str, dict[str, Any]], thresholds: dict[str, Any] | No
             else:
                 status = "pass" if value <= rule["max"] else "fail"
             checks.append({"language": lang, "metric": path, "value": value, "rule": rule, "status": status})
-    overall = (
-        "fail"
-        if any(c["status"] == "fail" for c in checks)
-        else ("incomplete" if any(c["status"] == "missing" for c in checks) else "pass")
-    )
+    if coverage:
+        overall = "incomplete"  # metrics over a partial run say nothing about the expected scope
+    elif any(c["status"] == "fail" for c in checks):
+        overall = "fail"
+    else:
+        overall = "incomplete" if any(c["status"] == "missing" for c in checks) else "pass"
     approved = thresholds.get("approved_by_user") is True
     return {
-        "status": overall if approved else f"preliminary:{overall}",
+        "status": overall if approved and formal else f"preliminary:{overall}",
         "approved_thresholds": approved,
+        "formal": approved and formal,
+        "coverage": list(coverage),
         "checks": checks,
     }
 
@@ -624,9 +656,13 @@ async def run(args: RunArgs) -> dict[str, Any]:
         raise EvalError("--out must be outside the repository")
     if args.out.exists():
         raise EvalError("--out must not exist (one directory per run)")
-    cases = args.bench.split(args.split)[: args.limit] if args.limit else args.bench.split(args.split)
+    scope = expected_scope(args.bench, args.split, args.limit, args.long, args.protect)
+    by_id = {c["id"]: c for c in args.bench.cases}
+    cases = [by_id[i] for i in scope["case_ids"]]
     if not cases:
         raise EvalError(f"no cases in split {args.split!r}")
+    if args.reps < 1:
+        raise EvalError("--reps must be at least 1")
     conf = LlamaServerConfig(
         base_url=args.base_url,
         model_alias=args.model,
@@ -638,6 +674,37 @@ async def run(args: RunArgs) -> dict[str, Any]:
     if args.model not in await served_aliases(adapter):
         raise EvalError("the served alias does not match --model")
     args.out.mkdir(parents=True)
+    # Recorded BEFORE any inference: what the run must produce and the thresholds it was started with. ``score``
+    # verifies every repetition against this scope and gives a formal verdict only with these same thresholds.
+    summary: dict[str, Any] = {
+        "kind": "a09-2-evaluation",
+        "state": "started",
+        "split": args.split,
+        "model": args.model,
+        "model_version": args.model_version,
+        "artifact": args.artifact,
+        "adapter": {
+            "configuration_id": adapter.descriptor.configuration_id,
+            "prompt_version": PROMPT_VERSION,
+            "output_schema_version": OUTPUT_SCHEMA_VERSION,
+            "settings": {k: v for k, v in vars(conf).items() if k not in ("base_url", "api_key", "ssl_context")},
+            "timeout_s": args.timeout_s,
+        },
+        "benchmark": {
+            "pinned": args.bench.pinned,
+            "hashes": args.bench.hashes,
+            "cases": len(cases),
+            "limit": args.limit,
+        },
+        "scope": scope,
+        "thresholds_sha256": args.thresholds_sha256,
+        "thresholds_approved": bool(args.thresholds and args.thresholds.get("approved_by_user") is True),
+        "options": {"reps": args.reps, "long": args.long, "protect": args.protect},
+        "operation": [],
+        "memory": {},
+        "evidence": "real endpoint" if args.bench.pinned else "NOT EVIDENCE: unpinned benchmark (tests/synthetic)",
+    }
+    _write_run(args.out, summary)
     longs = [compose_long(cases, seed) for seed in range(1, args.long + 1)]
     cuts = {
         d["id"]: [s.own_start for s in plan_segments(d["texto_canonico"], conf.max_segment_chars, conf.overlap_chars)][
@@ -683,33 +750,12 @@ async def run(args: RunArgs) -> dict[str, Any]:
         json.dumps([{"id": d["id"], "cases": d["cases"], "cuts": cuts[d["id"]]} for d in longs], indent=1),
         encoding="utf-8",
     )
-    summary = {
-        "kind": "a09-2-evaluation",
-        "split": args.split,
-        "model": args.model,
-        "model_version": args.model_version,
-        "artifact": args.artifact,
-        "adapter": {
-            "configuration_id": adapter.descriptor.configuration_id,
-            "prompt_version": PROMPT_VERSION,
-            "output_schema_version": OUTPUT_SCHEMA_VERSION,
-            "settings": {k: v for k, v in vars(conf).items() if k not in ("base_url", "api_key", "ssl_context")},
-            "timeout_s": args.timeout_s,
-        },
-        "benchmark": {
-            "pinned": args.bench.pinned,
-            "hashes": args.bench.hashes,
-            "cases": len(cases),
-            "limit": args.limit,
-        },
-        "thresholds_sha256": args.thresholds_sha256,
-        "options": {"reps": args.reps, "long": args.long, "protect": args.protect},
-        "operation": reps,
-        "memory": memory,
-        "evidence": "real endpoint" if args.bench.pinned else "NOT EVIDENCE: unpinned benchmark (tests/synthetic)",
-    }
-    (args.out / "run.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False), encoding="utf-8")
+    _write_run(args.out, {**summary, "state": "finished", "operation": reps, "memory": memory})
     return score(args.bench, args.out, args.thresholds, args.thresholds_sha256, overlap=conf.overlap_chars)
+
+
+def _write_run(out: Path, data: dict[str, Any]) -> None:
+    (out / "run.json").write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
 
 
 def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -722,6 +768,31 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+def _rows(path: Path, expected: list[str], problems: list[str]) -> dict[str, dict[str, Any]]:
+    """Rows of one repetition file keyed by id, checked against the expected ids of the recorded scope.
+
+    A missing file or missing ids are appended to ``problems`` (the repetition is incomplete); an id outside the
+    scope or a duplicated id is refused. Messages carry file names and counts, never texts.
+    """
+    if not path.is_file():
+        if expected:
+            problems.append(f"{path.name}: missing file")
+        return {}
+    allowed = set(expected)
+    rows: dict[str, dict[str, Any]] = {}
+    for row in read_jsonl(path):
+        rid = row.get("id")
+        if rid not in allowed:
+            raise EvalError(f"{path.name}: an id outside the recorded scope")
+        if rid in rows:
+            raise EvalError(f"{path.name}: duplicated id")
+        rows[rid] = row
+    missing = len(allowed - rows.keys())
+    if missing:
+        problems.append(f"{path.name}: {missing} of {len(allowed)} expected ids missing")
+    return rows
+
+
 def score(
     bench: Benchmark,
     run_dir: Path,
@@ -729,32 +800,86 @@ def score(
     thresholds_sha: str | None,
     overlap: int | None = None,
 ) -> dict[str, Any]:
-    meta = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    """Metrics and verdict of a run directory.
+
+    The expected case ids, languages, long documents and protection rows come from the benchmark and the scope
+    recorded in ``run.json`` when the run started, never from the prediction files. Every repetition is checked:
+    a missing file, case, language or long document makes it ``incomplete``; an id outside the recorded scope or a
+    duplicated id is refused (``EvalError``). A formal verdict needs the thresholds recorded when the run started
+    (same SHA-256), approved by the user, and the pinned benchmark; re-scoring with other thresholds is allowed but
+    always ``preliminary:``, and the summary keeps the original SHA-256.
+    """
+    run_file = run_dir / "run.json"
+    if not run_file.is_file():
+        raise EvalError("run.json is missing: not a run directory")
+    meta = json.loads(run_file.read_text(encoding="utf-8"))
+    recorded = meta.get("scope")
+    if not isinstance(recorded, dict):
+        raise EvalError("run.json has no recorded scope (run started by an older version of this tool)")
+    if meta["benchmark"].get("hashes") != bench.hashes:
+        raise EvalError("the benchmark differs from the one recorded when the run started")
+    exp = expected_scope(bench, recorded["split"], recorded["limit"], len(recorded["long_ids"]), recorded["protect"])
+    if exp != recorded:
+        raise EvalError("the benchmark does not reproduce the scope recorded when the run started")
+    reps_expected = meta["options"]["reps"]
+    extra = sorted(
+        p.name
+        for p in run_dir.glob("*-r*.jsonl")
+        if p.stem.rsplit("-r", 1)[-1].isdigit() and not 1 <= int(p.stem.rsplit("-r", 1)[-1]) <= reps_expected
+    )
+    if extra:
+        raise EvalError(f"repetition files outside the recorded repetitions: {', '.join(extra)}")
+
     overlap = overlap if overlap is not None else meta["adapter"]["settings"]["overlap_chars"]
     by_id = {c["id"]: c for c in bench.cases}
-    long_meta = json.loads((run_dir / "long-documents.json").read_text(encoding="utf-8"))
-    split_cases = bench.split(meta["split"])
-    if meta["benchmark"].get("limit"):
-        split_cases = split_cases[: meta["benchmark"]["limit"]]
-    longs_all = [compose_long(split_cases, int(m["id"].split("-", 1)[1])) for m in long_meta]
+    cases = [by_id[i] for i in exp["case_ids"]]
+    run_problems: list[str] = []
+    if meta.get("state") != "finished":
+        run_problems.append("run did not finish")
+    long_file = run_dir / "long-documents.json"
+    long_meta = json.loads(long_file.read_text(encoding="utf-8")) if long_file.is_file() else None
+    if long_meta is None:
+        if exp["long_ids"]:
+            run_problems.append("long-documents.json: missing file")
+        long_meta = []
+    elif [m["id"] for m in long_meta] != exp["long_ids"]:
+        raise EvalError("long-documents.json does not match the recorded long documents")
+    longs_all = [compose_long(cases, int(i.split("-", 1)[1])) for i in exp["long_ids"]]
     cuts = {m["id"]: m["cuts"] for m in long_meta}
+
+    recorded_sha = meta.get("thresholds_sha256")
+    blockers = []
+    if thresholds is not None and thresholds.get("approved_by_user") is not True:
+        blockers.append("thresholds not approved by the user")
+    if thresholds is not None and (recorded_sha is None or thresholds_sha != recorded_sha):
+        blockers.append("thresholds differ from the ones recorded when the run started")
+    if not (bench.pinned and meta["benchmark"].get("pinned")):
+        blockers.append("benchmark not pinned")
+    formal = not blockers
+
     per_rep = []
-    for r in range(1, meta["options"]["reps"] + 1):
-        preds = {p["id"]: p for p in read_jsonl(run_dir / f"predictions-r{r}.jsonl")}
-        cases = [by_id[i] for i in preds]
-        long_preds = {p["id"]: p for p in read_jsonl(run_dir / f"predictions-long-r{r}.jsonl")}
-        prot = {p["id"]: p for p in read_jsonl(run_dir / f"protection-r{r}.jsonl")}
-        op = next((o for o in meta["operation"] if o["rep"] == r), {})
+    for r in range(1, reps_expected + 1):
+        problems = list(run_problems)
+        preds = _rows(run_dir / f"predictions-r{r}.jsonl", exp["case_ids"], problems)
+        long_preds = _rows(run_dir / f"predictions-long-r{r}.jsonl", exp["long_ids"], problems)
+        prot = _rows(run_dir / f"protection-r{r}.jsonl", exp["case_ids"] if exp["protect"] else [], problems)
+        seen_langs = {by_id[i]["idioma"] for i in preds}
+        problems += [f"language {lang}: no predictions" for lang in exp["languages"] if lang not in seen_langs]
+        op = next((o for o in meta.get("operation", []) if o["rep"] == r), None)
+        if op is None:
+            problems.append("operation record missing")
+            op = {}
         per_lang = {}
-        for lang in sorted({c["idioma"] for c in cases}):
+        for lang in exp["languages"]:
             group = [c for c in cases if c["idioma"] == lang]
             m = case_metrics(group, preds, bench)
             lg = [d for d in longs_all if d["idioma"] == lang]
             m["largos"] = long_metrics(lg, long_preds, cuts, overlap) if lg else None
-            m["proteccion_texto"] = protection_metrics(group, prot) if prot else None
+            m["proteccion_texto"] = protection_metrics(group, prot) if exp["protect"] else None
             m["operacion"] = {"cases_per_min": op.get("cases_per_min"), "tokens_per_s": op.get("tokens_per_s")}
             per_lang[lang] = m
-        per_rep.append({"rep": r, "per_language": per_lang, "verdict": verdict(per_lang, thresholds)})
+        v = verdict(per_lang, thresholds, formal=formal, coverage=problems)
+        per_rep.append({"rep": r, "per_language": per_lang, "verdict": v, "coverage": problems})
         (run_dir / f"metrics-r{r}.json").write_text(
             json.dumps(per_lang, indent=1, ensure_ascii=False), encoding="utf-8"
         )
@@ -767,8 +892,17 @@ def score(
     ]
     summary = {
         **meta,
-        "thresholds_sha256": thresholds_sha or meta.get("thresholds_sha256"),
-        "repetitions": [{"rep": p["rep"], "verdict": p["verdict"]["status"]} for p in per_rep],
+        # the SHA-256 recorded when the run started is evidence and is never replaced by a re-scoring
+        "thresholds_sha256": recorded_sha,
+        "scoring": {
+            "thresholds_sha256": thresholds_sha,
+            "matches_run_thresholds": thresholds is not None and thresholds_sha == recorded_sha,
+            "formal": formal and thresholds is not None and thresholds.get("approved_by_user") is True,
+            "formal_blockers": blockers,
+        },
+        "repetitions": [
+            {"rep": p["rep"], "verdict": p["verdict"]["status"], "coverage": p["coverage"]} for p in per_rep
+        ],
         "identical_repetitions": all(x == stripped[0] for x in stripped),
         "verdict": worst([p["verdict"]["status"] for p in per_rep]),
         "metrics": {p["rep"]: p["per_language"] for p in per_rep},
@@ -844,8 +978,12 @@ def main(argv: list[str] | None = None) -> int:
         thresholds, tsha = _thresholds(a.thresholds)
         if a.cmd == "score":
             s = score(bench, Path(a.run_dir), thresholds, tsha)
-            print(json.dumps({"verdict": s["verdict"], "repetitions": s["repetitions"]}, indent=1))
-            return 0
+            print(
+                json.dumps(
+                    {"verdict": s["verdict"], "repetitions": s["repetitions"], "scoring": s["scoring"]}, indent=1
+                )
+            )
+            return 0 if s["verdict"] in ("pass", "preliminary:pass") else 1
         overrides = {}
         for item in a.adapter_setting:
             name, _, value = item.partition("=")

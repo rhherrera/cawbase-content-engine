@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -56,19 +57,44 @@ def make_case(i: int, split: str, cat: str, with_data: bool) -> dict:
     }
 
 
-@pytest.fixture
-def bench_dir(tmp_path):
-    root = tmp_path / "pkg" / ev.BENCH_DIRNAME
+def write_bench(base: Path, en_ids: tuple[str, ...] = ()):
+    root = base / "pkg" / ev.BENCH_DIRNAME
     (root / "privado").mkdir(parents=True)
     cases = []
     for i in range(18):
         split = "calibracion" if i < 6 else "evaluacion"
         cases.append(make_case(i, split, CATS[i % 3]["id"], with_data=(split == "calibracion" or i % 2 == 0)))
+        if cases[-1]["id"] in en_ids:
+            cases[-1]["idioma"] = "en"
     (root / "privado/respuestas_esperadas.json").write_text(json.dumps(cases, ensure_ascii=False), encoding="utf-8")
     (root / "categorias.json").write_text(json.dumps(CATS, ensure_ascii=False), encoding="utf-8")
     (root / "tipos_sensibles.json").write_text(json.dumps(TYPES, ensure_ascii=False), encoding="utf-8")
     (root / "manifest.json").write_text(json.dumps([{"id": c["id"], "split": c["split"]} for c in cases]))
-    return tmp_path / "pkg", cases
+    return base / "pkg", cases
+
+
+@pytest.fixture
+def bench_dir(tmp_path):
+    return write_bench(tmp_path)
+
+
+PROPOSED = ROOT / "deploy/inference/eval/thresholds.proposed.json"
+
+
+def thresholds_file(tmp_path: Path, name: str, *, approved: bool, **metric_changes):
+    """A thresholds file outside the repository (as the operator keeps the approved one) and its SHA-256."""
+    data = json.loads(PROPOSED.read_text(encoding="utf-8"))
+    data["approved_by_user"] = approved
+    data["metrics"].update(metric_changes)
+    path = tmp_path / name
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return ev._thresholds(str(path)) + (path,)
+
+
+def pinned(bench):
+    """Simulates the operator's pinned package: the synthetic benchmark cannot match the real SHA-256."""
+    bench.pinned = True
+    return bench
 
 
 def oracle(cases, *, drop_type: str | None = None):
@@ -158,15 +184,20 @@ async def test_run_with_a_perfect_simulated_model(bench_dir, tmp_path):
 
 async def test_run_with_approved_thresholds_and_a_model_that_misses_a_type(bench_dir, tmp_path):
     pkg, cases = bench_dir
-    bench = ev.load_benchmark(pkg, allow_unpinned=True)
-    approved = json.loads((ROOT / "deploy/inference/eval/thresholds.proposed.json").read_text())
-    approved["approved_by_user"] = True
+    bench = pinned(ev.load_benchmark(pkg, allow_unpinned=True))
+    approved, asha, _ = thresholds_file(tmp_path, "approved.json", approved=True)
     async with FakeLlamaServer(model=oracle(cases, drop_type="CLAVE")) as srv:
-        summary = await ev.run(run_args(bench, srv, tmp_path / "run-2", thresholds=approved, reps=1, protect=False))
+        summary = await ev.run(
+            run_args(bench, srv, tmp_path / "run-2", thresholds=approved, thresholds_sha256=asha, reps=1, protect=False)
+        )
     m = summary["metrics"][1]["es"]
     assert m["entidades_micro"]["recall"] == pytest.approx(2 / 3) and m["recall_alta"] == 0.0
     assert m["por_tipo"]["CLAVE"]["recall"] == 0.0 and m["proteccion_texto"] is None
-    assert summary["verdict"] == "fail"
+    assert summary["verdict"] == "fail" and summary["scoring"]["formal"] is True
+    # the same run scored against the unpinned (synthetic) package is never formal
+    bench.pinned = False
+    again = ev.score(bench, tmp_path / "run-2", approved, asha)
+    assert again["verdict"] == "preliminary:fail" and "benchmark not pinned" in again["scoring"]["formal_blockers"]
     failed = {
         c["metric"] for r in [summary] for c in ev.verdict({"es": m}, approved)["checks"] if c["status"] == "fail"
     }
@@ -241,6 +272,11 @@ def test_verdict_and_worst():
     assert ev.verdict({"es": {"validez": 0.5, "errores": {}}}, t)["status"] == "fail"
     assert ev.verdict({"es": {"errores": {}}}, t)["status"] == "incomplete"
     assert ev.verdict(ok, {**t, "approved_by_user": False})["status"] == "preliminary:pass"
+    assert ev.verdict(ok, t, formal=False)["status"] == "preliminary:pass"
+    assert (
+        ev.verdict({"es": {"validez": 0.5, "errores": {}}}, t, coverage=["x: missing file"])["status"] == "incomplete"
+    )
+    assert ev.verdict(ok, None, coverage=["x: missing file"])["status"] == "incomplete"
     assert ev.worst(["pass", "fail"]) == "fail" and ev.worst(["preliminary:pass", "preliminary:incomplete"]) == (
         "preliminary:incomplete"
     )
@@ -313,3 +349,150 @@ def test_cli_run_end_to_end(bench_dir, tmp_path, capsys):
     finally:
         stop["loop"].call_soon_threadsafe(stop["loop"].stop)
         t.join(5)
+
+
+# --- score: expected predictions and recorded thresholds (regressions) ------------------------------------------------
+
+
+def variant(src: Path, dst: Path, mutate) -> Path:
+    """A copy of a finished run directory with one defect introduced by ``mutate(dir)``."""
+    shutil.copytree(src, dst)
+    mutate(dst)
+    return dst
+
+
+def drop_lines(path: Path, keep) -> None:
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    path.write_text("".join(line for i, line in enumerate(lines) if keep(i)), encoding="utf-8")
+
+
+def set_run(path: Path, **changes) -> None:
+    meta = json.loads((path / "run.json").read_text(encoding="utf-8"))
+    for k, v in changes.items():
+        if v is None:
+            meta.pop(k, None)
+        else:
+            meta[k] = v
+    (path / "run.json").write_text(json.dumps(meta), encoding="utf-8")
+
+
+async def test_score_verifies_every_expected_prediction(bench_dir, tmp_path):
+    """Empty, partial and complete runs: only a complete one can pass; foreign or duplicated ids are refused."""
+    pkg, cases = bench_dir
+    bench = pinned(ev.load_benchmark(pkg, allow_unpinned=True))
+    approved, asha, apath = thresholds_file(tmp_path, "approved.json", approved=True)
+    full = tmp_path / "full"
+    async with FakeLlamaServer(model=oracle(cases)) as srv:
+        summary = await ev.run(run_args(bench, srv, full, thresholds=approved, thresholds_sha256=asha, long=1))
+    assert summary["verdict"] == "pass" and summary["scoring"]["formal"] is True
+    assert all(r["coverage"] == [] for r in summary["repetitions"])
+    assert summary["scope"]["case_ids"] == [c["id"] for c in bench.split("evaluacion")]
+
+    def rescore(d: Path):
+        return ev.score(bench, d, approved, asha)
+
+    incomplete = {
+        "empty": lambda d: [(d / f"predictions-r{r}.jsonl").write_text("") for r in (1, 2)],
+        "missing-file": lambda d: (d / "predictions-r2.jsonl").unlink(),
+        "partial-cases": lambda d: drop_lines(d / "predictions-r1.jsonl", lambda i: i != 3),
+        "partial-protection": lambda d: drop_lines(d / "protection-r2.jsonl", lambda i: i > 0),
+        "missing-long": lambda d: (d / "predictions-long-r1.jsonl").unlink(),
+        "missing-long-meta": lambda d: (d / "long-documents.json").unlink(),
+        "not-finished": lambda d: set_run(d, state="started"),
+    }
+    for name, mutate in incomplete.items():
+        s = rescore(variant(full, tmp_path / name, mutate))
+        assert s["verdict"] == "incomplete", name
+        assert any(r["coverage"] for r in s["repetitions"]), name
+    empty = rescore(tmp_path / "empty")
+    assert all("predictions-r" in " ".join(r["coverage"]) for r in empty["repetitions"])
+    assert ev.main(["score", "--bench", str(pkg), "--allow-unpinned", "--run-dir", str(tmp_path / "empty")]) == 1
+
+    def foreign(d: Path):
+        with (d / "predictions-r1.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"id": "X999", "status": "completed"}) + "\n")
+
+    def calibration_id(d: Path):
+        with (d / "predictions-r2.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"id": bench.split("calibracion")[0]["id"], "status": "completed"}) + "\n")
+
+    def duplicated(d: Path):
+        first = (d / "predictions-r1.jsonl").read_text(encoding="utf-8").splitlines()[0]
+        with (d / "predictions-r1.jsonl").open("a", encoding="utf-8") as f:
+            f.write(first + "\n")
+
+    refused = {
+        "foreign": (foreign, "outside the recorded scope"),
+        "other-split": (calibration_id, "outside the recorded scope"),
+        "duplicated": (duplicated, "duplicated id"),
+        "extra-rep": (lambda d: shutil.copy(d / "predictions-r1.jsonl", d / "predictions-r3.jsonl"), "outside the"),
+        "no-scope": (lambda d: set_run(d, scope=None), "no recorded scope"),
+        "other-scope": (lambda d: set_run(d, scope={**summary["scope"], "case_ids": ["S006"]}), "reproduce the scope"),
+    }
+    for name, (mutate, match) in refused.items():
+        with pytest.raises(ev.EvalError, match=match):
+            rescore(variant(full, tmp_path / name, mutate))
+
+
+async def test_score_requires_every_expected_language(tmp_path):
+    pkg, cases = write_bench(tmp_path, en_ids=("S004", "S005"))
+    bench = ev.load_benchmark(pkg, allow_unpinned=True)
+    out = tmp_path / "cal"
+    async with FakeLlamaServer(model=oracle(cases)) as srv:
+        args = run_args(bench, srv, out, split="calibracion", thresholds=None, reps=1, long=0, protect=False)
+        summary = await ev.run(args)
+    assert summary["scope"]["languages"] == ["en", "es"] and set(summary["metrics"][1]) == {"en", "es"}
+    assert summary["verdict"] == "no_thresholds"
+    english = {"S004", "S005"}
+    d = variant(
+        out,
+        tmp_path / "no-en",
+        lambda d: drop_lines(
+            d / "predictions-r1.jsonl",
+            lambda i: json.loads((out / "predictions-r1.jsonl").read_text().splitlines()[i])["id"] not in english,
+        ),
+    )
+    s = ev.score(bench, d, None, None)
+    assert s["verdict"] == "incomplete" and "language en: no predictions" in s["repetitions"][0]["coverage"]
+
+
+async def test_score_formal_verdict_only_with_the_thresholds_recorded_at_start(bench_dir, tmp_path):
+    """Regression: re-scoring with other thresholds (even approved ones) is preliminary and keeps the original hash."""
+    pkg, cases = bench_dir
+    bench = pinned(ev.load_benchmark(pkg, allow_unpinned=True))
+    approved, asha, _ = thresholds_file(tmp_path, "approved.json", approved=True)
+    other, osha, opath = thresholds_file(tmp_path, "other.json", approved=True, validez={"min": 0.5})
+    assert osha != asha
+    out = tmp_path / "run"
+    async with FakeLlamaServer(model=oracle(cases)) as srv:
+        summary = await ev.run(run_args(bench, srv, out, thresholds=approved, thresholds_sha256=asha, reps=1))
+    assert summary["verdict"] == "pass" and summary["thresholds_sha256"] == asha
+    started = json.loads((out / "run.json").read_text())
+    assert started["thresholds_sha256"] == asha and started["scope"]["case_ids"]
+
+    s = ev.score(bench, out, other, osha)
+    assert s["verdict"] == "preliminary:pass"
+    assert s["thresholds_sha256"] == asha and s["scoring"]["thresholds_sha256"] == osha
+    assert s["scoring"]["matches_run_thresholds"] is False and s["scoring"]["formal"] is False
+    assert "thresholds differ from the ones recorded when the run started" in s["scoring"]["formal_blockers"]
+    on_disk = json.loads((out / "summary.json").read_text())
+    assert on_disk["thresholds_sha256"] == asha and on_disk["verdict"] == "preliminary:pass"
+    # the same content under another hash is still not the recorded file
+    assert ev.score(bench, out, approved, osha)["verdict"] == "preliminary:pass"
+    # the CLI path computes the hash from the file
+    assert (
+        ev.main(["score", "--bench", str(pkg), "--allow-unpinned", "--run-dir", str(out), "--thresholds", str(opath)])
+        == 0
+    )
+    assert json.loads((out / "summary.json").read_text())["verdict"] == "preliminary:pass"
+    # the recorded thresholds give the formal verdict back; no thresholds gives none
+    assert ev.score(bench, out, approved, asha)["verdict"] == "pass"
+    none = ev.score(bench, out, None, None)
+    assert none["verdict"] == "no_thresholds" and none["thresholds_sha256"] == asha
+
+    # a run started WITHOUT thresholds can never become formal afterwards
+    cal = tmp_path / "cal"
+    async with FakeLlamaServer(model=oracle(cases)) as srv:
+        await ev.run(run_args(bench, srv, cal, split="calibracion", thresholds=None, thresholds_sha256=None, reps=1))
+    late = ev.score(bench, cal, approved, asha)
+    assert late["verdict"].startswith("preliminary:") and late["thresholds_sha256"] is None

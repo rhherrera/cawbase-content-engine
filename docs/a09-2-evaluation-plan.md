@@ -79,7 +79,7 @@ Se calculan por repetición (3 repeticiones; se informa cada una y si coinciden)
 
 ## 4. Umbrales propuestos (pendientes de aprobación; se fijan antes de la corrida formal)
 
-Archivo: [`deploy/inference/eval/thresholds.proposed.json`](../deploy/inference/eval/thresholds.proposed.json) (`approved_by_user: false`). La herramienta registra su SHA-256 en cada corrida y **solo emite un veredicto formal con un archivo aprobado**; con uno propuesto, el veredicto es `preliminary`.
+Archivo: [`deploy/inference/eval/thresholds.proposed.json`](../deploy/inference/eval/thresholds.proposed.json) (`approved_by_user: false`). La herramienta registra su SHA-256 en `run.json` **al iniciar** cada corrida y **solo emite un veredicto formal con ese mismo archivo, aprobado**, y con el benchmark fijado; con uno propuesto, o con otro archivo al recalcular, el veredicto es `preliminary` (§5).
 
 | Id | Grupo | Umbral propuesto (por idioma, partición de evaluación, cada repetición) | Motivo |
 |---|---|---|---|
@@ -127,7 +127,12 @@ uv run python deploy/inference/eval/evaluate.py run \
 - `--out` debe estar **fuera del repositorio** (se rechaza si no) y no existir; ahí quedan la base temporal, `predictions-r<N>.jsonl` (ids, estado, categoría, hallazgos con offsets; **sin** textos), `metrics-r<N>.json`, `summary.json` (artefacto servido, `configuration_id`, versiones de prompt y esquema, huellas del benchmark y de los umbrales, parámetros, métricas y veredicto) y los registros de memoria. Nada de eso entra en Git.
 - `--split evaluacion` exige `--thresholds`; con `approved_by_user: false` el veredicto es `preliminary`.
 - `--model` debe figurar en `/v1/models` (se comprueba antes de empezar); `--artifact` es el registro de verificación del archivo servido (`model-record.json` de A09-1): sin él, el resumen dice `artifact: null` y la corrida no vale como evidencia del artefacto.
-- `score` recalcula las métricas de un directorio existente (`evaluate.py score --bench … --run-dir … [--thresholds …]`), sin red.
+- **Alcance registrado.** Antes de la primera inferencia, `run.json` registra el alcance esperado (split, límite, IDs de casos, idiomas, IDs de documentos largos, protección) y la huella de los umbrales; al terminar pasa a `state: finished`.
+- `score` recalcula las métricas de un directorio existente (`evaluate.py score --bench … --run-dir … [--thresholds …]`), sin red. Recalcula el alcance desde el benchmark y lo exige idéntico al registrado; verifica **cada repetición**:
+  - un archivo, caso, idioma, documento largo, fila de protección o registro de operación faltante, o una corrida que no terminó ⇒ `incomplete` (los motivos, con nombres de archivo y conteos, quedan en `repetitions[].coverage`);
+  - un ID ajeno al alcance, uno duplicado, un archivo de una repetición no registrada, un benchmark distinto o un `run.json` sin alcance ⇒ rechazo (salida 2).
+- **Umbrales al recalcular.** El veredicto formal exige los umbrales cuya huella se registró al iniciar la corrida, aprobados por el usuario, y el benchmark fijado. Con otros umbrales (aunque estén aprobados), el resultado es `preliminary:`. `summary.json` conserva en `thresholds_sha256` la huella original y anota en `scoring` la usada, si coincide y los motivos que impiden un veredicto formal. Una corrida iniciada sin umbrales nunca se vuelve formal.
+- Salida de `run` y `score`: 0 con `pass` o `preliminary:pass`; 1 con cualquier otro veredicto; 2 si se rechaza.
 - La clave se lee de `--key-file` y no se imprime ni se guarda.
 
 ## 6. Evidencia: simulada frente a pendiente
@@ -135,7 +140,7 @@ uv run python deploy/inference/eval/evaluate.py run \
 | Qué | Evidencia actual | Pendiente |
 |---|---|---|
 | Adaptador, prompt, esquema, segmentación, reconciliación, errores, timeout, cancelación | **simulada**: endpoint `llama-server` falso con respuestas programadas, por la entrada real del motor (`analyze_text`, ruta HTTP, A06) | repetir el subconjunto de humo contra el servidor real |
-| Herramienta de evaluación (inventario, perfil, corrida, métricas, veredicto) | **simulada**: benchmark sintético de las pruebas y modelo falso que responde el gold | corrida sobre el benchmark real |
+| Herramienta de evaluación (inventario, perfil, corrida, métricas, verificación del alcance y de la huella de umbrales, veredicto) | **simulada**: benchmark sintético de las pruebas y modelo falso que responde el gold; benchmark «fijado» simulado en las pruebas del veredicto formal | corrida sobre el benchmark real |
 | Calidad por idioma, categoría y tipo; posiciones; largos; protección de texto | ninguna | corrida formal (§5) con la GPU |
 | DOCX y PDF con el modelo real | ninguna; la herramienta aún no los cubre | implementar §2.4 y correr |
 | Latencia, throughput, memoria de Q8_0 en la L40S | ninguna | corrida formal + muestreo de A09-1 |
