@@ -26,7 +26,16 @@ Regions, as in AWS: the region of a call is its --region, else AWS_REGION (recor
 `regions.<region>`: an id of one region is not found in another. IAM (roles, managed policies) and identities are
 global: a base stack whose IAM names are taken by another stack fails to deploy. A deleted stack is found by its
 StackId (DELETE_COMPLETE, with its events), not by its name. `pricing get-products` answers from `prices` (by
-regionCode; default 1.861 USD/h in us-east-1 and us-west-2) and only at the Price List endpoint (us-east-1).
+regionCode, or `<type>@<region>`; defaults: the manifest's prices of each type) and only at the Price List endpoint
+(us-east-1).
+
+Instance types (the capacity sequence g6e.xlarge -> g6e.2xlarge): FAKE_AWS_CREATE_FAIL=1 fails every creation,
+FAKE_AWS_CREATE_FAIL=TYPE[,TYPE] only those of these types; FAKE_AWS_CREATE_FAIL_KIND=capacity (default: EC2 has no
+capacity of the type in the AZ) | iam | other (Internal Failure) | other-az (a capacity message naming another AZ);
+FAKE_AWS_FAILED_DELETE=1 (the failed stack ends DELETE_FAILED with its volume); FAKE_AWS_EVENTS_FAIL=1
+(describe-stack-events fails). As the base stack's execution role allows RunInstances only of its InstanceType
+parameter, a creation through that role of another type fails with an IAM error event. `offered_types` (default both)
+and `offered_azs` drive describe-instance-type-offerings; vCPU per type as in EC2 (xlarge 4, 2xlarge 8).
 """
 
 from __future__ import annotations
@@ -51,7 +60,13 @@ from typing import Any
 IID = "i-0sim"
 VOL = "vol-0simweights"
 REGION = os.environ.get("AWS_REGION", "")  # of this call: --region overrides it (main)
-DEFAULT_PRICES = {"us-east-1": "1.8610000000", "us-west-2": "1.8610000000"}
+DEFAULT_PRICES = {
+    f"{t}@{r}": p
+    for t, p in (("g6e.xlarge", "1.8610000000"), ("g6e.2xlarge", "2.2420800000"))
+    for r in ("us-east-1", "us-west-2")
+}
+CPU = {"g6e.xlarge": (2, 2), "g6e.2xlarge": (4, 2)}  # CoreCount, ThreadsPerCore
+TYPES = list(CPU)
 
 
 def regional(st: dict[str, Any]) -> dict[str, Any]:
@@ -136,7 +151,7 @@ def inst_json(st: dict[str, Any], iid: str) -> dict[str, Any]:
         "InstanceId": iid,
         "InstanceType": inst["type"],
         "State": {"Name": inst_state(st, iid)},
-        "CpuOptions": {"CoreCount": 2, "ThreadsPerCore": 2},
+        "CpuOptions": dict(zip(("CoreCount", "ThreadsPerCore"), CPU.get(inst["type"], (2, 2)), strict=True)),
         "Tags": [{"Key": k, "Value": v} for k, v in inst.get("tags", {}).items()],
     }
 
@@ -180,25 +195,65 @@ def outputs(stack: dict[str, Any]) -> list[dict[str, str]]:
     return [{"OutputKey": k, "OutputValue": v} for k, v in stack.get("outputs", {}).items()]
 
 
-def failure_events(name: str, az: str) -> list[dict[str, Any]]:
-    """The events of a creation that failed for lack of capacity and was deleted (--on-failure DELETE), as AWS lists
-    them: newest first."""
+def failure_reason(kind: str, itype: str, az: str) -> str:
+    """The Host's CREATE_FAILED reason of a simulated failure, worded as CloudFormation reports EC2's answer."""
+    other_az = az[:-1] + ("b" if az[-1] != "b" else "c")
+    return {
+        "capacity": f'Resource handler returned message: "We currently do not have sufficient {itype} capacity in the '
+        f"Availability Zone you requested ({az}). Our system will be working on provisioning additional capacity. "
+        f'(Service: Ec2, Status Code: 500, Request ID: sim)" (HandlerErrorCode: GeneralServiceException)',
+        "other-az": f'Resource handler returned message: "We currently do not have sufficient {itype} capacity in '
+        f'the Availability Zone you requested ({other_az}). (simulated)" (HandlerErrorCode: GeneralServiceException)',
+        "iam": 'Resource handler returned message: "You are not authorized to perform this operation. User: '
+        "arn:aws:sts::000000000000:assumed-role/cce-a09-cfn-execution/sim is not authorized to perform: "
+        'ec2:RunInstances (Service: Ec2, Status Code: 403, Request ID: sim)" (HandlerErrorCode: AccessDenied)',
+        "other": 'Resource handler returned message: "Internal Failure (simulated)" (HandlerErrorCode: InternalFailure)',
+    }[kind]
+
+
+def failure_events(
+    name: str, az: str, itype: str = "g6e.xlarge", kind: str = "capacity", *, deleted: bool = True
+) -> list[dict[str, Any]]:
+    """The events of a creation that failed (default: for lack of capacity) and was deleted (--on-failure DELETE),
+    as AWS lists them: newest first. `deleted=False`: the deletion failed (DELETE_FAILED, the volume stays)."""
     stack = "AWS::CloudFormation::Stack"
-    capacity = (
-        f'Resource handler returned message: "We currently do not have sufficient g6e.xlarge capacity in the '
-        f'Availability Zone you requested ({az}). (simulated)" (HandlerErrorCode: GeneralServiceException)'
-    )
     events = [
         ("2026-11-25T14:11:25.000Z", name, stack, "CREATE_IN_PROGRESS", "User Initiated"),
         ("2026-11-25T14:11:31.000Z", "WeightsVolume", "AWS::EC2::Volume", "CREATE_IN_PROGRESS", None),
-        ("2026-11-25T14:11:40.000Z", "Host", "AWS::EC2::Instance", "CREATE_FAILED", capacity),
+        ("2026-11-25T14:11:40.000Z", "Host", "AWS::EC2::Instance", "CREATE_FAILED", failure_reason(kind, itype, az)),
         ("2026-11-25T14:11:41.000Z", "WeightsVolume", "AWS::EC2::Volume", "CREATE_FAILED", "Resource creation cancelled"),
         ("2026-11-25T14:11:42.000Z", name, stack, "DELETE_IN_PROGRESS",
          "The following resource(s) failed to create: [WeightsVolume, Host]. Delete requested by user."),
-        ("2026-11-25T14:12:10.000Z", name, stack, "DELETE_COMPLETE", None),
     ]  # fmt: skip
+    if deleted:
+        events.append(("2026-11-25T14:12:10.000Z", name, stack, "DELETE_COMPLETE", None))
+    else:
+        events += [
+            ("2026-11-25T14:12:09.000Z", "WeightsVolume", "AWS::EC2::Volume", "DELETE_FAILED", "simulated: volume in use"),
+            ("2026-11-25T14:12:10.000Z", name, stack, "DELETE_FAILED", "The following resource(s) failed to delete: [WeightsVolume]."),
+        ]  # fmt: skip
     keys = ("Timestamp", "LogicalResourceId", "ResourceType", "ResourceStatus", "ResourceStatusReason")
     return [{k: v for k, v in zip(keys, e, strict=True) if v is not None} for e in reversed(events)]
+
+
+def base_type_for_role(st: dict[str, Any], role: str) -> str | None:
+    """The InstanceType of the base stack (this region) whose execution role is `role`: the only type it may launch."""
+    for stack in regional(st).get("stacks", {}).values():
+        if stack.get("outputs", {}).get("CfnExecutionRoleArn") == role:
+            return str(stack.get("params", {}).get("InstanceType"))
+    return None
+
+
+def creation_fault(st: dict[str, Any], stack: dict[str, Any]) -> str | None:
+    """Why this creation fails (a failure kind), or None."""
+    itype = stack["params"].get("InstanceType")
+    allowed = base_type_for_role(st, stack.get("role", ""))
+    if allowed is not None and allowed != itype:
+        return "iam"  # RunInstances is allowed only for the base stack's InstanceType
+    spec = os.environ.get("FAKE_AWS_CREATE_FAIL", "")
+    if spec == "1" or itype in [s for s in spec.split(",") if s]:
+        return os.environ.get("FAKE_AWS_CREATE_FAIL_KIND", "capacity")
+    return None
 
 
 def complete_creation(st: dict[str, Any], name: str) -> None:
@@ -208,9 +263,17 @@ def complete_creation(st: dict[str, Any], name: str) -> None:
     stack = rg["stacks"][name]
     if stack["status"] != "CREATE_IN_PROGRESS":
         return
-    if os.environ.get("FAKE_AWS_CREATE_FAIL") == "1":
+    fault = creation_fault(st, stack)
+    if fault:
+        az, itype = stack["params"].get("AvailabilityZone", ""), stack["params"].get("InstanceType", "")
         stack["status"] = "DELETE_IN_PROGRESS"
-        stack["events"] = failure_events(name, stack["params"].get("AvailabilityZone", ""))
+        if os.environ.get("FAKE_AWS_FAILED_DELETE") == "1":  # the deletion fails: the volume stays
+            stack["delete_failed"] = True
+            stack["status"] = "DELETE_FAILED"
+            rg.setdefault("volumes", {})[VOL] = {"stack": name, "stack_id": stack["id"]}
+            stack["events"] = failure_events(name, az, itype, fault, deleted=False)
+        else:
+            stack["events"] = failure_events(name, az, itype, fault)
         return
     params, tags, sid = stack["params"], stack["tags"], stack["id"]
     cfn = {"aws:cloudformation:stack-name": name, "aws:cloudformation:stack-id": sid}
@@ -336,6 +399,9 @@ def deployed_base(
     if allowed and REGION not in allowed:
         raise DeployError(f"Template error: rule SupportedRegions failed in {REGION} (allowed {sorted(allowed)})")
     kept = {**(old or {}).get("params", {}), **params} if old else dict(params)
+    types = re.search(r"^  InstanceType:\n(?:    .*\n)*?    AllowedValues: \[([^\]]*)\]", body, flags=re.M)
+    if types and kept.get("InstanceType") not in [x.strip() for x in types.group(1).split(",")]:
+        raise DeployError(f"Parameter 'InstanceType' must be one of AllowedValues ({kept.get('InstanceType')})")
     sid = (old or {}).get("id") or stack_arn(name, str(uuid.uuid4()))
     owned = {r["physical"] for r in (old or {}).get("resources", {}).values()}
     resources: dict[str, dict[str, str]] = {}
@@ -448,6 +514,14 @@ def cloudformation(op: str, o: dict[str, str]) -> int:
             if not kill_caller:
                 print(json.dumps({"StackId": sid}))
         elif op == "describe-stack-resource":
+            if (
+                stack
+                and by_id
+                and stack["status"].startswith("DELETE")
+                and os.environ.get("FAKE_AWS_FAILED_HOST_DETAIL") == "1"
+            ):
+                print(json.dumps({"StackResourceDetail": {"ResourceStatus": "CREATE_FAILED"}}))
+                return 0
             if not stack or "outputs" not in stack or stack["status"].startswith("DELETE"):
                 return fail(
                     "ValidationError", f"Resource Host does not exist for stack {name}", "DescribeStackResource"
@@ -492,6 +566,8 @@ def cloudformation(op: str, o: dict[str, str]) -> int:
             print(json.dumps({"StackResourceSummaries": res}))
             return 0
         elif op == "describe-stack-events":
+            if os.environ.get("FAKE_AWS_EVENTS_FAIL") == "1":
+                return fail("Throttling", "Rate exceeded", "DescribeStackEvents")
             if not stack or (stack["status"] == "DELETE_COMPLETE" and not by_id):  # as AWS: by name it is gone
                 return fail("ValidationError", f"Stack [{ref}] does not exist", "DescribeStackEvents")
             print(json.dumps({"StackEvents": stack.get("events", [])}))
@@ -507,6 +583,7 @@ def cloudformation(op: str, o: dict[str, str]) -> int:
                     regional(st)["instances"][IID]["terminated"] = True  # the instance went; the volume did not
                 return 0
             stack["status"] = "DELETE_IN_PROGRESS"
+            stack.pop("delete_failed", None)  # a retried deletion that succeeds
             rg = regional(st)
             inst = rg.get("instances", {}).get(IID)
             if inst and inst["tags"].get("aws:cloudformation:stack-id") == stack.get("id"):
@@ -721,10 +798,13 @@ def main(argv: list[str]) -> int:
             print(json.dumps({"Quota": {"QuotaCode": o["quota-code"], "Value": regional(st)["quota"]}}))
         return 0
     if (service, op) == ("ec2", "describe-instance-type-offerings"):
-        loc = multi(argv, "--filters")[-1].split("Values=", 1)[1]
+        flt = {f.split(",", 1)[0].split("=", 1)[1]: f.split("Values=", 1)[1] for f in multi(argv, "--filters")}
+        loc, itype = flt["location"], flt["instance-type"]
         with state() as st:
             assert st is not None
-            offers = [{"InstanceType": "g6e.xlarge", "Location": loc}] if loc in regional(st)["offered_azs"] else []
+            rg = regional(st)
+            offered = loc in rg["offered_azs"] and itype in rg.get("offered_types", TYPES)
+            offers = [{"InstanceType": itype, "Location": loc}] if offered else []
             print(json.dumps({"InstanceTypeOfferings": offers}))
         return 0
     if (service, op) == ("ec2", "describe-vpcs"):
@@ -752,8 +832,12 @@ def main(argv: list[str]) -> int:
             return fail("EndpointConnectionError", f"no pricing endpoint in {REGION}", "GetProducts")
         flt = {f.split("Field=", 1)[1].split(",", 1)[0]: f.split("Value=", 1)[1] for f in multi(argv, "--filters")}
         with state() as st:
-            prices = {**DEFAULT_PRICES, **(st or {}).get("prices", {})}
-        price = prices.get(flt.get("regionCode", ""))
+            seeded_prices = (st or {}).get("prices", {})
+        region, itype = flt.get("regionCode", ""), flt.get("instanceType", "")
+        if itype == "g6e.xlarge" and region in seeded_prices:  # a plain region key overrides the primary's price
+            price = seeded_prices[region]
+        else:
+            price = {**DEFAULT_PRICES, **seeded_prices}.get(f"{itype}@{region}")
         product = {
             "product": {"attributes": {"regionCode": flt.get("regionCode"), "instanceType": flt.get("instanceType")}},
             "terms": {"OnDemand": {"T1": {"effectiveDate": "2026-11-01T00:00:00Z", "priceDimensions": {
