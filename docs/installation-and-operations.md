@@ -346,3 +346,12 @@ Sin efectos al importar; el módulo de inferencia, el validador y el mock se imp
 > **Implementado fuera del paquete del motor; validación en GPU real y aceptación pendientes.** Nada de §1–§17 cambia: el motor no inicia, espera ni apaga infraestructura (A03 §8) y su readiness sigue siendo la de A01.
 
 El servidor de inferencia (llama.cpp `b12329` + Qwen3.6-27B: Q8_0 en AWS, Q4_K_M on-premise, fijados en `deploy/inference/manifest.json`), su despliegue en AWS (`g6e.xlarge`, objetivo pendiente de validación real; endpoint privado, pesos en EBS, servidor al iniciar EC2) y on-premise, el controlador externo de arranque y apagado y los comandos `start`/`stop`/`status` están en [despliegue de inferencia y operación](inference-deployment.md). Permisos de AWS: [§4.1](inference-deployment.md#41-permisos); costos residuales: [§4.2](inference-deployment.md#42-costos-precios-públicos-us-east-1-consultados-el-2026-11-20-con-la-api-de-precios-de-aws).
+
+## 19. A09-2 — Configuración del adaptador `llama-server` (implementado)
+
+> **Implementado en el paquete (`0.7.0`, sin cambio de versión, esquema, permisos ni dependencias); probado con un endpoint simulado en macOS (SQLite y PostgreSQL); evaluación formal contra Qwen3.6-27B Q8_0 pendiente de una GPU operativa; aceptación pendiente.** Contrato: [adaptador de inferencia](inference-adapter.md); especificación: [A09-2](features/A09-2-adaptador-de-inferencia-y-evaluacion.md); evaluación: [plan](a09-2-evaluation-plan.md); evidencia: [informe de A09-2](a09-2-implementation-report.md).
+
+- El host compone el adaptador con la URL privada del endpoint de A09-1, el alias servido (`qwen3.6-27b-q8_0` en AWS; `qwen3.6-27b-q4km` on-premise) y la API key; valores iniciales del presupuesto y la segmentación en el [contrato §2](inference-adapter.md#2-composición-y-configuración) (P-A09-13: `timeout_s = 180` recomendado hasta medir).
+- `ContentEngine.inference_status()` usa `probe()`: `/health` + alias, sin decodificar (no cuenta como actividad para el autoapagado de A09-1).
+- El servicio HTTP independiente sigue componiendo solo el mock por variables de entorno; el adaptador real se compone desde Python (servicio independiente: A10).
+- Evaluación contra el modelo real: [plan §5](a09-2-evaluation-plan.md#5-procedimiento-y-comando).

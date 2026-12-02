@@ -372,3 +372,12 @@ Reglas 404/403 como en A01/A02: `scope_id` ajeno o sin grants ⇒ 404 indistingu
 - **Aislamiento:** el PDF es entrada no confiable. Extractor, transformador, restaurador y verificador se ejecutan en el proceso aislado de A05; el padre nunca abre un PDF.
 - **Verificador independiente:** usa `pypdf` estricto y un analizador léxico propio, distinto de `pikepdf`/QPDF. Calcula zonas y geometría desde el original, contrasta cada número del vínculo y barre los residuos en texto, decodificaciones con todas las fuentes, cadenas y nombres del grafo, contenido marcado, comentarios, flujos decodificados y bytes de sintaxis.
 - **Vínculo:** HMAC con la clave de índice del contexto sobre scope, contexto, identidad, ocurrencias y layout. No guarda valores en claro en base, logs, errores ni informes.
+
+## 16. A09-2 — Contenido no confiable y credenciales del endpoint (implementado)
+
+> **Implementado en el paquete (`0.7.0`, sin cambio de versión, esquema, permisos ni dependencias); probado con un endpoint simulado en macOS (SQLite y PostgreSQL); evaluación formal contra Qwen3.6-27B Q8_0 pendiente de una GPU operativa; aceptación pendiente.** Contrato: [adaptador de inferencia](inference-adapter.md); especificación: [A09-2](features/A09-2-adaptador-de-inferencia-y-evaluacion.md); evaluación: [plan](a09-2-evaluation-plan.md); evidencia: [informe de A09-2](a09-2-implementation-report.md).
+
+- **Contenido no confiable:** el documento y el contexto auxiliar viajan al modelo solo como un objeto JSON en el mensaje de usuario; las instrucciones y definiciones (confiables) van en el mensaje de sistema. Una salida con campos, ids o fragmentos ajenos se rechaza entera (`inference_output_invalid`); los offsets los calcula el adaptador sobre el texto exacto y el núcleo los vuelve a validar.
+- **Credenciales:** la API key la aporta el host; el motor no la lee del entorno, no la persiste, la excluye de `repr` y de `configuration_id` y nunca la registra. Una clave rechazada (401/403) es `internal_error` con solo el nombre de la clase en el registro.
+- **Registros:** solo conteos, códigos y duraciones; nunca texto, contexto, definiciones, fragmentos, prompt, respuesta, razonamiento ni clave (prueba con registro en `DEBUG`).
+- **Datos de evaluación:** el benchmark privado y las salidas crudas viven fuera del repositorio; la herramienta rechaza un `--out` dentro del checkout y no guarda textos en las predicciones.

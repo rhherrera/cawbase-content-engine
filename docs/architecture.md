@@ -169,6 +169,14 @@ Cada feature futura añade recursos de alcance siguiendo las mismas reglas: tabl
 
 > **Implementado en `deploy/inference/`; validación en GPU real y aceptación pendientes.** No cambia la arquitectura del motor.
 
-- El servidor de inferencia (llama.cpp, endpoint OpenAI-compatible privado) corre en un host GPU propio (EC2 `g6e.xlarge` con Q8_0, objetivo pendiente de validación real, u on-premise con Q4_K_M). El motor no lo conoce todavía: el adaptador real del contrato A03 es de A09-2.
+- El servidor de inferencia (llama.cpp, endpoint OpenAI-compatible privado) corre en un host GPU propio (EC2 `g6e.xlarge` con Q8_0, objetivo pendiente de validación real, u on-premise con Q4_K_M). El motor lo usa mediante el adaptador real de A09-2 (§16), que habla con ese endpoint.
 - El **controlador** (`cce-inference-controller`) corre **fuera del host GPU y fuera del núcleo Python**: decide arrancar ante trabajo durable, espera la readiness real del modelo, permite el despacho solo en `ready` con readiness verificada (lo cierra el primer sondeo fallido) y detiene el host tras 60 min continuos sin trabajo. Su estado es durable (SQLite con lease de líder) y sus reglas son puras. La cola y los workers reales de CAWbase se conectan en B01.
 - El núcleo conserva sus reglas: no inicia ni apaga infraestructura, no espera readiness de un modelo y no depende de `boto3`. Contrato: [despliegue de inferencia y operación](inference-deployment.md).
+
+## 16. A09-2 — Adaptador de inferencia real (implementado)
+
+> **Implementado en el paquete (`0.7.0`, sin cambio de versión, esquema, permisos ni dependencias); probado con un endpoint simulado en macOS (SQLite y PostgreSQL); evaluación formal contra Qwen3.6-27B Q8_0 pendiente de una GPU operativa; aceptación pendiente.** Contrato: [adaptador de inferencia](inference-adapter.md); especificación: [A09-2](features/A09-2-adaptador-de-inferencia-y-evaluacion.md); evaluación: [plan](a09-2-evaluation-plan.md); evidencia: [informe de A09-2](a09-2-implementation-report.md).
+
+- Módulos nuevos en `inference/`: `llama_server.py` (adaptador y configuración), `prompting.py` (prompt y esquema versionados), `segmentation.py` (segmentos, localización literal, reconciliación; funciones puras) y `_http.py` (cliente HTTP/1.1 mínimo sobre `asyncio`, sin dependencias nuevas).
+- El adaptador habla con un **endpoint** (el de A09-1), nunca con AWS; no hay fallback ni reintentos. El núcleo no cambia: valida la salida (A03 §5) y construye el resultado igual que con el mock.
+- La herramienta de evaluación vive en `deploy/inference/eval/` (fuera de la wheel y del sdist).
