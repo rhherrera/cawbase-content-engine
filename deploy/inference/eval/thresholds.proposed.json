@@ -1,0 +1,24 @@
+{
+  "thresholds_version": 1,
+  "approved_by_user": false,
+  "note": "A09-2 PROPOSED thresholds (P-A09-09 to P-A09-12, docs/a09-2-evaluation-plan.md section 4). Not approved: a run with this file yields a 'preliminary' verdict. Copy it outside the repository, set approved_by_user to true only after the user approves it, and pass it with --thresholds.",
+  "per_language": true,
+  "metrics": {
+    "validez": {"min": 0.98},
+    "accuracy_categoria": {"min": 0.85},
+    "macro_f1_categoria": {"min": 0.85},
+    "entidades_micro.recall": {"min": 0.90},
+    "entidades_micro.precision": {"min": 0.90},
+    "recall_alta": {"min": 0.95},
+    "cobertura_proteccion": {"min": 0.97},
+    "negativos_con_fp_ratio": {"max": 0.08},
+    "posiciones_validas": {"min": 1.0},
+    "posiciones_exactas": {"min": 0.90},
+    "largos.recall_cerca_de_cortes": {"min": 0.95},
+    "largos.caida_recall": {"max": 0.03},
+    "proteccion_texto.ida_y_vuelta_exacta": {"min": 1.0},
+    "errores.inference_timeout": {"max": 0},
+    "latencia.mediana_s": {"max": 30.0},
+    "latencia.p95_s": {"max": 60.0}
+  }
+}
