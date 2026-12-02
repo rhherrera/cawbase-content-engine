@@ -134,7 +134,7 @@ def main() -> int:
         )
         if audit.returncode != 0:
             shutil.rmtree(out)
-            raise SystemExit("audit failed:\n" + audit.stdout)
+            raise SystemExit("audit failed:\n" + audit.stdout + audit.stderr)
     # the manifest comes AFTER the build and lives outside the hashed directory
     items = []
     for path in sorted(artifacts.iterdir()):

@@ -39,7 +39,7 @@ en Git:
 | Archivo | Contenido |
 |---|---|
 | `postgres_password` | contraseña de PostgreSQL |
-| `engine_database_url` | `postgresql+asyncpg://cce:CONTRASEÑA@postgres:5432/cce` |
+| `engine_database_url` | `postgresql+asyncpg://cce:***@postgres:5432/cce` (con la contraseña de `postgres_password` en lugar de `***`) |
 | `inference_api_key` | clave del `llama-server` (la de `server.env` en A09-1, o la que entregue el stack) |
 
 El servicio lee la URL y la clave con las variables `…_FILE` (exclusivas con la variable directa). Ningún secreto

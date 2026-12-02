@@ -76,7 +76,7 @@ packages = ["src/cawbase_content_engine"]
 
 [tool.hatch.build.targets.sdist]
 include = [
-    "src/cawbase_content_engine", "tests", "docs", "examples", "scripts", "README.md", "CLAUDE.md", "pyproject.toml",
+    "src/cawbase_content_engine", "tests", "docs", "examples", "scripts", "/README.md", "/CLAUDE.md", "pyproject.toml",
     "uv.lock", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",
 ]
 # Bare-name patterns above also match nested tests and scripts.
