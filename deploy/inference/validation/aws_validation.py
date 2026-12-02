@@ -15,13 +15,19 @@ Contract: docs/a09-1-aws-validation-automation.md. Entry point: deploy/inference
 The request is a LOCAL file outside the checkout (it holds the account, the network and the budget); the evidence and
 the work directory are local too (default: $XDG_STATE_HOME or ~/.local/state, `cce-inference/a09-validation/<id>/`).
 AWS credentials come from the standard chain (environment, AWS_PROFILE, SSO, temporary credentials) or `--profile`;
-the same identity and region (us-east-1) are passed to the AWS CLI, to boto3 and to every child process. Before any
-write, STS must report the same identity through the CLI and through boto3, in the request's `aws.account_id`.
+the same identity and the request's `aws.region` (the single source of the region: us-east-1 or us-west-2, the keys
+of manifest.json aws.on_demand_usd_per_hour.regions) are passed to the AWS CLI, to boto3 and to every child process
+(SSM, CloudFormation, EventBridge Scheduler, the controller, gpu-validation.py). The one call outside that region is
+the read of the AWS Price List API, whose endpoint is us-east-1 and whose filter is the request's region. Before any
+write, STS must report the same identity through the CLI and through boto3, in the request's `aws.account_id` and
+region; the plan refuses a VPC, subnet, Availability Zone, AMI or stack of another region.
 
-`run`: preflight with no side effects (identity and account, base stack, quota, network, AMI, configuration, spend
-ceiling, optional parity ZIP) -> claim the id -> step A (stack with its AWS-side watchdog, bootstrap, SSM, first load
-with every layer on the GPU, instance STOPPED) -> step B (bench/gpu-validation.py through an SSM tunnel) -> cleanup as
-the request says (keep-stopped | delete) and its verification, also after a failure or an interruption.
+`run`: preflight with no side effects (identity, account and region, base stack, quota, network, AMI, configuration,
+regional price and spend ceiling, optional parity ZIP) -> claim the id -> step A (stack with its AWS-side watchdog,
+bootstrap, SSM, first load with every layer on the GPU, instance STOPPED) -> step B (bench/gpu-validation.py through
+an SSM tunnel) -> cleanup as the request says (keep-stopped | delete) and its verification, also after a failure or an
+interruption. Neither the quota nor the preflight guarantee capacity: a launch can still fail for lack of it (the
+failure is reported from the stack's events, read by StackId).
 
 Exit status of `run`: 0 validated; 1 validation failed or incomplete (also a failed provisioning); 2 refused before any
 write (invalid request, identity, account, preflight: nothing claimed, nothing created); 3 request id already claimed
@@ -68,7 +74,15 @@ SSM_RUN = DEPLOY / "bench" / "ssm-run.sh"
 CONTROLLER_EXAMPLE = DEPLOY / "controller" / "controller.aws.example.toml"
 EXAMPLE_REQUEST = HERE / "request.example.json"
 
-REGION = "us-east-1"
+PRICING_REGION = "us-east-1"  # endpoint of the AWS Price List API (a catalogue read; filtered by the request's region)
+# The base stack's IAM names are global (one account, every region): us-east-1 keeps the names it was deployed with,
+# any other region gets them suffixed with the region, so both regions' base stacks coexist (validation-base.yaml).
+UNSUFFIXED_REGION = "us-east-1"
+BASE_IAM_NAMES = {
+    "CfnExecutionRole": "cce-a09-cfn-execution",
+    "WatchdogRole": "cce-a09-watchdog",
+    "HostPermissionsBoundary": "cce-a09-host-boundary",
+}
 BASE_STACK_DEFAULT = "cce-a09-validation-base"
 BASE_OUTPUTS = ("CfnExecutionRoleArn", "WatchdogRoleArn", "WatchdogScheduleGroup", "HostPermissionsBoundaryArn")
 LEDGER_PREFIX = "/cce/inference/validation-runs/"
@@ -91,7 +105,7 @@ VPC_RE = re.compile(r"^vpc-[0-9a-f]{8,17}$")
 SUBNET_RE = re.compile(r"^subnet-[0-9a-f]{8,17}$")
 SG_RE = re.compile(r"^sg-[0-9a-f]{8,17}$")
 AMI_RE = re.compile(r"^ami-[0-9a-f]{8,17}$")
-AZ_RE = re.compile(r"^us-east-1[a-f]$")
+REGION_RE = re.compile(r"^[a-z]{2}(-[a-z]+)+-[0-9]$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 ACCOUNT_RE = re.compile(r"^[0-9]{12}$")
 BASE_STACK_RE = re.compile(r"^[A-Za-z][A-Za-z0-9-]{0,127}$")
@@ -174,15 +188,45 @@ def manifest() -> dict[str, Any]:
     return data
 
 
-def aws_target() -> dict[str, Any]:
+def regional_prices() -> dict[str, dict[str, Any]]:
+    """Linux on-demand price of the instance type per supported region (manifest.json); its keys are the regions the
+    validation supports (validation-base.yaml allows the same ones)."""
+    prices: dict[str, dict[str, Any]] = manifest()["aws"]["on_demand_usd_per_hour"]["regions"]
+    return prices
+
+
+def supported_regions() -> list[str]:
+    return sorted(regional_prices())
+
+
+def aws_target(region: str | None = None) -> dict[str, Any]:
+    """The AWS target of the manifest; with a supported `region`, also its hourly price there."""
     m = manifest()
-    price = m["aws"]["on_demand_usd_per_hour"]
-    return {
+    target: dict[str, Any] = {
         "instance_type": m["aws"]["instance_type"],
         "vcpu": int(m["aws"]["vcpu"]),
         "model": m["targets"]["aws"],
-        "usd_per_hour": float(price["value"]),
     }
+    prices = regional_prices()
+    if region in prices:
+        target |= {"region": region, "usd_per_hour": float(prices[region]["value"])}
+    return target
+
+
+def base_iam_names(region: str) -> dict[str, str]:
+    """Physical names of the base stack's global IAM resources in `region` (validation-base.yaml, condition
+    UnsuffixedIamNames)."""
+    return {k: v if region == UNSUFFIXED_REGION else f"{v}-{region}" for k, v in BASE_IAM_NAMES.items()}
+
+
+def arn_region(arn: str) -> str:
+    """The region field of an ARN (empty for global services such as IAM)."""
+    parts = str(arn).split(":")
+    return parts[3] if len(parts) > 5 and parts[0] == "arn" else ""
+
+
+def az_matches(region: str, az: Any) -> bool:
+    return isinstance(az, str) and re.fullmatch(re.escape(region) + "[a-z]", az) is not None
 
 
 def profile_names() -> set[str]:
@@ -208,10 +252,12 @@ def _int(obj: dict[str, Any], key: str, lo: int, hi: int, where: str, errors: li
         errors.append(f"{where}.{key}: integer between {lo} and {hi}")
 
 
-def worst_case_usd(req: dict[str, Any]) -> float:
-    """Instance cost if it ran until the watchdog's first stop after the run's time limit (EBS apart)."""
+def worst_case_usd(req: dict[str, Any], usd_per_hour: float | None = None) -> float:
+    """Instance cost if it ran until the watchdog's first stop after the run's time limit (EBS apart), at the price of
+    the request's region (or `usd_per_hour`, the one the preflight verified against AWS)."""
     minutes = int(req["limits"]["max_runtime_minutes"]) + WATCHDOG_GRACE_MIN + WATCHDOG_RATE_MIN
-    return round(float(aws_target()["usd_per_hour"]) * minutes / 60, 2)
+    price = usd_per_hour if usd_per_hour is not None else float(aws_target(req["aws"]["region"])["usd_per_hour"])
+    return round(price * minutes / 60, 2)
 
 
 def validate_request(doc: Any) -> list[str]:
@@ -260,8 +306,8 @@ def validate_request(doc: Any) -> list[str]:
         base = aws.get("base_stack", BASE_STACK_DEFAULT)
         if not isinstance(base, str) or not BASE_STACK_RE.match(base):
             e.append("aws.base_stack: a CloudFormation stack name")
-        if aws.get("region") != REGION:
-            e.append(f"aws.region: must be {REGION}")
+        if aws.get("region") not in supported_regions():
+            e.append(f"aws.region: one of {supported_regions()} (manifest.json aws.on_demand_usd_per_hour.regions)")
         if aws.get("instance_type") != target["instance_type"]:
             e.append(f"aws.instance_type: must be {target['instance_type']} (manifest.json aws.instance_type)")
     if top.get("model") != target["model"]:
@@ -274,9 +320,12 @@ def validate_request(doc: Any) -> list[str]:
         e,
     )
     if net:
-        for key, rx in (("vpc_id", VPC_RE), ("subnet_id", SUBNET_RE), ("availability_zone", AZ_RE)):
+        for key, rx in (("vpc_id", VPC_RE), ("subnet_id", SUBNET_RE)):
             if not isinstance(net.get(key), str) or not rx.match(net[key]):
                 e.append(f"network.{key}: invalid ({rx.pattern})")
+        region = (aws or {}).get("region")
+        if region in supported_regions() and not az_matches(region, net.get("availability_zone")):
+            e.append(f"network.availability_zone: an Availability Zone of aws.region {region} ({region}a, …)")
         if not isinstance(net.get("assign_public_ip"), bool):
             e.append("network.assign_public_ip: true or false")
         cidr = net.get("client_cidr", "")
@@ -342,7 +391,7 @@ def validate_request(doc: Any) -> list[str]:
         if cost > auth["max_spend_usd"]:
             e.append(
                 f"authorization.max_spend_usd: {auth['max_spend_usd']} is below the worst case of the time limit "
-                f"({cost} USD of {target['instance_type']} until the watchdog stops it)"
+                f"({cost} USD of {target['instance_type']} in {top['aws']['region']} until the watchdog stops it)"
             )
     return e
 
@@ -381,11 +430,14 @@ def load_request(path: Path, *, local: bool = True) -> dict[str, Any]:
 # --- AWS through the CLI ---------------------------------------------------------------------------------------
 
 
-def aws_env(profile: str | None, base: dict[str, str] | None = None) -> dict[str, str]:
+def aws_env(profile: str | None, region: str, base: dict[str, str] | None = None) -> dict[str, str]:
     """The environment of every AWS call and child process: the standard credential chain (environment credentials,
-    AWS_PROFILE, SSO, temporary credentials), or the named `profile`, always in us-east-1. A profile together with
-    credentials in the environment is ambiguous (the CLI's --profile and boto3's profile_name would disagree with
-    the plain chain): refused instead of guessing."""
+    AWS_PROFILE, SSO, temporary credentials), or the named `profile`, always in the request's `region` (it overrides
+    any region of the shell or of the profile's configuration). A profile together with credentials in the
+    environment is ambiguous (the CLI's --profile and boto3's profile_name would disagree with the plain chain):
+    refused instead of guessing."""
+    if region not in supported_regions():
+        raise Refused(f"region {region!r} is not supported ({supported_regions()})")
     env = dict(os.environ if base is None else base)
     if profile:
         present = [k for k in CREDENTIAL_ENV if env.get(k)]
@@ -393,15 +445,18 @@ def aws_env(profile: str | None, base: dict[str, str] | None = None) -> dict[str
             raise Refused(f"--profile {profile} with {present} in the environment: ambiguous identity; unset one")
         env["AWS_PROFILE"] = profile
         env.pop("AWS_DEFAULT_PROFILE", None)
-    env.update(AWS_REGION=REGION, AWS_DEFAULT_REGION=REGION, AWS_PAGER="")
+    env.update(AWS_REGION=region, AWS_DEFAULT_REGION=region, AWS_PAGER="")
     return env
 
 
 class Aws:
-    def __init__(self, profile: str | None = None) -> None:
+    """The AWS CLI bound to one identity and ONE region (the request's): every call and child process uses it."""
+
+    def __init__(self, profile: str | None = None, *, region: str) -> None:
         self.bin = os.environ.get("CCE_AWS_BIN", "aws")
         self.profile = profile or None
-        self.env = aws_env(self.profile)
+        self.region = region
+        self.env = aws_env(self.profile, region)
 
     def raw(self, *args: str, timeout: float = 120) -> str:
         argv = [self.bin, *args]
@@ -416,17 +471,29 @@ class Aws:
 
     # --- helpers used by run and cleanup ---
 
-    def stack(self, name: str) -> dict[str, Any] | None:
+    def stack_any(self, ref: str) -> dict[str, Any] | None:
+        """describe-stacks by name or StackId. By StackId it also returns a DELETED stack (DELETE_COMPLETE, kept by
+        CloudFormation for 90 days); by name a deleted stack does not exist."""
         try:
-            stacks = self.json("cloudformation", "describe-stacks", "--stack-name", name).get("Stacks", [])
+            stacks = self.json("cloudformation", "describe-stacks", "--stack-name", ref).get("Stacks", [])
         except AwsError as exc:
             if "does not exist" in str(exc):
                 return None
             raise
-        if not stacks or stacks[0].get("StackStatus") == "DELETE_COMPLETE":
-            return None
-        s: dict[str, Any] = stacks[0]
+        s: dict[str, Any] | None = stacks[0] if stacks else None
         return s
+
+    def stack(self, name: str) -> dict[str, Any] | None:
+        s = self.stack_any(name)
+        return None if s is None or s.get("StackStatus") == "DELETE_COMPLETE" else s
+
+    def stack_events(self, ref: str) -> list[dict[str, Any]]:
+        """Every event of a stack, oldest first. Use the StackId: after a deletion (e.g. --on-failure DELETE) the
+        name no longer resolves, the StackId still does."""
+        events = self.json("cloudformation", "describe-stack-events", "--stack-name", ref).get("StackEvents", [])
+        keep = ("Timestamp", "LogicalResourceId", "ResourceType", "PhysicalResourceId", "ResourceStatus")
+        out = [{k: e.get(k) for k in (*keep, "ResourceStatusReason")} for e in events]
+        return sorted(out, key=lambda e: str(e.get("Timestamp") or ""))
 
     @staticmethod
     def outputs(stack: dict[str, Any]) -> dict[str, str]:
@@ -477,7 +544,7 @@ def boto3_identity() -> dict[str, Any]:
 
 def verify_identity(aws: Aws, python: str, expected_account: str) -> dict[str, Any]:
     """Read-only, BEFORE any write: the AWS CLI and boto3 (the controller's interpreter, as the children will run it)
-    must resolve the same identity, in us-east-1, in the request's account. Raises Refused otherwise."""
+    must resolve the same identity, in the request's region, in the request's account. Raises Refused otherwise."""
     try:
         cli = aws.json("sts", "get-caller-identity")
     except AwsError as exc:
@@ -499,18 +566,72 @@ def verify_identity(aws: Aws, python: str, expected_account: str) -> dict[str, A
         "boto3_arn": b3.get("arn"),
         "boto3_region": b3.get("region"),
         "profile": aws.profile or os.environ.get("AWS_PROFILE") or "(default chain)",
-        "region": REGION,
+        "region": aws.region,
     }
     if b3.get("arn") != ident["arn"] or b3.get("account") != ident["account"]:
         raise Refused(f"the AWS CLI is {ident['arn']} but boto3 is {b3.get('arn')}: different identities")
-    if b3.get("region") != REGION:
-        raise Refused(f"boto3 resolves region {b3.get('region')!r}, not {REGION}")
+    if b3.get("region") != aws.region:
+        raise Refused(f"boto3 resolves region {b3.get('region')!r}, the request says {aws.region}")
     if ident["account"] != expected_account:
         raise Refused(
             f"the active identity is in account {ident['account']}, the request expects {expected_account}: "
             "nothing was written"
         )
     return ident
+
+
+def verify_price(aws: Aws, instance_type: str) -> dict[str, Any]:
+    """Read-only: the Linux on-demand price of `instance_type` in the request's region, from the AWS Price List API
+    (endpoint us-east-1, filtered by regionCode), against the manifest's. A higher AWS price would understate the
+    spend ceiling: refused. The ceiling uses the higher of the two."""
+    manifest_price = float(aws_target(aws.region)["usd_per_hour"])
+    filters = {
+        "instanceType": instance_type,
+        "regionCode": aws.region,
+        "operatingSystem": "Linux",
+        "tenancy": "Shared",
+        "preInstalledSw": "NA",
+        "capacitystatus": "Used",
+        "licenseModel": "No License required",
+    }
+    args = [f"Type=TERM_MATCH,Field={k},Value={v}" for k, v in filters.items()]
+    try:
+        out = aws.json(
+            "pricing", "get-products", "--region", PRICING_REGION, "--service-code", "AmazonEC2", "--filters", *args
+        )
+    except AwsError as exc:
+        raise Refused(
+            f"cannot read the {instance_type} price in {aws.region} from the AWS Price List API: {exc}"
+        ) from exc
+    found: set[float] = set()
+    effective: set[str] = set()
+    for raw in out.get("PriceList", []):
+        product = json.loads(raw) if isinstance(raw, str) else raw
+        for term in product.get("terms", {}).get("OnDemand", {}).values():
+            effective.add(str(term.get("effectiveDate", "")))
+            for dim in term.get("priceDimensions", {}).values():
+                if dim.get("unit") == "Hrs" and float(dim.get("pricePerUnit", {}).get("USD", 0)) > 0:
+                    found.add(float(dim["pricePerUnit"]["USD"]))
+    if len(found) != 1:
+        raise Refused(
+            f"AWS Price List API: expected one Linux on-demand price of {instance_type} in {aws.region}, "
+            f"got {sorted(found)}"
+        )
+    live = found.pop()
+    rec = {
+        "region": aws.region,
+        "instance_type": instance_type,
+        "usd_per_hour_aws": live,
+        "usd_per_hour_manifest": manifest_price,
+        "effective": sorted(effective),
+        "usd_per_hour_used": max(live, manifest_price),
+    }
+    if live > manifest_price + 1e-9:
+        raise Refused(
+            f"{instance_type} costs {live} USD/h in {aws.region} (AWS Price List API), more than the manifest's "
+            f"{manifest_price}: update manifest.json aws.on_demand_usd_per_hour before spending"
+        )
+    return rec
 
 
 # --- base stack (execution role, host boundary, watchdog): read-only state and its setup ---------------------------
@@ -541,17 +662,73 @@ def federated_trust(doc: Any) -> list[str]:
     return out
 
 
+def iam_exists(aws: Aws, kind: str, name: str, account: str) -> bool:
+    try:
+        if kind == "role":
+            aws.json("iam", "get-role", "--role-name", name)
+        else:
+            aws.json("iam", "get-policy", "--policy-arn", f"arn:aws:iam::{account}:policy/{name}")
+        return True
+    except AwsError as exc:
+        if exc.code == "NoSuchEntity":
+            return False
+        raise
+
+
+def iam_conflicts(aws: Aws, req: dict[str, Any], have: dict[str, Any]) -> list[str]:
+    """IAM names are global: a base-stack name of this region already used by something that is NOT this region's
+    base stack (e.g. the other region's) would make `setup --apply` fail or, worse, adopt nothing. Read-only."""
+    out = []
+    for logical, name in base_iam_names(aws.region).items():
+        current = str((have.get(logical) or {}).get("PhysicalResourceId") or "")
+        if current in (name, f"arn:aws:iam::{req['aws']['account_id']}:policy/{name}"):
+            continue  # this base stack owns it
+        kind = "policy" if logical == "HostPermissionsBoundary" else "role"
+        if iam_exists(aws, kind, name, req["aws"]["account_id"]):
+            out.append(f"{kind} {name} exists outside base stack {req['aws']['base_stack']} in {aws.region}")
+    return out
+
+
+def base_outputs_mismatch(region: str, outputs: dict[str, str]) -> list[str]:
+    """The base stack's outputs must name THIS region's IAM resources (never the other region's)."""
+    names = base_iam_names(region)
+    wanted = {
+        "CfnExecutionRoleArn": f":role/{names['CfnExecutionRole']}",
+        "WatchdogRoleArn": f":role/{names['WatchdogRole']}",
+        "HostPermissionsBoundaryArn": f":policy/{names['HostPermissionsBoundary']}",
+    }
+    return [
+        f"{k}={outputs.get(k)} (expected …{suffix})"
+        for k, suffix in wanted.items()
+        if outputs.get(k) and not str(outputs[k]).endswith(suffix)
+    ]
+
+
 def base_stack_state(aws: Aws, req: dict[str, Any]) -> dict[str, Any]:
-    """Read-only. `ready` only if the base stack is complete, has exactly the resources of validation-base.yaml (so no
-    federated/CI role is left), no role of it trusts a federated principal, its outputs are there and its network is
-    the request's. The template body is compared too (a difference is fixed by `setup --apply`)."""
+    """Read-only, in the request's region. `ready` only if the base stack is complete, is in that region, has exactly
+    the resources of validation-base.yaml (so no federated/CI role is left), no role of it trusts a federated
+    principal, its outputs are there and name that region's IAM resources, its network is the request's, and no IAM
+    name it needs is taken by something else. The template body is compared too (fixed by `setup --apply`)."""
     name = req["aws"]["base_stack"]
     want = template_resources(BASE_TEMPLATE.read_text(encoding="utf-8"))
-    state: dict[str, Any] = {"name": name, "parameters_wanted": base_parameters(req)}
+    state: dict[str, Any] = {
+        "name": name,
+        "region": aws.region,
+        "parameters_wanted": base_parameters(req),
+        "iam_names": base_iam_names(aws.region),
+    }
     stack = aws.stack(name)
     if stack is None:
-        return state | {"status": "absent", "ready": False, "action": "create", "to_add": sorted(want)}
+        conflicts = iam_conflicts(aws, req, {})
+        return state | {
+            "status": "absent",
+            "ready": False,
+            "action": "create",
+            "to_add": sorted(want),
+            "iam_conflicts": conflicts,
+        }
     status = str(stack.get("StackStatus"))
+    stack_region = arn_region(str(stack.get("StackId", "")))
     outputs = aws.outputs(stack)
     current = {p["ParameterKey"]: p["ParameterValue"] for p in stack.get("Parameters", [])}
     summaries = aws.json("cloudformation", "list-stack-resources", "--stack-name", name).get(
@@ -581,6 +758,9 @@ def base_stack_state(aws: Aws, req: dict[str, Any]) -> dict[str, Any]:
     missing_outputs = [k for k in BASE_OUTPUTS if not outputs.get(k)]
     network = {"vpc_id": outputs.get("AllowedVpcId"), "subnet_id": outputs.get("AllowedSubnetId")}
     complete = status.endswith("_COMPLETE") and "ROLLBACK" not in status and not status.startswith("DELETE")
+    wrong_region = [] if stack_region == aws.region else [f"StackId in {stack_region!r}"]
+    wrong_region += base_outputs_mismatch(aws.region, outputs)
+    conflicts = iam_conflicts(aws, req, have)
     ready = (
         complete
         and not to_add
@@ -588,6 +768,8 @@ def base_stack_state(aws: Aws, req: dict[str, Any]) -> dict[str, Any]:
         and not federated
         and not missing_outputs
         and not params_changed
+        and not wrong_region
+        and not conflicts
         and network == {"vpc_id": req["network"]["vpc_id"], "subnet_id": req["network"]["subnet_id"]}
     )
     changes = bool(to_add or to_remove or params_changed or extra_params or not template_matches)
@@ -602,6 +784,8 @@ def base_stack_state(aws: Aws, req: dict[str, Any]) -> dict[str, Any]:
         "to_remove": to_remove,
         "federated_trust": federated,
         "missing_outputs": missing_outputs,
+        "region_mismatch": wrong_region,
+        "iam_conflicts": conflicts,
         "network": network,
         "outputs": {k: outputs.get(k) for k in BASE_OUTPUTS},
     }
@@ -611,7 +795,7 @@ def base_not_ready(state: dict[str, Any]) -> str:
     why = []
     if state.get("status") == "absent":
         why.append("it does not exist")
-    for key in ("to_add", "to_remove", "parameters_changed", "missing_outputs"):
+    for key in ("to_add", "to_remove", "parameters_changed", "missing_outputs", "region_mismatch", "iam_conflicts"):
         if state.get(key):
             why.append(f"{key}={state[key]}")
     if state.get("federated_trust"):
@@ -625,14 +809,32 @@ def base_not_ready(state: dict[str, Any]) -> str:
 
 
 def check_network(aws: Aws, vpc_id: str, subnet_id: str, az: str, instance_type: str) -> dict[str, Any]:
-    """Read-only: the VPC exists, the subnet is in it and in the AZ, the instance type is offered there and the subnet
-    has an active default route (the bootstrap downloads 28.6 GB over HTTPS). Raises Refused otherwise."""
-    if not aws.json("ec2", "describe-vpcs", "--vpc-ids", vpc_id).get("Vpcs"):
-        raise Refused(f"VPC {vpc_id} not found")
-    subnets = aws.json("ec2", "describe-subnets", "--subnet-ids", subnet_id).get("Subnets", [])
+    """Read-only, in the request's region: the VPC exists there, the subnet is in it and in the AZ (an AZ of that
+    region), the instance type is offered there and the subnet has an active default route (the bootstrap downloads
+    28.6 GB over HTTPS). VPC and subnet ids are regional: one of another region is not found. Raises Refused."""
+    region = aws.region
+    if not az_matches(region, az):
+        raise Refused(f"Availability Zone {az} is not in the request's region {region}")
+    hint = f"not found in {region} (VPC and subnet ids are regional: is it from another region?)"
+    try:
+        vpcs = aws.json("ec2", "describe-vpcs", "--vpc-ids", vpc_id).get("Vpcs")
+    except AwsError as exc:
+        if exc.code.startswith("InvalidVpcID"):
+            raise Refused(f"VPC {vpc_id} {hint}") from exc
+        raise
+    if not vpcs:
+        raise Refused(f"VPC {vpc_id} {hint}")
+    try:
+        subnets = aws.json("ec2", "describe-subnets", "--subnet-ids", subnet_id).get("Subnets", [])
+    except AwsError as exc:
+        if exc.code.startswith("InvalidSubnetID"):
+            raise Refused(f"subnet {subnet_id} {hint}") from exc
+        raise
     if not subnets:
-        raise Refused(f"subnet {subnet_id} not found")
+        raise Refused(f"subnet {subnet_id} {hint}")
     sn = subnets[0]
+    if sn.get("SubnetArn") and arn_region(sn["SubnetArn"]) != region:
+        raise Refused(f"subnet {subnet_id} is in {arn_region(sn['SubnetArn'])}, the request says {region}")
     if sn.get("VpcId") != vpc_id or sn.get("AvailabilityZone") != az:
         raise Refused(
             f"subnet {subnet_id} is in {sn.get('VpcId')}/{sn.get('AvailabilityZone')}, the request says {vpc_id}/{az}"
@@ -669,7 +871,7 @@ def check_network(aws: Aws, vpc_id: str, subnet_id: str, az: str, instance_type:
     via = via or ("nat" if any(r.get("NatGatewayId") for r in default) else "")
     if not via:
         raise Refused(f"subnet {subnet_id}: no active 0.0.0.0/0 route (bootstrap needs outbound HTTPS)")
-    return {"vpc_id": vpc_id, "subnet_id": subnet_id, "availability_zone": az, "outbound": via}
+    return {"region": region, "vpc_id": vpc_id, "subnet_id": subnet_id, "availability_zone": az, "outbound": via}
 
 
 def poll_s() -> float:
@@ -768,9 +970,11 @@ class Run:
         self.ev = ev.resolve()
         self.workdir = (workdir or ev.parent / f"{ev.name}-work").resolve()
         self.python = python or sys.executable
-        self.aws = Aws(profile)
+        self.region: str = req["aws"]["region"]  # the single source of the region
+        self.aws = Aws(profile, region=self.region)
         self.id: str = req["id"]
         self.stack_name: str = req["stack"]["name"]
+        self.stack_id: str | None = None  # learned from CreateStack (or the reused stack): events survive a deletion
         self.ledger = LEDGER_PREFIX + self.id
         self.key_param = f"{API_KEY_PREFIX}{self.stack_name}/api-key"
         self.schedule = f"cce-a09-{self.id}"
@@ -780,7 +984,12 @@ class Run:
         self.identity: dict[str, Any] = {}
         self.iid: str | None = None
         self.key_file = self.workdir / "secrets" / "api-key"
-        self.record: dict[str, Any] = {"id": self.id, "stack": self.stack_name, "after_run": req["stack"]["after_run"]}
+        self.record: dict[str, Any] = {
+            "id": self.id,
+            "region": self.region,
+            "stack": self.stack_name,
+            "after_run": req["stack"]["after_run"],
+        }
         self.parity_pkg: Path | None = None
         self.token = secrets.token_hex(16)
 
@@ -819,12 +1028,14 @@ class Run:
     # --- 0. preflight (read-only: nothing is created) ---
 
     def preflight(self) -> dict[str, Any]:
-        req, net, target = self.req, self.req["network"], aws_target()
-        pre: dict[str, Any] = {"target": target, "checks": {}}
+        req, net, target = self.req, self.req["network"], aws_target(self.region)
+        pre: dict[str, Any] = {"region": self.region, "target": target, "checks": {}}
         checks = pre["checks"]
         if inside_checkout(self.ev) or inside_checkout(self.workdir):
             raise Refused("evidence and work directories must be outside the repository checkout")
-        # who we are, before anything else touches AWS: CLI and boto3 agree, us-east-1, the expected account
+        if self.aws.region != self.region:
+            raise Refused(f"the AWS session is bound to {self.aws.region}, the request says {self.region}")
+        # who we are, before anything else touches AWS: CLI and boto3 agree, the request's region and account
         self.identity = pre["identity"] = verify_identity(self.aws, self.python, req["aws"]["account_id"])
         checks["identity"] = True
         if self.aws.get_param(self.ledger) is not None:
@@ -877,15 +1088,23 @@ class Run:
         if pre["network"]["outbound"] == "igw" and not net["assign_public_ip"]:
             raise Refused("subnet routes through an internet gateway: assign_public_ip must be true for egress")
         checks["instance_type_offered"] = checks["network"] = True
-        # AMI pinned or resolved now (recorded): the DLAMI with the NVIDIA driver
+        # AMI pinned or resolved now in the request's region (recorded): the DLAMI with the NVIDIA driver. AMI ids
+        # are regional: a pinned id of another region is not found here
         ami = self.req["ami"]
         if ami == "resolve-latest":
             ami = self.aws.json("ssm", "get-parameter", "--name", AMI_PARAM)["Parameter"]["Value"]
-        images = self.aws.json("ec2", "describe-images", "--image-ids", ami).get("Images", [])
-        img = images[0] if images else {}
+        try:
+            images = self.aws.json("ec2", "describe-images", "--image-ids", ami).get("Images", [])
+        except AwsError as exc:
+            if exc.code.startswith("InvalidAMIID"):
+                raise Refused(f"AMI {ami} not found in {self.region} (AMI ids are regional)") from exc
+            raise
+        if not images:
+            raise Refused(f"AMI {ami} not found in {self.region} (AMI ids are regional)")
+        img = images[0]
         # DescribeImages names the owner alias `ImageOwnerAlias` (there is no `OwnerAlias` field)
         fields = ("ImageId", "Name", "ImageOwnerAlias", "OwnerId", "Public", "State", "Architecture", "CreationDate")
-        pre["ami"] = {k: img.get(k) for k in fields}
+        pre["ami"] = {k: img.get(k) for k in fields} | {"region": self.region}
         if not (
             img.get("State") == "available"
             and img.get("ImageOwnerAlias") == "amazon"
@@ -903,6 +1122,8 @@ class Run:
         if mode == "reuse":
             if not stack or stack.get("StackStatus") not in ("CREATE_COMPLETE", "UPDATE_COMPLETE"):
                 raise Refused(f"stack {self.stack_name} does not exist or is not complete: nothing to reuse")
+            if arn_region(str(stack.get("StackId"))) != self.region:
+                raise Refused(f"stack {self.stack_name} ({stack.get('StackId')}) is not in {self.region}")
             tags = {t["Key"]: t["Value"] for t in stack.get("Tags", [])}
             if tags.get("cce:template-sha256") != pre["template_sha256"]:
                 raise Refused("stack was created from another cloudformation.yaml: reuse needs the same template")
@@ -920,8 +1141,15 @@ class Run:
             if self.aws.get_param(self.key_param) is None:
                 raise Refused(f"API key parameter {self.key_param} missing for the reused stack")
         checks["stack"] = mode
-        # cost ceiling and the local tools
-        pre["worst_case_instance_usd"] = worst_case_usd(req)
+        # cost ceiling at the regional Linux on-demand price, checked against AWS, and the local tools
+        pre["price"] = verify_price(self.aws, target["instance_type"])
+        pre["worst_case_instance_usd"] = worst_case_usd(req, pre["price"]["usd_per_hour_used"])
+        if pre["worst_case_instance_usd"] > req["authorization"]["max_spend_usd"]:
+            raise Refused(
+                f"spend ceiling: worst case {pre['worst_case_instance_usd']} USD in {self.region} exceeds "
+                f"authorization.max_spend_usd {req['authorization']['max_spend_usd']}"
+            )
+        checks["price"] = True
         pre["tools"] = local_tools(self.aws, self.python)
         if shutil.which("session-manager-plugin") is None:
             raise Refused("session-manager-plugin is not installed on this machine (needed for the SSM tunnel)")
@@ -948,6 +1176,7 @@ class Run:
     def claim(self) -> None:
         ctx = {
             "id": self.id,
+            "region": self.region,
             "stack": self.stack_name,
             "run_id": f"local-{int(self.t0)}-{os.getpid()}",
             "operator": self.identity.get("arn", ""),
@@ -1055,23 +1284,48 @@ class Run:
             json.dumps([{"Key": k, "Value": v} for k, v in tags.items()]),
         )
         self.record["timeline"]["create_stack"] = now()
-        self.write_owner(stack_id=out.get("StackId"))
-        log(f"stack {self.stack_name} requested")
+        self.stack_id = str(out.get("StackId") or "") or None
+        self.record["stack_id"] = self.stack_id
+        self.write_owner(stack_id=self.stack_id)
+        if self.stack_id and arn_region(self.stack_id) != self.region:
+            raise ValidationFailed(f"stack {self.stack_id} was created outside {self.region}")
+        log(f"stack {self.stack_name} requested ({self.stack_id})")
+
+    @property
+    def stack_ref(self) -> str:
+        """The StackId once known (it still resolves after the stack was deleted), else the name."""
+        return self.stack_id or self.stack_name
 
     def stack_failed(self, stack: dict[str, Any] | None) -> None:
+        """If the stack failed (rollback, failure, deletion), record WHY from its events and raise. The events are read
+        by StackId: with --on-failure DELETE the stack is gone by name (`DELETE_COMPLETE []` was all one could see)."""
+        if stack is None and self.stack_id:
+            stack = self.aws.stack_any(self.stack_id)  # DELETE_COMPLETE included
         status = str(stack.get("StackStatus")) if stack else "DELETE_COMPLETE"
-        if stack is None or "ROLLBACK" in status or "FAILED" in status or status.startswith("DELETE"):
-            try:
-                events = self.aws.json("cloudformation", "describe-stack-events", "--stack-name", self.stack_name)
-                failed = [
-                    {k: e.get(k) for k in ("LogicalResourceId", "ResourceStatus", "ResourceStatusReason")}
-                    for e in events.get("StackEvents", [])
-                    if "FAILED" in str(e.get("ResourceStatus"))
-                ]
-            except AwsError:
-                failed = []
-            self.record["stack_failure"] = {"status": status, "failed_events": failed[:20]}
-            raise ValidationFailed(f"stack {self.stack_name}: {status} {failed[:3]}")
+        if stack is not None and not ("ROLLBACK" in status or "FAILED" in status or status.startswith("DELETE")):
+            return
+        failure: dict[str, Any] = {"status": status, "stack_ref": self.stack_ref}
+        if stack and stack.get("StackStatusReason"):
+            failure["status_reason"] = stack["StackStatusReason"]
+        try:
+            events = self.aws.stack_events(self.stack_ref)
+            save(self.ev, "stack-events.json", {"stack_ref": self.stack_ref, "events": events})
+            failed = [e for e in events if "FAILED" in str(e.get("ResourceStatus"))]
+            causes = [e for e in failed if "cancelled" not in str(e.get("ResourceStatusReason", "")).lower()]
+            failure["failed_events"] = failed[:20]
+            failure["root_cause"] = causes[0] if causes else (failed[0] if failed else None)
+        except AwsError as exc:
+            failure["events_error"] = str(exc)
+            failure["failed_events"] = []
+            failure["root_cause"] = None
+        self.record["stack_failure"] = failure
+        cause = failure["root_cause"]
+        why = (
+            f"{cause['LogicalResourceId']} {cause['ResourceStatus']}: {cause.get('ResourceStatusReason')}"
+            if cause
+            else f"no failed event found ({failure.get('events_error', 'see stack-events.json')})"
+        )
+        raise ValidationFailed(f"stack {self.stack_name}: {status}; {why}")
 
     def host_id(self) -> str | None:
         try:
@@ -1079,12 +1333,12 @@ class Run:
                 "cloudformation",
                 "describe-stack-resource",
                 "--stack-name",
-                self.stack_name,
+                self.stack_ref,
                 "--logical-resource-id",
                 "Host",
             )
         except AwsError:
-            self.stack_failed(self.aws.stack(self.stack_name))
+            self.stack_failed(self.aws.stack(self.stack_ref))
             return None
         pid = str(res.get("StackResourceDetail", {}).get("PhysicalResourceId") or "")
         return pid if pid.startswith("i-") else None
@@ -1159,6 +1413,7 @@ class Run:
         if self.req["stack"]["mode"] == "reuse":
             stack = self.aws.stack(self.stack_name)
             assert stack
+            self.stack_id = str(stack["StackId"])
             self.iid = self.aws.outputs(stack)["InstanceId"]
             prev = owner_record(self.aws, self.stack_name) or {}
             # explicit adoption: from now on this claim owns the stack; an older request's retry preserves it
@@ -1173,7 +1428,7 @@ class Run:
         self.write_owner(instance_id=self.iid)
 
         def complete() -> bool:
-            stack = self.aws.stack(self.stack_name)
+            stack = self.aws.stack(self.stack_ref)
             if stack and stack.get("StackStatus") == "CREATE_COMPLETE":
                 self.record["outputs"] = self.aws.outputs(stack)
                 return True
@@ -1230,7 +1485,7 @@ class Run:
             "base_url": f"http://127.0.0.1:{self.tunnel_port}",
             "api_key_file": str(self.key_file),
             "instance_id": self.iid,
-            "region": REGION,
+            "region": self.region,
             "profile": "",  # the standard chain of the environment this process passes on (AWS_PROFILE, SSO, keys)
         }
         out = []
@@ -1316,7 +1571,12 @@ class Run:
         self.ev.mkdir(parents=True, exist_ok=True)
         self.workdir.mkdir(parents=True, exist_ok=True)
         save(self.ev, "request.json", self.req)
-        outcome: dict[str, Any] = {"id": self.id, "stack": self.stack_name, "after_run": self.req["stack"]["after_run"]}
+        outcome: dict[str, Any] = {
+            "id": self.id,
+            "region": self.region,
+            "stack": self.stack_name,
+            "after_run": self.req["stack"]["after_run"],
+        }
         try:
             pre = self.preflight()
             if self.req.get("parity"):
@@ -1400,7 +1660,7 @@ def report(ev: Path, outcome: dict[str, Any]) -> None:
     clean = json.loads(clean_file.read_text()) if clean_file.exists() else {}
     lines = [
         f"== A09-1 AWS validation {outcome.get('id')} "
-        f"(stack {outcome.get('stack')}, after_run {outcome.get('after_run')})",
+        f"({outcome.get('region')}, stack {outcome.get('stack')}, after_run {outcome.get('after_run')})",
         f"   VALIDATION (tests): {outcome.get('validation')} (exit {outcome.get('exit')})",
         f"   CLEANUP:            {outcome.get('cleanup_in_run')}"
         + (f" instance={clean.get('instance')} stack={clean.get('stack_status')}" if clean else ""),
@@ -1438,7 +1698,9 @@ class Cleanup:
     def __init__(self, req: dict[str, Any], ev: Path, aws: Aws | None = None) -> None:
         self.req = req
         self.ev = ev
-        self.aws = aws or Aws()
+        self.aws = aws or Aws(region=req["aws"]["region"])
+        if self.aws.region != req["aws"]["region"]:
+            raise Refused(f"cleanup bound to {self.aws.region}, the request says {req['aws']['region']}")
         self.base_stack: str = req["aws"]["base_stack"]
         self.id: str = req["id"]
         self.stack_name: str = req["stack"]["name"]
@@ -1572,7 +1834,12 @@ class Cleanup:
 
     def main(self, name: str = "cleanup.json") -> int:
         self.ev.mkdir(parents=True, exist_ok=True)
-        rec: dict[str, Any] = {"id": self.id, "stack": self.stack_name, "after_run": self.after}
+        rec: dict[str, Any] = {
+            "id": self.id,
+            "region": self.aws.region,
+            "stack": self.stack_name,
+            "after_run": self.after,
+        }
         errors: list[str] = []
         ok = True
         try:
@@ -1738,7 +2005,11 @@ def setup(aws: Aws, req: dict[str, Any], python: str, out: Path, apply: bool) ->
     """The base stack, idempotent: plan (read-only) or, with apply, `cloudformation deploy` of validation-base.yaml and
     its verification (ready: exactly the template's resources, no role trusted by a federated principal, outputs,
     network). Identity and account are verified before anything is read or written."""
-    rec: dict[str, Any] = {"mode": "apply" if apply else "plan", "base_stack": req["aws"]["base_stack"]}
+    rec: dict[str, Any] = {
+        "mode": "apply" if apply else "plan",
+        "region": aws.region,
+        "base_stack": req["aws"]["base_stack"],
+    }
     try:
         rec["identity"] = verify_identity(aws, python, req["aws"]["account_id"])
         net = req["network"]
@@ -1753,6 +2024,11 @@ def setup(aws: Aws, req: dict[str, Any], python: str, out: Path, apply: bool) ->
         return 2
     before = rec["before"]
     print(json.dumps({k: before.get(k) for k in SETUP_PLAN_KEYS if k in before}, indent=2))
+    if before.get("iam_conflicts") or [m for m in before.get("region_mismatch", []) if m.startswith("StackId")]:
+        rec["refused"] = base_not_ready(before)
+        save(out, "setup.json", rec)
+        print(f"REFUSED (nothing changed): {rec['refused']}", file=sys.stderr)
+        return 2
     if not apply:
         save(out, "setup.json", rec)
         print(
@@ -1794,6 +2070,8 @@ def setup(aws: Aws, req: dict[str, Any], python: str, out: Path, apply: bool) ->
 
 SETUP_PLAN_KEYS = (
     "name",
+    "region",
+    "iam_names",
     "status",
     "ready",
     "action",
@@ -1803,6 +2081,8 @@ SETUP_PLAN_KEYS = (
     "parameters_changed",
     "parameters_dropped",
     "template_matches",
+    "region_mismatch",
+    "iam_conflicts",
     "network",
 )
 
@@ -1827,10 +2107,12 @@ def plan(run: Run) -> int:
                 k: pre.get(k)
                 for k in (
                     "plan",
+                    "region",
                     "identity",
                     "quota",
                     "network",
                     "ami",
+                    "price",
                     "parity",
                     "worst_case_instance_usd",
                     "base_stack",
@@ -1896,7 +2178,7 @@ def main(argv: list[str] | None = None) -> int:
             errors = validate_request(req)
             if errors:
                 raise RequestError("; ".join(errors))
-        aws = Aws(a.profile)
+        aws = Aws(a.profile, region=req["aws"]["region"])  # the request's region, for every call and child
     except (RequestError, Refused) as exc:
         print(f"INVALID REQUEST (nothing read or written in AWS): {exc}", file=sys.stderr)
         return 2
@@ -1920,11 +2202,14 @@ def main(argv: list[str] | None = None) -> int:
         rc = cl.main()
         cl.update_ledger("verified" if rc == 0 else "FAILED")
         redact(ev, [])
-        print(f"   CLEANUP: {'verified' if rc == 0 else 'FAILED'} ({req['stack']['after_run']}); evidence: {ev}")
+        print(
+            f"   CLEANUP: {'verified' if rc == 0 else 'FAILED'} ({req['aws']['region']}, {req['stack']['after_run']}); "
+            f"evidence: {ev}"
+        )
         return rc
     workdir = Path(a.workdir).expanduser() if a.workdir else ev.parent / f"{ev.name}-work"
     run = Run(req, ev, workdir, a.python, a.profile)
-    run.aws = aws
+    run.aws = aws  # the same session (identity and region) the request was validated with
     run.tunnel_port = a.tunnel_port
     if a.cmd == "plan":
         return plan(run)

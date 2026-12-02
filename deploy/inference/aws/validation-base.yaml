@@ -6,7 +6,9 @@ Description: >-
   validation stacks (cce-inference-*), the permissions boundary of their host role, and the role and schedule group
   of the AWS-side watchdog that stops a validation instance even if the local process is gone. No OIDC provider, no
   federated or cross-account trust and no CI identity: every role here is trusted only by an AWS service of this same
-  account. Contract: docs/a09-1-aws-validation-automation.md.
+  account. One base stack per supported region (us-east-1, us-west-2), each scoped to its own region; the IAM names are
+  global, so us-east-1 keeps its original names and any other region suffixes them with the region (both coexist).
+  Contract: docs/a09-1-aws-validation-automation.md.
 
 Parameters:
   VpcId:
@@ -22,17 +24,22 @@ Parameters:
     Description: The only instance type the validation stacks may launch (manifest.json aws.instance_type).
 
 Rules:
-  OnlyUsEast1:
+  SupportedRegions:
     Assertions:
-      - Assert: !Equals [!Ref AWS::Region, us-east-1]
-        AssertDescription: the A09-1 validation runs in us-east-1 only
+      - Assert: !Or [!Equals [!Ref AWS::Region, us-east-1], !Equals [!Ref AWS::Region, us-west-2]]
+        AssertDescription: the A09-1 validation runs in us-east-1 or us-west-2 only
+
+Conditions:
+  # IAM names are global: us-east-1 keeps the names its base stack was created with (no replacement on update); any
+  # other region gets them suffixed with the region, so the base stacks of both regions coexist in the account.
+  UnsuffixedIamNames: !Equals [!Ref AWS::Region, us-east-1]
 
 Resources:
   # --- what CloudFormation uses to create and delete a validation stack (cloudformation.yaml) -------------------
   CfnExecutionRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: cce-a09-cfn-execution
+      RoleName: !If [UnsuffixedIamNames, cce-a09-cfn-execution, !Sub "cce-a09-cfn-execution-${AWS::Region}"]
       Description: CloudFormation execution role for the A09-1 validation stacks (cce-inference-*)
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
@@ -187,7 +194,7 @@ Resources:
   HostPermissionsBoundary:
     Type: AWS::IAM::ManagedPolicy
     Properties:
-      ManagedPolicyName: cce-a09-host-boundary
+      ManagedPolicyName: !If [UnsuffixedIamNames, cce-a09-host-boundary, !Sub "cce-a09-host-boundary-${AWS::Region}"]
       Description: Permissions boundary of the A09-1 validation host role (SSM agent and its API key parameter)
       PolicyDocument:
         Version: "2012-10-17"
@@ -224,7 +231,7 @@ Resources:
   WatchdogRole:
     Type: AWS::IAM::Role
     Properties:
-      RoleName: cce-a09-watchdog
+      RoleName: !If [UnsuffixedIamNames, cce-a09-watchdog, !Sub "cce-a09-watchdog-${AWS::Region}"]
       Description: EventBridge Scheduler stops A09-1 validation instances after the job's time limit
       AssumeRolePolicyDocument:
         Version: "2012-10-17"

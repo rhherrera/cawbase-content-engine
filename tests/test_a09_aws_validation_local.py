@@ -97,16 +97,86 @@ def test_the_base_stack_trusts_no_federated_principal_and_has_no_ci_parameters()
     assert "githubusercontent" not in text and "AssumeRoleWithWebIdentity" not in text
 
 
+def evaluate(value: Any, region: str) -> Any:
+    """The few intrinsic functions the base template uses for names, evaluated in `region`."""
+    if isinstance(value, dict) and "If" in value:
+        cond, yes, no = value["If"]
+        return evaluate(yes if evaluate(BASE["Conditions"][cond], region) else no, region)
+    if isinstance(value, dict) and "Equals" in value:
+        return evaluate(value["Equals"][0], region) == evaluate(value["Equals"][1], region)
+    if isinstance(value, dict) and "Or" in value:
+        return any(evaluate(v, region) for v in value["Or"])
+    if isinstance(value, dict) and "Ref" in value:
+        assert value["Ref"] == "AWS::Region", value
+        return region
+    if isinstance(value, dict) and "Sub" in value:
+        assert isinstance(value["Sub"], str) and "${AWS::Region}" in value["Sub"], value
+        return value["Sub"].replace("${AWS::Region}", region)
+    return value
+
+
 def test_the_base_stack_keeps_the_logical_ids_and_names_of_the_roles_in_use():
-    """An update of an existing base stack (setup --apply) keeps these resources: same logical ids, same names."""
+    """An update of the existing us-east-1 base stack (setup --apply) keeps these resources: same logical ids, same
+    names (no replacement). Every other supported region gets its own names: IAM is global, so the base stacks of
+    both regions coexist in one account. The orchestrator expects exactly the names the template gives."""
     res = BASE["Resources"]
-    assert res["CfnExecutionRole"]["Properties"]["RoleName"] == "cce-a09-cfn-execution"
-    assert res["WatchdogRole"]["Properties"]["RoleName"] == "cce-a09-watchdog"
-    assert res["HostPermissionsBoundary"]["Properties"]["ManagedPolicyName"] == "cce-a09-host-boundary"
-    assert res["WatchdogScheduleGroup"]["Properties"]["Name"] == "cce-inference-watchdog"
     av = orchestrator()
+
+    def names(region: str) -> dict[str, str]:
+        props = {k: res[k]["Properties"] for k in ("CfnExecutionRole", "WatchdogRole", "HostPermissionsBoundary")}
+        return {
+            "CfnExecutionRole": evaluate(props["CfnExecutionRole"]["RoleName"], region),
+            "WatchdogRole": evaluate(props["WatchdogRole"]["RoleName"], region),
+            "HostPermissionsBoundary": evaluate(props["HostPermissionsBoundary"]["ManagedPolicyName"], region),
+        }
+
+    assert names("us-east-1") == {
+        "CfnExecutionRole": "cce-a09-cfn-execution",
+        "WatchdogRole": "cce-a09-watchdog",
+        "HostPermissionsBoundary": "cce-a09-host-boundary",
+    }
+    assert names("us-west-2") == {
+        "CfnExecutionRole": "cce-a09-cfn-execution-us-west-2",
+        "WatchdogRole": "cce-a09-watchdog-us-west-2",
+        "HostPermissionsBoundary": "cce-a09-host-boundary-us-west-2",
+    }
+    for region in av.supported_regions():
+        assert names(region) == av.base_iam_names(region), region
+    assert not set(names("us-east-1").values()) & set(names("us-west-2").values())
+    assert res["WatchdogScheduleGroup"]["Properties"]["Name"] == "cce-inference-watchdog"  # regional resource
     assert set(av.BASE_OUTPUTS) <= set(BASE["Outputs"]) and {"AllowedVpcId", "AllowedSubnetId"} <= set(BASE["Outputs"])
     assert av.template_resources(av.BASE_TEMPLATE.read_text()) == {k: v["Type"] for k, v in res.items()}
+
+
+def test_the_base_stack_runs_only_in_the_supported_regions_and_scopes_every_regional_arn_to_its_own():
+    av = orchestrator()
+    (rule,) = BASE["Rules"].values()
+    (assertion,) = rule["Assertions"]
+    for region in ("us-east-1", "us-west-2", "eu-west-1", "us-east-2"):
+        assert evaluate(assertion["Assert"], region) is (region in av.supported_regions()), region
+    assert av.supported_regions() == ["us-east-1", "us-west-2"]
+    text = (ROOT / "deploy" / "inference" / "aws" / "validation-base.yaml").read_text()
+    arns = re.findall(r'"(arn:\$\{AWS::Partition\}:[a-z0-9-]+:[^"]*)"', text)
+    assert len(arns) > 20
+    for arn in arns:
+        plain = arn.replace("${AWS::Partition}", "aws").replace("${AWS::Region}", "REGION")
+        service, region_field = plain.split(":")[2], plain.split(":")[3]
+        if service == "iam":
+            assert region_field == "", arn  # global
+        else:
+            assert region_field == "REGION", arn  # never another region's resources
+    assert "us-east-1" not in text.split("\nResources:\n", 1)[1]  # only the rule and the naming condition name it
+
+
+def test_the_orchestrator_takes_the_region_only_from_the_request():
+    """No region is hard-coded in the orchestration besides the Price List endpoint and the region whose base stack
+    keeps its original IAM names."""
+    src = (ROOT / "deploy" / "inference" / "validation" / "aws_validation.py").read_text()
+    lines = [ln.strip() for ln in src.splitlines() if re.search(r'"us-(east|west)-[12]"', ln)]
+    assert lines == [
+        'PRICING_REGION = "us-east-1"  # endpoint of the AWS Price List API (a catalogue read; filtered by the request\'s region)',
+        'UNSUFFIXED_REGION = "us-east-1"',
+    ], lines
 
 
 def test_the_execution_role_creates_only_bounded_host_roles_and_the_authorized_instance():

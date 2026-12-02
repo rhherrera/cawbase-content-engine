@@ -88,7 +88,7 @@ Parameters:
   WatchdogRoleArn:
     Type: String
     Default: ""
-    Description: Role EventBridge Scheduler uses to stop the instance (access stack of the GitHub validation).
+    Description: Role EventBridge Scheduler uses to stop the instance (base stack of the local validation, same region).
   WatchdogScheduleGroup:
     Type: String
     Default: cce-inference-watchdog
