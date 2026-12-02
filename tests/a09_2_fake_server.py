@@ -55,6 +55,8 @@ class FakeLlamaServer:
     active: int = 0
     max_active: int = 0
     predicted_tokens: int = 0
+    host: str = "127.0.0.1"  # the A10 Compose smoke binds it on the container network
+    port: int = 0
     _server: asyncio.base_events.Server | None = None
 
     @property
@@ -64,7 +66,7 @@ class FakeLlamaServer:
         return f"http://127.0.0.1:{port}"
 
     async def start(self) -> FakeLlamaServer:
-        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        self._server = await asyncio.start_server(self._handle, self.host, self.port)
         return self
 
     async def stop(self) -> None:
