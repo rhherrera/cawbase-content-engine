@@ -21,9 +21,9 @@ Instalación desde artefactos locales (no hay publicación; `uv build` produce `
 
 ```bash
 uv build                                                   # wheel + sdist en ./dist
-uv pip install "cawbase-content-engine[postgres] @ ./dist/cawbase_content_engine-0.1.0-py3-none-any.whl"            # host embebido (sin HTTP ni Alembic)
-uv pip install "cawbase-content-engine[postgres,migrations] @ ./dist/cawbase_content_engine-0.1.0-py3-none-any.whl"  # trabajo de despliegue que migra
-uv pip install "cawbase-content-engine[http,postgres] @ ./dist/cawbase_content_engine-0.1.0-py3-none-any.whl"        # servicio independiente
+uv pip install "cawbase-content-engine[postgres] @ ./artifacts/cawbase_content_engine-0.8.0rc1-py3-none-any.whl"            # host embebido (sin HTTP ni Alembic)
+uv pip install "cawbase-content-engine[postgres,migrations] @ ./artifacts/cawbase_content_engine-0.8.0rc1-py3-none-any.whl"  # trabajo de despliegue que migra
+uv pip install "cawbase-content-engine[http,postgres] @ ./artifacts/cawbase_content_engine-0.8.0rc1-py3-none-any.whl"        # servicio independiente
 ```
 
 Reglas: la base no depende de FastAPI, Alembic, drivers, inferencia ni librerías de documentos; ningún extra pesado se vuelve dependencia transitiva de la base; ningún `__init__` compartido importa código opcional. Python ≥ 3.13.
@@ -353,5 +353,5 @@ El servidor de inferencia (llama.cpp `b12329` + Qwen3.6-27B: Q8_0 en AWS, Q4_K_M
 
 - El host compone el adaptador con la URL privada del endpoint de A09-1, el alias servido (`qwen3.6-27b-q8_0` en AWS; `qwen3.6-27b-q4km` on-premise) y la API key; valores iniciales del presupuesto y la segmentación en el [contrato §2](inference-adapter.md#2-composición-y-configuración) (P-A09-13: `timeout_s = 180` recomendado hasta medir).
 - `ContentEngine.inference_status()` usa `probe()`: `/health` + alias, sin decodificar (no cuenta como actividad para el autoapagado de A09-1).
-- El servicio HTTP independiente sigue componiendo solo el mock por variables de entorno; el adaptador real se compone desde Python (servicio independiente: A10).
+- Desde `0.8.0rc1` (A10) el servicio HTTP independiente también compone `llama_server` por entorno (`CAWBASE_CONTENT_ENGINE_INFERENCE_ADAPTER=llama_server`, `…_INFERENCE_LLAMA_URL`, `…_INFERENCE_LLAMA_MODEL_ALIAS`, `…_INFERENCE_LLAMA_API_KEY[_FILE]`; opcionales `…_MODEL_VERSION`, `…_CONTEXT_TOKENS`, `…_MAX_OUTPUT_TOKENS`, `…_MAX_CONCURRENCY`; timeout por defecto 180 s). Configuración inválida ⇒ salida 2 antes de migrar. Referencia de imagen y Compose: [`deploy/service/README.md`](../deploy/service/README.md).
 - Evaluación contra el modelo real: [plan §5](a09-2-evaluation-plan.md#5-procedimiento-y-comando).
