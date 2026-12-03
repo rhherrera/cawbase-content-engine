@@ -90,9 +90,17 @@ class ServiceSettings:
     enable_openapi: bool = False
     log_level: str = "INFO"
     log_format: str = "json"
-    inference_adapter: str = "none"  # "none" | "mock" (development/testing only; real adapters arrive with A09)
+    inference_adapter: str = "none"  # "none" | "mock" (development/testing only) | "llama_server" (A09-2, A10)
     inference_mock_fixtures: str | None = None
     inference_timeout_s: float = 30.0
+    # llama_server (A10, E-A10-01): explicit private endpoint, served alias and secret, all from the operator
+    inference_llama_url: str | None = None
+    inference_llama_model_alias: str | None = None
+    inference_llama_api_key: SecretStr | None = field(default=None, repr=False)
+    inference_llama_model_version: str | None = None
+    inference_llama_context_tokens: int | None = None
+    inference_llama_max_output_tokens: int | None = None
+    inference_llama_max_concurrency: int | None = None
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None, **overrides: Any) -> ServiceSettings:
@@ -112,14 +120,31 @@ class ServiceSettings:
             log_level=env.get(ENV_PREFIX + "LOG_LEVEL", "INFO").upper(),
             log_format=env.get(ENV_PREFIX + "LOG_FORMAT", "json"),
         )
+        adapter = env.get(ENV_PREFIX + "INFERENCE_ADAPTER", "none").lower()
+        # The mock and "none" keep their 30 s default; llama_server defaults to 180 s (P-A09-13) until measured.
+        default_timeout = "180" if adapter == "llama_server" else "30"
         try:
             values.update(
-                inference_adapter=env.get(ENV_PREFIX + "INFERENCE_ADAPTER", "none").lower(),
+                inference_adapter=adapter,
                 inference_mock_fixtures=env.get(ENV_PREFIX + "INFERENCE_MOCK_FIXTURES"),
-                inference_timeout_s=float(env.get(ENV_PREFIX + "INFERENCE_TIMEOUT_S", "30")),
+                inference_timeout_s=float(env.get(ENV_PREFIX + "INFERENCE_TIMEOUT_S", default_timeout)),
             )
         except ValueError:
             raise InvalidConfigurationError("INFERENCE_TIMEOUT_S must be a number.") from None
+        llama_key = read_secret(env, "INFERENCE_LLAMA_API_KEY")
+        values.update(
+            inference_llama_url=env.get(ENV_PREFIX + "INFERENCE_LLAMA_URL"),
+            inference_llama_model_alias=env.get(ENV_PREFIX + "INFERENCE_LLAMA_MODEL_ALIAS"),
+            inference_llama_api_key=SecretStr(llama_key) if llama_key is not None else None,
+            inference_llama_model_version=env.get(ENV_PREFIX + "INFERENCE_LLAMA_MODEL_VERSION"),
+        )
+        for name in ("CONTEXT_TOKENS", "MAX_OUTPUT_TOKENS", "MAX_CONCURRENCY"):
+            raw = env.get(ENV_PREFIX + "INFERENCE_LLAMA_" + name)
+            if raw is not None:
+                try:
+                    values["inference_llama_" + name.lower()] = int(raw)
+                except ValueError:
+                    raise InvalidConfigurationError(f"INFERENCE_LLAMA_{name} must be an integer.") from None
         values.update({k: v for k, v in overrides.items() if v is not None})
         config = EngineConfig.from_env(env, migration_mode="on_start" if migrate else "external")
         s = cls(config=config, migrate_on_start=migrate, migration_url=SecretStr(murl) if murl else None, **values)
@@ -133,14 +158,50 @@ class ServiceSettings:
             raise InvalidConfigurationError("Invalid log level or format.")
         if self.config.async_engine is not None:
             raise InvalidConfigurationError("The standalone service builds its own engine from a URL.")
-        if self.inference_adapter not in ("none", "mock"):
-            raise InvalidConfigurationError("INFERENCE_ADAPTER must be 'none' or 'mock'.")
+        if self.inference_adapter not in ("none", "mock", "llama_server"):
+            raise InvalidConfigurationError("INFERENCE_ADAPTER must be 'none', 'mock' or 'llama_server'.")
         if (self.inference_adapter == "mock") != (self.inference_mock_fixtures is not None):
             raise InvalidConfigurationError("INFERENCE_MOCK_FIXTURES applies to, and is required by, the mock adapter.")
+        llama = (
+            self.inference_llama_url,
+            self.inference_llama_model_alias,
+            self.inference_llama_api_key,
+            self.inference_llama_model_version,
+            self.inference_llama_context_tokens,
+            self.inference_llama_max_output_tokens,
+            self.inference_llama_max_concurrency,
+        )
+        if self.inference_adapter == "llama_server":
+            if self.inference_llama_url is None or self.inference_llama_model_alias is None:
+                raise InvalidConfigurationError("INFERENCE_LLAMA_URL and INFERENCE_LLAMA_MODEL_ALIAS are required.")
+            if self.inference_llama_api_key is None:
+                raise InvalidConfigurationError("INFERENCE_LLAMA_API_KEY (or _FILE) is required by llama_server.")
+            self.llama_server_config()  # validates every field without I/O; never echoes the values
+        elif any(v is not None for v in llama):
+            raise InvalidConfigurationError("INFERENCE_LLAMA_* settings apply only to the llama_server adapter.")
         if not (0 < self.inference_timeout_s <= 600):
             raise InvalidConfigurationError("INFERENCE_TIMEOUT_S is out of range.")
         if self.migration_url is not None and not self.migrate_on_start:
             raise InvalidConfigurationError("A migration URL has no effect with migrate_on_start=false.")
+
+    def llama_server_config(self) -> Any:
+        """The ``LlamaServerConfig`` of the llama_server adapter (lazy import; validation only, no I/O)."""
+        from ..inference import LlamaServerConfig
+
+        assert self.inference_llama_url is not None and self.inference_llama_model_alias is not None
+        assert self.inference_llama_api_key is not None
+        optional: dict[str, Any] = {
+            "context_tokens": self.inference_llama_context_tokens,
+            "max_output_tokens": self.inference_llama_max_output_tokens,
+            "max_concurrency": self.inference_llama_max_concurrency,
+        }
+        return LlamaServerConfig(
+            base_url=self.inference_llama_url,
+            model_alias=self.inference_llama_model_alias,
+            api_key=self.inference_llama_api_key.get_secret_value(),
+            model_version=self.inference_llama_model_version,
+            **{k: v for k, v in optional.items() if v is not None},
+        )
 
 
 class _JsonFormatter(logging.Formatter):
@@ -176,7 +237,16 @@ def _a05_kwargs() -> dict[str, Any]:
 
 
 def build_inference_setup(settings: ServiceSettings) -> Any:
-    """Operator-chosen adapter (never a request parameter). ``None`` when inference is not configured."""
+    """Operator-chosen adapter (never a request parameter). ``None`` when inference is not configured.
+
+    ``llama_server`` composes the A09-2 adapter exactly as a Python host would: no I/O here (the endpoint may be
+    stopped by the A09-1 controller); availability is reported per request and by ``inference_status()``.
+    """
+    if settings.inference_adapter == "llama_server":
+        from ..inference import InferenceSetup, LlamaServerAdapter
+
+        llama = LlamaServerAdapter(settings.llama_server_config())
+        return InferenceSetup(llama, timeout_s=settings.inference_timeout_s)
     if settings.inference_adapter != "mock":
         return None
     from ..inference import InferenceSetup, MockInferenceAdapter
@@ -191,8 +261,14 @@ async def prepare(settings: ServiceSettings) -> None:
     from ..migrations import upgrade  # extra 'migrations'
 
     settings.validate()
-    if build_inference_setup(settings) is not None:  # a bad fixtures file fails before listening
-        log.warning("inference_mock_enabled", extra={"event": "inference_mock_enabled", "adapter_kind": "mock"})
+    if build_inference_setup(settings) is not None:  # a bad fixtures file or adapter setting fails before listening
+        if settings.inference_adapter == "mock":
+            log.warning("inference_mock_enabled", extra={"event": "inference_mock_enabled", "adapter_kind": "mock"})
+        else:  # never the URL, the alias or the key
+            log.info(
+                "inference_adapter_configured",
+                extra={"event": "inference_adapter_configured", "adapter_kind": settings.inference_adapter},
+            )
     if settings.migrate_on_start:
         log.info("migration_started", extra={"event": "migration_started"})
         report = await upgrade(settings.config, migration_url=settings.migration_url)

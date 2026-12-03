@@ -99,7 +99,7 @@ Clasificación, detección, ranking, inferencia y mock (A03); PDF/DOCX; protecci
 
 ## 7. Extensión prevista
 
-Cada feature futura añade recursos de alcance siguiendo las mismas reglas: tabla con `scope_id`, repositorio que lo exige, operaciones por contexto, permisos en el catálogo y pruebas de acceso cruzado. Los nuevos extras (`inference`, `documents`) deben pasar las mismas comprobaciones de importación liviana.
+Cada feature futura añade recursos de alcance siguiendo las mismas reglas: tabla con `scope_id`, repositorio que lo exige, operaciones por contexto, permisos en el catálogo y pruebas de acceso cruzado. Los extras nuevos (`documents`, `protection`) deben pasar las mismas comprobaciones de importación liviana. No se creó un extra `inference`: el adaptador `llama-server` (A09-2) usa la biblioteca estándar y se carga solo al componerlo (A10).
 
 ## 8. A02 — Perfiles, categorías y tipos sensibles (implementado)
 

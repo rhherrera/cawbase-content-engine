@@ -1,0 +1,17 @@
+cawbase-content-engine
+Copyright 2026 Rodrigo Herrera Fernandez
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes a font subset derived from Noto Sans Condensed
+(src/cawbase_content_engine/documents/data/cce-candidate.ttf),
+Copyright 2022 The Noto Project Authors
+(https://github.com/notofonts/latin-greek-cyrillic), licensed under the
+SIL Open Font License, Version 1.1. The license text is shipped next to the
+font (src/cawbase_content_engine/documents/data/OFL.txt) and in the wheel's
+license files. The font is not sold by itself.
+
+Third-party components installed by the package manager or downloaded by the
+operator (Python dependencies, llama.cpp, model weights, CUDA runtime,
+container base images) keep their own licenses and are NOT redistributed in
+the wheel or the sdist. See THIRD_PARTY_NOTICES.md.

@@ -2,6 +2,8 @@
 
 > **Estado: A09-1 IMPLEMENTADA (infraestructura y controlador; validación AWS ejecutable con un comando desde la máquina del operador, §6.3, en `us-east-1` o `us-west-2` según la solicitud (D-A09-10), probada con AWS simulado y con lecturas reales; la automatización por GitHub Actions se retiró el 2026-11-24, D-A09-09), pendiente de la validación en GPU real y de la aceptación del usuario.** Objetivo AWS vigente: **`g6e.xlarge` (NVIDIA L40S) con Qwen3.6-27B Q8_0, todos los pesos en GPU, pendiente de validación real** (D-A09-08); on-premise sigue con Q4_K_M. Probada con simulación en macOS y en Linux local (Docker); **no** probada en hardware con GPU (cuota de instancias G/VT en `us-east-1` en 0 vCPU con la solicitud de aumento abierta, ver [informe §4](a09-1-implementation-report.md#4-validación-pendiente-en-gpu-real)); **no** ejecutada en GitHub Actions. El paquete del motor (`0.7.0`) no cambia: no hay migración, permisos, dependencias ni API nuevas. Alcance y matriz: [especificación de A09-1](features/A09-1-despliegue-de-inferencia-y-operacion.md); decisiones: [A09-decisions](decisions/A09-decisions.md); plan: [A09](a09-plan.md).
 
+> **A10 (`0.8.0rc1`):** el paquete de despliegue de la entrega contiene `deploy/inference/` (sin las pruebas del controlador ni el evaluador de A09-2) y la [guía del operador](operator-guide.md), que reúne instalación, endpoint privado, readiness, permisos, arranque, drenaje, apagado, recuperación y costos residuales a partir de los artefactos. El contrato de este documento no cambia.
+
 Este documento conserva el contrato de despliegue y operación. Todo vive en [`deploy/inference/`](../deploy/inference/), fuera de la wheel y del sdist.
 
 ## 1. Piezas y fronteras

@@ -1,0 +1,54 @@
+# Minimal reference Compose for the standalone HTTP service (A10, D-A10-04): PostgreSQL + the engine.
+# Not a production platform. The operator provides the image (built from the candidate wheel, see Dockerfile),
+# the secrets (files under ./secrets, never committed) and the private inference endpoint. See README.md.
+#
+#   cp compose.env.example .env    # edit: image, inference endpoint and alias
+#   docker compose --env-file .env up -d
+name: cce-reference
+
+services:
+  postgres:
+    image: ${CCE_POSTGRES_IMAGE:-postgres:17-alpine}
+    environment:
+      POSTGRES_USER: cce
+      POSTGRES_DB: cce
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets: [postgres_password]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cce -d cce"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  engine:
+    image: ${CCE_IMAGE:?set CCE_IMAGE to the image built from the candidate wheel}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # The URL (with its password) comes from a secret file; the service migrates BEFORE listening (A01 D-29).
+      CAWBASE_CONTENT_ENGINE_DATABASE_URL_FILE: /run/secrets/engine_database_url
+      CAWBASE_CONTENT_ENGINE_MIGRATE_ON_START: "true"
+      CAWBASE_CONTENT_ENGINE_LOG_FORMAT: json
+      # Inference (A09-2 adapter, A10): explicit private endpoint, served alias and secret. No fallback.
+      CAWBASE_CONTENT_ENGINE_INFERENCE_ADAPTER: llama_server
+      CAWBASE_CONTENT_ENGINE_INFERENCE_LLAMA_URL: ${CCE_INFERENCE_URL:?set CCE_INFERENCE_URL to the private endpoint}
+      CAWBASE_CONTENT_ENGINE_INFERENCE_LLAMA_MODEL_ALIAS: ${CCE_INFERENCE_MODEL_ALIAS:-qwen3.6-27b-q8_0}
+      CAWBASE_CONTENT_ENGINE_INFERENCE_LLAMA_API_KEY_FILE: /run/secrets/inference_api_key
+      CAWBASE_CONTENT_ENGINE_INFERENCE_TIMEOUT_S: ${CCE_INFERENCE_TIMEOUT_S:-180}
+    secrets: [engine_database_url, inference_api_key]
+    ports:
+      - "127.0.0.1:${CCE_HTTP_PORT:-8080}:8080"   # loopback only; put a TLS proxy in front for anything else
+    stop_grace_period: 30s
+
+secrets:
+  postgres_password:
+    file: ${CCE_SECRETS_DIR:-./secrets}/postgres_password
+  engine_database_url:
+    file: ${CCE_SECRETS_DIR:-./secrets}/engine_database_url
+  inference_api_key:
+    file: ${CCE_SECRETS_DIR:-./secrets}/inference_api_key
+
+volumes:
+  pgdata:

@@ -81,7 +81,7 @@ def test_version_level_and_catalog():
     from cawbase_content_engine.constants import RUNTIME_LEVEL, SCHEMA_LEVEL
     from cawbase_content_engine.permissions import ALL_ADMIN_PERMISSIONS, ALL_SCOPE_PERMISSIONS
 
-    assert (__version__, SCHEMA_LEVEL, RUNTIME_LEVEL) == ("0.7.0", 6, 1)
+    assert (__version__, SCHEMA_LEVEL, RUNTIME_LEVEL) == ("0.8.0rc1", 6, 1)
     assert len(ALL_SCOPE_PERMISSIONS) + len(ALL_ADMIN_PERMISSIONS) == 29
     assert {p.value for p in ALL_SCOPE_PERMISSIONS} >= {
         "pdf:protect",
