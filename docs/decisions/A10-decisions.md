@@ -1,6 +1,6 @@
 # A10 — Registro de decisiones
 
-> **Estado: revisión 2 — A10 implementada; candidata `0.8.0rc1` preparada, no aceptada ni publicada.** Decisiones aprobadas por el usuario en el encargo del 2026-12-02 (D-A10-01 a 05); elecciones técnicas E-A10-01 a 08 (no son decisiones de producto) y cuestiones abiertas Q-A10-01 a 07.
+> **Estado: revisión 3 — A10 implementada; candidata `0.8.0rc1` preparada, no aceptada ni publicada.** Decisiones aprobadas por el usuario en el encargo del 2026-12-02 (D-A10-01 a 05) y después de la entrega (D-A10-06); elecciones técnicas E-A10-01 a 08 (no son decisiones de producto) y cuestiones Q-A10-01 a 07 (Q-A10-06 cerrada por D-A10-06).
 >
 > - **Documentos.** Alcance y matriz: [especificación de A10](../features/A10-distribucion-y-despliegue-independiente.md); evidencia: [informe de A10](../a10-implementation-report.md); operación: [guía del operador](../operator-guide.md).
 
@@ -12,6 +12,7 @@ Categorías (no mezclarlas): **decisiones aprobadas** (§2, solo las cambia el u
 |---|---|
 | 1 | Especificación de A10 en `feature/a10-independent-release` desde `main` en `2c531fd` (merge del PR #15, que incluye la corrección de `score` `dc7842e`; `git fetch origin` sin cambios posteriores). D-A10-01 a 05 registran lo que el usuario fijó en el encargo. |
 | 2 | Implementación en la misma sesión: §3 (E-A10-01 a 08) y §4 (Q-A10-01 a 07). |
+| 3 | D-A10-06 (decisión del usuario sobre el hallazgo de Q-A10-06): el historial publicado se deja como está. Solo documentación; la candidata `0.8.0rc1` (construida desde `ada41ca`) no cambia. |
 
 ## 1. Base
 
@@ -28,6 +29,7 @@ Categorías (no mezclarlas): **decisiones aprobadas** (§2, solo las cambia el u
 | D-A10-03 | **Canal de B01:** wheel por un canal **privado** de artefactos, fijado por versión y SHA-256. A10 deja el wheel instalable por archivo y documenta cómo verificar el hash. El proveedor del canal y la publicación se resuelven después; B01 consume el artefacto aceptado. |
 | D-A10-04 | **Modo HTTP opcional** existente entregado como **referencia**, con imagen y Compose mínimo. Para AWS se reutiliza CloudFormation y para on-premise el instalador existente. Protección y restauración se exponen por **Python** según el contrato acordado. La cola, los workers y las entidades de CAWbase quedan para B01. |
 | D-A10-05 | **Despliegue de inferencia de referencia:** AWS con Qwen3.6-27B Q8_0 íntegro en GPU sobre L40S, `g6e.xlarge` como referencia inicial y `g6e.2xlarge` como alternativa ante falta de capacidad confirmada, con limpieza previa y cuota, tiempo y presupuesto suficientes (aplica D-A09-08 y D-A09-11); si solo se valida un tamaño, se identifica ese tamaño como el validado. On-premise con Q4_K_M, operable sin AWS. La campaña corre desde la Mac del operador con su perfil AWS; ni el perfil ni datos de cuenta o red se graban en el repositorio. |
+| D-A10-06 | **Historial publicado sin reescribir** (decisión del usuario del 2026-12-02, tras la entrega, sobre el hallazgo de Q-A10-06). El id de VPC, el de subred y el nombre del perfil AWS local que quedaron en commits ya publicados se conservan: no se reescribe el historial ni se fuerzan pushes. La regla sigue vigente para lo nuevo: ni el perfil ni datos de cuenta o red entran en el árbol, en commits nuevos ni en los artefactos (D-A10-05, E-A10-07). |
 
 ## 3. Elecciones técnicas derivadas
 
@@ -51,5 +53,5 @@ Categorías (no mezclarlas): **decisiones aprobadas** (§2, solo las cambia el u
 | Q-A10-03 | **Proveedor del canal privado de artefactos de B01** (D-A10-03). | abierta (usuario) |
 | Q-A10-04 | **Publicación pública** y nombre en PyPI (no verificado). | abierta (usuario) |
 | Q-A10-05 | **Registro de imágenes**: la imagen de referencia se construye localmente; ninguna publicación autorizada. | abierta (usuario) |
-| Q-A10-06 | **Datos privados en el historial publicado.** La auditoría encontró en `main` un id de VPC y uno de subred de la cuenta del usuario (commit `503c97c`, ya retirados del árbol) y el nombre del perfil AWS local en cuatro commits de documentación (2026-11-20/24). No son credenciales; los artefactos de la entrega no los contienen. Reescribir el historial requiere la decisión del usuario; no se hizo. | abierta (usuario) |
+| Q-A10-06 | **Datos privados en el historial publicado.** La auditoría encontró en `main` un id de VPC y uno de subred de la cuenta del usuario (commit `503c97c`, ya retirados del árbol) y el nombre del perfil AWS local en cuatro commits de documentación (2026-11-20/24). No son credenciales; los artefactos de la entrega no los contienen. Reescribir el historial requiere la decisión del usuario; no se hizo. | **cerrada** por D-A10-06 (historial sin reescribir) |
 | Q-A10-07 | **CLI `worker`** no compone `ProtectionSetup`: los trabajos de protección DOCX/PDF necesitan un host Python (p. ej. `examples/worker_host.py`). Documentado; cambiar el CLI queda fuera de A10. | registrada |

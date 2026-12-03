@@ -90,7 +90,7 @@ Patrones (E-A10-07): claves `cce1`, bloques de clave privada, credenciales AWS (
 |---|---|
 | Árbol versionado (1445 archivos) | sin credenciales; 5 ARN y 11 ids de recursos, **todos ficticios** (cuenta `123456789012` y patrones de ejemplo) en pruebas y ejemplos; sin perfil local ni correo |
 | Artefactos de la candidata | wheel: nada; sdist y paquete de despliegue: solo ids de recursos **ficticios** (patrón `0123…`) de ejemplos, pruebas y documentación; ninguna credencial, perfil local ni correo; `audit_artifacts.py`: 0 hallazgos |
-| Historial (líneas añadidas, todas las ramas locales y remotas) | 3 cadenas con forma de `AKIA`/`ASIA` en `deploy/inference/controller/tests/test_aws_validation.py` (`9a28cab`): constantes sintéticas de una prueba de selección de identidad (`PROFILE_KEY`, `ENV_KEY`, `OTHER_KEY`); 19 ARN, todos ficticios. **Hallazgo Q-A10-06:** un id de VPC y uno de subred reales de la cuenta del usuario, en `503c97c` (en `main`, 2026-11-24; ya retirados del árbol) y en `46b74d7` (rama local `validation/a09-1-g6e-q8-001`, sin rama remota); el nombre del perfil AWS local en cuatro commits de documentación en `main` (`889e2fe`, `de3e8e2`, `8c6828b`, `09c9429`). No son credenciales. El historial **no** se reescribió: decidirlo es del usuario |
+| Historial (líneas añadidas, todas las ramas locales y remotas) | 3 cadenas con forma de `AKIA`/`ASIA` en `deploy/inference/controller/tests/test_aws_validation.py` (`9a28cab`): constantes sintéticas de una prueba de selección de identidad (`PROFILE_KEY`, `ENV_KEY`, `OTHER_KEY`); 19 ARN, todos ficticios. **Hallazgo Q-A10-06:** un id de VPC y uno de subred reales de la cuenta del usuario, en `503c97c` (en `main`, 2026-11-24; ya retirados del árbol) y en `46b74d7` (rama local `validation/a09-1-g6e-q8-001`, sin rama remota); el nombre del perfil AWS local en cuatro commits de documentación en `main` (`889e2fe`, `de3e8e2`, `8c6828b`, `09c9429`). No son credenciales. El historial **no** se reescribió; el usuario decidió dejarlo como está (D-A10-06) |
 
 ## 7. Pendientes de aceptación
 
@@ -99,8 +99,7 @@ Patrones (E-A10-07): claves `cce1`, bloques de clave privada, credenciales AWS (
 1. Revisión de esta evidencia por el usuario y acta (AC-A10-23).
 2. Q-A10-01: habilitar el informe privado de vulnerabilidades de GitHub (hoy deshabilitado) o definir otro canal privado.
 3. Q-A10-03/04/05: canal privado de B01, publicación y registro de imágenes (requieren autorización aparte).
-4. Q-A10-06: decidir sobre los datos de red y el nombre del perfil en el historial publicado.
-5. GitHub Actions sobre la rama o el merge (no ejecutado).
+4. GitHub Actions sobre la rama o el merge (no ejecutado).
 
 **A09 (bloquean la aceptación de A10; [plan de A09](a09-plan.md#criterios-de-cierre-de-a09-registrados-en-a10-2026-12-02)):**
 
@@ -121,7 +120,7 @@ Un merge, el smoke simulado de este informe o el 43/50 histórico de Q4_K_M no a
 | AC-A10-05 | cumple | M, A: `LICENSE`, `NOTICE`, SPDX y archivos de licencia (§3, §5) |
 | AC-A10-06 | cumple | A, D: inventario por perfil y [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) (§5) |
 | AC-A10-07 | cumple | R, A: Qwen y llama.cpp en la revisión y el commit fijados; pesos y benchmark fuera (§5, §6) |
-| AC-A10-08 | cumple, con hallazgo | A: árbol y artefactos limpios; historial con datos de red y perfil local (Q-A10-06), sin reescribir (§6) |
+| AC-A10-08 | cumple, con hallazgo | A: árbol y artefactos limpios; historial con datos de red y perfil local (Q-A10-06), sin reescribir por decisión del usuario (D-A10-06, §6) |
 | AC-A10-09 | cumple, con pendiente | D, R: `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`; canal privado de GitHub deshabilitado (Q-A10-01) |
 | AC-A10-10 | cumple | D, M: README, guías y ejemplos para la candidata; sin wheels `0.1.0` ni extra `inference` en los comandos; estados alineados |
 | AC-A10-11 | cumple (simulado) | M, LX, S: recorrido desde la wheel instalada fuera del árbol, SQLite y PostgreSQL (`-m dist` en macOS y Linux), y desde la fuente con PostgreSQL 15–18 |
