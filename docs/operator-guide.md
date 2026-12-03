@@ -137,9 +137,14 @@ Respaldo si el controlador muere: guardia de la instancia (120 min sin actividad
 La campaña corre desde la máquina del operador con su propia identidad AWS
 (`deploy/inference/bin/a09-aws-validation check | plan | setup [--apply] | run | cleanup`, [validación AWS](a09-1-aws-validation-automation.md)).
 La solicitud (cuenta, red, presupuesto) y la evidencia viven **fuera** del checkout y de los artefactos. Antes de
-gastar: releé la cuota G/VT de la región elegida (la última lectura de Oregon dio 4 vCPU, con el aumento a 8 en
-`CASE_OPENED`; `g6e.2xlarge` necesita 8), desplegá el stack base de la región con autorización (`setup --apply`) y
-ejecutá `run` solo con autorización expresa del gasto.
+gastar: releé la cuota G/VT de la región elegida (`g6e.2xlarge` necesita 8 vCPU), desplegá el stack base de la región
+con autorización (`setup --apply`) y ejecutá `run` solo con autorización expresa del gasto.
+
+Estado al 2026-12-03: en Oregon la cuota es de 8 vCPU y el stack base está desplegado; la única corrida con ambos
+tamaños (`us-west-2c`) falló por falta de capacidad, sin lanzar GPU. **Limitación conocida del validador:** puede
+informar `CLEANUP FAILED` mientras el stack de la corrida sigue en `DELETE_IN_PROGRESS`. En ese caso no des la limpieza
+por fallida ni por hecha: confirmá `DELETE_COMPLETE`, que no queden instancias ni volúmenes de la corrida y que su
+clave en SSM se haya borrado. La corrección es trabajo aparte de A09-1.
 
 ## 6. Inferencia on-premise (sin AWS)
 

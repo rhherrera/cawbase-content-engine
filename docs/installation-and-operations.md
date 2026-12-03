@@ -393,4 +393,3 @@ El builder exporta el commit con `git archive` (nunca usa el árbol de trabajo),
 ### 20.4 Servicio HTTP con `llama-server`, imagen y Compose
 
 Variables en §19. Imagen desde la wheel verificada y Compose mínimo con PostgreSQL y secretos por archivo: [`deploy/service/README.md`](../deploy/service/README.md). Prueba local: `bash scripts/compose_smoke.sh WHEEL OUT_DIR` (endpoint simulado).
-

@@ -73,7 +73,7 @@ Niveles: **M** macOS 27 (arm64) local · **LX** Linux en Docker (no es GitHub Ac
 | A | `scripts/license_inventory.py` sobre la wheel candidata (7 perfiles) | `ada41ca` | 30 distribuciones, ninguna sin licencia declarada (§5) |
 | R | API de Hugging Face y de GitHub (lecturas públicas) | — | licencias de Qwen y llama.cpp en la revisión y el commit fijados (§5) |
 | — | GitHub Actions | — | **no ejecutado** |
-| G | GPU, pesos reales, AWS, on-premise real | — | **no ejecutado**: pendiente de A09 (§7) |
+| G | GPU, pesos reales, AWS, on-premise real | — | **no ejecutado** en A10; ninguna GPU lanzada en la campaña de A09-1 hasta el 2026-12-03 (estado en §7) |
 
 ## 5. Licencias
 
@@ -103,9 +103,18 @@ Patrones (E-A10-07): claves `cce1`, bloques de clave privada, credenciales AWS (
 
 **A09 (bloquean la aceptación de A10; [plan de A09](a09-plan.md#criterios-de-cierre-de-a09-registrados-en-a10-2026-12-02)):**
 
-1. A09-1: campaña real (aprovisionamiento y limpieza verificados por separado, offload completo, arranque y carga, readiness, latencia, RAM/VRAM, concurrencia, saturación, drenaje y apagado) con Q8_0 en L40S; `g6e.xlarge` o, ante falta de capacidad confirmada, `g6e.2xlarge` (se nombra el tamaño validado). Releer la cuota G/VT de Oregon (última lectura 4 vCPU, aumento a 8 en `CASE_OPENED`) y desplegar su stack base con autorización.
-2. A09-2: aprobación de P-A09-08 a 13; corpus inglés con gold; largos por idioma; DOCX reales; PDF del benchmark dentro de A05/A08; cobertura ES/EN; criterios no automatizados; calibración, configuración congelada y tres repeticiones con Q8_0 real en una ventana de GPU planificada.
-3. Q-A10-02 (S10b): decidir si la protección DOCX/PDF acepta análisis con procedencia `model`.
+1. A09-1: campaña real (aprovisionamiento y limpieza verificados por separado, offload completo, arranque y carga, readiness, latencia, RAM/VRAM, concurrencia, saturación, drenaje y apagado) con Q8_0 en L40S; `g6e.xlarge` o, ante falta de capacidad confirmada, `g6e.2xlarge` (se nombra el tamaño validado). Requiere una corrida con capacidad disponible; los requisitos previos de Oregon ya están cumplidos (estado abajo).
+2. A09-1: corrección separada del defecto del validador que informa `CLEANUP FAILED` mientras CloudFormation sigue en `DELETE_IN_PROGRESS` (estado abajo).
+3. A09-2: aprobación de P-A09-08 a 13; corpus inglés con gold; largos por idioma; DOCX reales; PDF del benchmark dentro de A05/A08; cobertura ES/EN; criterios no automatizados; calibración, configuración congelada y tres repeticiones con Q8_0 real en una ventana de GPU planificada.
+4. Q-A10-02 (S10b), abierta para A09-2: decidir si la protección DOCX/PDF acepta análisis con procedencia `model`.
+
+**Estado de AWS para A09-1 (Oregon, `us-west-2`; hechos verificados por el usuario en su cuenta, informados el 2026-12-03; A10 no ejecutó cambios en AWS):**
+
+- Cuota G/VT: **8 vCPU** (alcanza para `g6e.2xlarge`).
+- Stack base `cce-a09-validation-base` **desplegado**; volvió a `g6e.xlarge` en `UPDATE_COMPLETE`.
+- Corrida `a09-1-g6e-q8-usw2-003` en `us-west-2c`: **falló por falta de capacidad** de EC2 para `g6e.xlarge` y para `g6e.2xlarge`. No se lanzó ninguna GPU; Qwen3.6-27B Q8_0 **sigue sin validación real**.
+- Limpieza: el validador informó `CLEANUP FAILED` mientras el stack de la corrida seguía en `DELETE_IN_PROGRESS`. Después se verificó `DELETE_COMPLETE`, que no quedaron instancias ni volúmenes de la corrida y que su clave en SSM se borró. El defecto del validador queda para una corrección separada de A09-1.
+- Los identificadores reales de cuenta y red siguen fuera de Git y de los artefactos.
 
 Un merge, el smoke simulado de este informe o el 43/50 histórico de Q4_K_M no acreditan Q8_0.
 
@@ -143,6 +152,7 @@ Un merge, el smoke simulado de este informe o el 43/50 histórico de Q4_K_M no a
 - La reproducibilidad byte a byte de los tres artefactos se verificó en una sola máquina; entre máquinas o versiones de uv no se comprobó.
 - La imagen de referencia depende de la etiqueta `python:3.13-slim-bookworm`; el digest usado en el smoke se registra en §4, no se fija en el Dockerfile.
 - El CLI `worker` no compone protección (Q-A10-07).
+- El paquete de despliegue de la candidata lleva la guía del operador de `ada41ca`. Las correcciones documentales posteriores (estado de AWS de §7 y nota sobre la limpieza del validador) están solo en el repositorio; no se reconstruyeron los artefactos.
 - La prueba de A09-1 que vigila identificadores reales necesita `git ls-files`: falla en las instantáneas de Docker sin `.git` (matriz Linux y piso de SQLite). Corregirla cambiaría el sdist y llevaría a `0.8.0rc2`; queda registrada.
 - La matriz Linux corrió sobre `d053c3a`; `543aa35` y `ada41ca` solo cambian la guía de `deploy/service/`, el patrón del sdist y el builder (sin código del paquete), y la candidata se verificó además en macOS (§3, §4).
 - ShellCheck informa advertencias preexistentes (SC2164) en `scripts/linux_inner.sh` y `scripts/sqlite_floor_inner.sh`, no modificados en A10; los scripts de `deploy/` y `scripts/compose_smoke.sh` están limpios.
