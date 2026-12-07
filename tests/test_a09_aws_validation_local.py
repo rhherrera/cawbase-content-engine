@@ -301,5 +301,6 @@ def test_the_example_request_is_fictitious():
 def test_the_example_capacity_search_is_fictitious():
     doc = json.loads((ROOT / "deploy" / "inference" / "validation" / "capacity-search.example.json").read_text())
     assert doc["aws"]["account_id"] == "123456789012" and doc["run"]["parity"] is None
+    assert doc["run"]["after_run"] == "delete"  # keeping an instance is the operator's explicit choice
     for entry in doc["on_demand"] + doc["spot"]:
         assert fictitious(entry["vpc_id"]) and fictitious(entry["subnet_id"])

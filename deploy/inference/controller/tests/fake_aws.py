@@ -647,7 +647,8 @@ def cloudformation(op: str, o: dict[str, str]) -> int:
             if same and stack["status"].endswith("_COMPLETE"):
                 print(f"\nNo changes to deploy. Stack {name} is up to date")
                 return 0
-            if os.environ.get("FAKE_AWS_DEPLOY_FAIL") == "1":
+            refused = params.get("SubnetId") == st.get("deploy_fail_subnet")  # only updates to that subnet fail
+            if os.environ.get("FAKE_AWS_DEPLOY_FAIL") == "1" or refused:
                 return fail("ValidationError", "simulated deploy failure", "CreateChangeSet")
             try:
                 stacks[name] = deployed_base(st, name, body, params, stack)

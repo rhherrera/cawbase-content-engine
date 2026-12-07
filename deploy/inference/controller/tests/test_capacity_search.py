@@ -462,6 +462,87 @@ def test_an_unverified_cleanup_stops_the_search_and_the_next_run_resolves_it_fir
     assert ss.live() == [] and ss.base_params()["SubnetId"] == SUBNET
 
 
+# --- the end: the result and the base stacks ----------------------------------------------------------------------------
+
+
+def test_a_validation_with_delete_leaves_nothing_restores_the_base_stack_and_exits_0(ss: SearchSim):
+    code, out = ss.run(config(on_demand=[place(zone_b=True)]))
+    st = ss.saved()
+    assert code == 0 and st["status"] == "validated" and st["exit"] == 0, out
+    assert st["validation_result"]["exit"] == 0 and "restore_pending" not in st
+    assert st["attempts"][0]["cleanup"] == "verified" and not st["attempts"][0]["kept"] and ss.live() == []
+    assert ss.base_params()["SubnetId"] == SUBNET and st["base_initial"] == {}
+    assert "base stack in us-east-1: back at its initial parameters (verified)" in out
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_a_failed_restoration_is_not_success_and_the_same_session_only_restores(ss: SearchSim, passed: bool):
+    ss.cs.patch_state(lambda s: s.update(deploy_fail_subnet=SUBNET))  # pointing away works, coming back does not
+    doc = config(on_demand=[place(zone_b=True)])
+    status, original = ("validated", 0) if passed else ("validation_failed", 1)
+    env = {} if passed else {"FAKE_MEASURE_FAIL": "run:run-reference-8k-1slot-c1"}
+    code, out = ss.run(doc, **env)
+    st = ss.saved()
+    assert code == 6 and st["status"] == "restore_pending" and st["exit"] == 6, out
+    assert st["validation_result"]["status"] == status and st["validation_result"]["exit"] == original
+    pending = st["restore_pending"]["us-east-1"]
+    assert pending["parameters"]["SubnetId"] == SUBNET and "simulated deploy failure" in pending["error"]
+    assert "simulated deploy failure" in out and "no new attempt" in out
+    assert ss.live() == [] and ss.base_params()["SubnetId"] == SUBNET_B
+
+    runs = ss.cs.calls_of("cloudformation", "create-stack")
+    code, out = ss.run(doc)  # still failing: nothing else is done
+    assert code == 6 and ss.saved()["status"] == "restore_pending", out
+    code, out = ss.run(doc, "plan")
+    assert code == 2 and "only restores the base stack" in out
+
+    ss.cs.patch_state(lambda s: s.pop("deploy_fail_subnet"))
+    before = len(ss.cs.writes())
+    code, out = ss.run(doc)
+    st = ss.saved()
+    assert code == original and st["status"] == status and st["exit"] == original, out
+    assert "restore_pending" not in st and st["base_initial"] == {} and ss.base_params()["SubnetId"] == SUBNET
+    assert [w[:2] for w in ss.cs.writes()[before:]] == [["cloudformation", "deploy"]]
+    assert ss.cs.calls_of("cloudformation", "create-stack") == runs == 1 and len(st["attempts"]) == 1
+    code, out = ss.run(doc)
+    assert code == 2 and "use a new session_id" in out
+
+
+def test_a_validator_lost_during_its_cleanup_keeps_its_result_and_nothing_is_launched_again(ss: SearchSim):
+    doc = config(on_demand=[place(zone_b=True)])
+    p = ss.start(doc, FAKE_AWS_DELETE_POLLS="40")
+    ss.wait(lambda: ss.cs.calls_of("cloudformation", "delete-stack") > 0, p)
+    p.kill()
+    p.wait()
+    subprocess.run(["pkill", "-9", "-f", "aws_validation.py run --request " + str(ss.dir)], check=True)
+    run_dir = Path(ss.saved()["attempts"][0]["directory"]) / "run"
+    assert (run_dir / "validation.json").exists() and not (run_dir / "outcome.json").exists()
+    code, out = ss.run(doc)
+    st = ss.saved()
+    assert code == 0 and st["status"] == "validated" and ss.results() == ["validated"], out
+    assert len(created_params(ss.cs)) == 1 and ss.live() == [] and ss.base_params()["SubnetId"] == SUBNET
+
+
+def test_keep_stopped_is_still_a_choice_and_the_base_stack_follows_the_kept_instance(ss: SearchSim):
+    doc = config(on_demand=[place(zone_b=True)])
+    doc["run"]["after_run"] = "keep-stopped"
+    code, out = ss.run(doc)
+    st = ss.saved()
+    assert code == 0 and st["status"] == "validated" and st["attempts"][0]["kept"], out
+    assert ss.cs.host_state() == "stopped" and ss.base_params()["SubnetId"] == SUBNET_B
+    assert "left at the kept instance's subnet and type" in out and "restore_pending" not in st
+
+    request_file = Path(st["attempts"][0]["request"])
+    req = json.loads(request_file.read_text())
+    req["stack"]["after_run"] = "delete"
+    request_file.write_text(json.dumps(req))
+    r = ss.cs.cleanup(request_file, ss.cs.tmp / "manual-cleanup")
+    assert r.returncode == 0, r.stdout + r.stderr
+    code, out = ss.run(doc)
+    assert code == 0 and ss.base_params()["SubnetId"] == SUBNET and ss.saved()["base_initial"] == {}, out
+    assert len(created_params(ss.cs)) == 1 and ss.live() == []
+
+
 # --- Spot -------------------------------------------------------------------------------------------------------------
 
 

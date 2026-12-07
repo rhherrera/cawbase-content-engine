@@ -25,7 +25,8 @@ Ctrl-C (also SIGTERM and SIGHUP): no new launch; an active attempt is cancelled 
 
 Exit status of `run`: 0 validated; 1 the validation failed, or an unexpected error stopped the search; 2 refused
 (configuration, identity, network, base stack, finished session); 3 another process holds the session or a base stack;
-4 the session budget does not cover another attempt; 5 a cleanup is NOT verified; 130 interrupted (cleanup verified).
+4 the session budget does not cover another attempt; 5 a cleanup is NOT verified; 6 the validation has its result but a
+base stack is NOT restored (the same session only restores it, then exits 0 or 1); 130 interrupted (cleanup verified).
 `check` and `plan`: 0, or 2 when something must be fixed first.
 
 Overrides (tests only): CCE_SEARCH_INTERVAL_S and those of aws_validation.py.
@@ -56,6 +57,7 @@ SECTIONS = {"on-demand": "on_demand", "spot": "spot"}
 # refusals that another combination or another moment can solve (aws_validation.Refused.code; `budget` is this one's)
 INELIGIBLE = ("quota", "not_offered", "spot_role", "transient", "budget")
 FINISHED = ("validated", "validation_failed")  # the session has its result: a new search is a new session_id
+RESTORE_PENDING = 6  # exit: there is a validation result, but a base stack is not back at its initial parameters
 CLEANUP_HOURS = 1.0  # associated resources: allowance for the creation and the bounded deletion around the run
 HOURS_PER_MONTH = 730
 
@@ -652,16 +654,23 @@ class Session:
         att |= {"ended_at": av.iso(av.now()), "cleanup": "verified"}
         self.state["interval_from"] = av.now()
 
+    def read_validation(self, att: dict[str, Any]) -> dict[str, Any]:
+        """The validator's final record or, if it was lost during its cleanup, what it saved before starting it."""
+        return self.read(att, "outcome.json") or self.read(att, "validation.json")
+
     def validation_result(self, att: dict[str, Any], out: dict[str, Any]) -> End | None:
-        """The end of the search when the validation ran to a result (a Spot interruption is not one)."""
+        """The end of the search when the validation ran to a result (a Spot interruption is not one). It goes into
+        the state, which the caller saves together with the end of the attempt: from then on nothing is launched."""
         if out.get("gpu_validation_exit") in (None, 2, 130) or (out.get("interruption") or {}).get("verified"):
             return None
         passed = out.get("validation") == "validated"
         where = f"{(out.get('launch') or {}).get('instance_id')} ({Combo(**att['combination'])})"
         att["result"] = "validated" if passed else "validation failed"
-        self.save()
         reason = f"{out.get('validation')} on {where}; cleanup verified"
-        return End("validated" if passed else "validation_failed", 0 if passed else 1, reason)
+        end = End("validated" if passed else "validation_failed", 0 if passed else 1, reason)
+        record = {"status": end.status, "exit": end.code, "reason": reason, "attempt": att["id"]}
+        self.state["validation_result"] = record
+        return end
 
     def conclude(self, att: dict[str, Any], rc: int) -> None:
         """What the attempt means for the search. Returns only when the search may go on."""
@@ -729,9 +738,9 @@ class Session:
         # the record may no longer say whether there was an instance: charged as if there had been one
         unclaimed = str(rec.get("ownership", "")).startswith("not_claimed")
         self.settle(att, "recovered: cleanup verified", instance=not unclaimed, cap=True, kept=bool(rec.get("kept")))
+        end = self.validation_result(att, self.read_validation(att))
         self.save()
         self.say(f"attempt {att['id']} verified clean; charged at most {att['charged_usd']:.2f} USD")
-        end = self.validation_result(att, self.read(att, "outcome.json"))
         if end:  # its validation had finished: only its cleanup was missing
             raise end
 
@@ -771,15 +780,19 @@ class Session:
                     out.append(att)
         return out
 
-    def restore_base_stacks(self) -> None:
+    def restore_base_stacks(self) -> list[str]:
         """At the end: each base stack back at the parameters the session found, unless something still depends on
-        the current ones (an unverified attempt, or a kept instance: its stack is deleted or reused through them)."""
+        the current ones (an unverified attempt, or a kept instance: its stack is deleted or reused through them).
+        Returns the regions that should be back and are NOT; why, in state.json `restore_pending`."""
+        failed: dict[str, dict[str, Any]] = {}
         for region, params in list(self.state["base_initial"].items()):
             mine = [a for a in self.state["attempts"] if a["combination"]["region"] == region]
             if any(a["status"] != "resolved" for a in mine):
                 self.say(f"base stack in {region}: not restored while an attempt is unverified")
                 continue
             try:
+                aws, itype = self.aws(region), params["InstanceType"]
+                av.verify_identity(aws, sys.executable, self.cfg["aws"]["account_id"])  # before any write
                 if any(a in mine for a in self.kept_stacks()):
                     self.say(f"base stack in {region}: left at the kept instance's subnet and type (found: {params})")
                     continue
@@ -787,7 +800,6 @@ class Session:
                     "aws": {"account_id": self.cfg["aws"]["account_id"], "base_stack": self.base_stacks[region]},
                     "network": {"vpc_id": params["VpcId"], "subnet_id": params["SubnetId"]},
                 }
-                aws, itype = self.aws(region), params["InstanceType"]
                 state = av.base_stack_state(aws, req, instance_type=itype)
                 if not state["ready"]:
                     self.say(f"base stack in {region}: restoring {params}")
@@ -795,12 +807,54 @@ class Session:
                     state = av.base_stack_state(aws, req, instance_type=itype)
                 if not state["ready"]:
                     raise av.Refused(av.base_not_ready(state))
-            except (av.Refused, av.AwsError, subprocess.TimeoutExpired) as exc:
-                self.say(f"WARNING: base stack in {region} NOT restored to {params}: {exc}; run the session again")
+            except Exception as exc:  # noqa: BLE001 - whatever it is, the restoration stays pending and recorded
+                failed[region] = {"base_stack": self.base_stacks[region], "parameters": params, "error": str(exc)[:600]}
+                self.say(f"base stack in {region} NOT restored to {params}: {exc}")
                 continue
             del self.state["base_initial"][region]
             self.save()
             self.say(f"base stack in {region}: back at its initial parameters (verified)")
+        self.state.pop("restore_pending", None)
+        if failed:
+            self.state["restore_pending"] = failed
+        self.save()
+        return list(failed)
+
+    def finish(self, end: End) -> int:
+        """Records how the search ended and restores the base stacks. A validation result is final (its status and its
+        exit) only once they are restored; until then the session is `restore_pending` and only restores."""
+        result = self.state.get("validation_result")
+        pending = bool(result) and bool(self.state["base_initial"])  # saved first: this process may be lost restoring
+        self.state |= {
+            "status": "restore_pending" if pending else end.status,
+            "reason": end.reason,
+            "exit": RESTORE_PENDING if pending else end.code,
+            "ended_at": av.iso(av.now()),
+        }
+        self.state["next_attempt_at"] = None
+        self.save()
+        failed = self.restore_base_stacks()
+        status, code, reason = end.status, end.code, end.reason
+        if failed:
+            where = ", ".join(failed)
+            reason += f"; base stack NOT restored in {where}: run this session again"
+            if result:
+                status, code = "restore_pending", RESTORE_PENDING
+                reason += f" (it only restores, then exits {end.code}; no new attempt)"
+        self.state |= {"status": status, "reason": reason, "exit": code}
+        self.save()
+        self.say(f"SEARCH ENDED: {status} (exit {code}): {reason}")
+        for att in self.state["attempts"]:
+            combo = Combo(**att["combination"])
+            cost = att.get("charged_usd", att["reserve_usd"])
+            self.say(f"  {att['seq']}. {combo}: {att.get('result', att['status'])}; at most {cost:.2f} USD")
+        residual = (
+            " (the volumes of the kept instance are apart)"
+            if any(a.get("kept") for a in self.state["attempts"])
+            else ""
+        )
+        self.say(f"  counted: {self.spent():.2f} USD, left: {self.remaining():.2f} USD{residual}; evidence: {self.dir}")
+        return code
 
     # --- the search ---
 
@@ -856,10 +910,16 @@ class Session:
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(sig, self.on_signal)
         self.load()
-        if self.state["status"] in FINISHED:
-            self.restore_base_stacks()
-            self.say(f"session {self.id} already has its result ({self.state['reason']}): use a new session_id")
-            return 2
+        result = self.state.get("validation_result")
+        if result:  # never another attempt: at most the restoration that is still pending
+            if self.state["status"] in FINISHED and not self.state["base_initial"]:
+                self.say(f"session {self.id} already has its result ({result['reason']}): use a new session_id")
+                return 2
+            self.say(
+                f"session {self.id} already has its validation result ({result['reason']}): no new attempt, only the "
+                "base stack restoration"
+            )
+            return self.finish(End(result["status"], result["exit"], result["reason"]))
         av.save(self.dir, "config.json", self.cfg)
         self.save()
         try:
@@ -872,21 +932,9 @@ class Session:
             end = End("interrupted", 130, str(self.stop)) if interrupted else End("error", 1, f"unexpected: {exc!r}")
         if any(a["status"] in ("running", "cleanup_failed") for a in self.state["attempts"]) and end.code != 5:
             end = End("cleanup_failed", 5, f"{end.reason}; an attempt is not verified: run this session again")
-        self.state |= {"status": end.status, "reason": end.reason, "exit": end.code, "ended_at": av.iso(av.now())}
-        self.save()
-        self.restore_base_stacks()
-        self.say(f"SEARCH ENDED: {end.status} (exit {end.code}): {end.reason}")
-        for att in self.state["attempts"]:
-            combo = Combo(**att["combination"])
-            cost = att.get("charged_usd", att["reserve_usd"])
-            self.say(f"  {att['seq']}. {combo}: {att.get('result', att['status'])}; at most {cost:.2f} USD")
-        residual = (
-            " (the volumes of the kept instance are apart)"
-            if any(a.get("kept") for a in self.state["attempts"])
-            else ""
-        )
-        self.say(f"  counted: {self.spent():.2f} USD, left: {self.remaining():.2f} USD{residual}; evidence: {self.dir}")
-        return end.code
+        elif result := self.state.get("validation_result"):  # also if something failed after it was recorded
+            end = End(result["status"], result["exit"], result["reason"])
+        return self.finish(end)
 
     # --- check and plan: nothing is created and the loop never starts ---
 
@@ -931,8 +979,10 @@ class Session:
         pending = [a["id"] for a in self.state["attempts"] if a["status"] != "resolved"]
         if pending:
             print(f"unresolved attempts, resolved first by `run`: {pending}")
-        if self.state["status"] in FINISHED:
-            print(f"this session already has its result ({self.state['status']}): use a new session_id")
+        if result := self.state.get("validation_result"):
+            regions = sorted(self.state["base_initial"])
+            then = f"`run` only restores the base stack in {regions}" if regions else "use a new session_id"
+            print(f"this session already has its result ({result['status']}): {then}")
             code = 2
         ok = [r for r in rows if r["status"] == "eligible"]
         errors = [r for r in rows if r["status"] == "error"]

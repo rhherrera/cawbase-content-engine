@@ -253,6 +253,20 @@ Rama `fix/a09-1-capacity-retries`, desde `main` en `52af50e`. Contrato: [§1.3, 
 | macOS | ruff, formato y mypy de la raíz y del controlador; `mypy --strict` de `aws_validation.py` y `capacity_search.py` | sin hallazgos |
 | macOS | `build_template.py --check`; ShellCheck de `deploy/inference`; `check` de los dos comandos; `check_doc_links.py` | al día; sin hallazgos; 0 errores; `bad 0` |
 
+### 2.15 Cierre del buscador (encargo del usuario, 2026-12-07)
+
+Sobre `ee94846`, misma rama (E-A09-60). Antes, si la validación pasaba y la restitución del stack base fallaba, el buscador solo advertía y podía salir con 0. Además, si el proceso se perdía durante el borrado, o justo después de registrar el intento, repetir la sesión podía lanzar otra GPU. Contrato: [§12](a09-1-aws-validation-automation.md#12-buscador-de-capacidad). El ejemplo usa ahora `after_run: delete`.
+
+**Evidencia S (AWS simulado, macOS).** Casos nuevos en `test_capacity_search.py`: éxito con borrado, stack base restituido y salida 0; restitución fallida (validación aprobada y no aprobada) con salida 6, repetición sin lanzamientos y, una vez posible, salida original con un único `deploy`; validador cortado durante su limpieza; `keep-stopped` con éxito y restitución posterior al borrar la instancia.
+
+| Ambiente | Comando | Resultado |
+|---|---|---|
+| macOS | `cd deploy/inference/controller && uv run pytest -q -rs tests/test_capacity_search.py` | **42 aprobadas** |
+| macOS | `uv run pytest -q -rs tests/test_aws_validation.py` (el validador cambió) | **144 aprobadas** |
+| macOS | ruff, formato, mypy y `mypy --strict` de los dos scripts de validación; `git diff --check` | sin hallazgos |
+
+No se repitieron la suite completa del controlador ni la de la raíz, salvo `tests/test_a09_aws_validation_local.py`. Nada se lanzó ni se cambió en AWS.
+
 ## 3. Trazabilidad AC-A09-1
 
 | AC | Prueba / evidencia | Nivel | Resultado |
@@ -285,7 +299,7 @@ Rama `fix/a09-1-capacity-retries`, desde `main` en `52af50e`. Contrato: [§1.3, 
 | 26 | `parity.sh` con `--model`, artefacto registrado y 43/50 aparte (revisión y prueba estática) | D | **pendiente** (G) |
 | 27 | §2.10 (reformulado por D-A09-09): `test_aws_validation.py` (corrida completa local, `plan` sin escrituras, reintento sin gasto, reutilización, rechazos del preflight, paridad local, offload); `test_gpu_validation.py` (offload); `tests/test_a09_aws_validation_local.py`; lecturas reales (`setup` plan, `plan`) | S, A | cumplido en S/A; primera corrida real **pendiente** (G) |
 | 28 | §2.10: identidad única CLI/boto3/hijos y cuenta verificada antes de escribir (cuenta equivocada, CLI ≠ boto3, sin credenciales, perfil ambiguo), sin GitHub ni OIDC, stack base sin confianza federada y revocación del rol de CI en simulación, limpieza solo de lo propio, parada creada con la instancia, fallo de validación ≠ fallo de limpieza (`test_aws_validation.py`); IaC y árbol sin datos reales (`test_a09_aws_validation_local.py`); plan real del stack base | S, A | cumplido en S/A; revocación real aplicada y verificada (§2.11); semántica IAM real **pendiente** (G) |
-| 29 | §2.14: `test_capacity_search.py`, `test_aws_validation.py` (Spot, rechazos y limpieza), `tests/test_a09_aws_validation_local.py` (sin Spot persistente, ejemplo ficticio) | S | cumplido en S; búsqueda real **pendiente** (G) |
+| 29 | §2.14 y §2.15: `test_capacity_search.py`, `test_aws_validation.py` (Spot, rechazos y limpieza), `tests/test_a09_aws_validation_local.py` (sin Spot persistente, ejemplo ficticio) | S | cumplido en S; búsqueda real **pendiente** (G) |
 
 ## 4. Validación pendiente en GPU real
 

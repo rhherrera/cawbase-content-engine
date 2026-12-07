@@ -374,7 +374,7 @@ Ejemplo completo, con datos **ficticios** ([`capacity-search.example.json`](../d
     }
   ],
   "run": {
-    "after_run": "keep-stopped",
+    "after_run": "delete",
     "ami": "resolve-latest",
     "limits": {
       "max_runtime_minutes": 240,
@@ -397,7 +397,7 @@ Ejemplo completo, con datos **ficticios** ([`capacity-search.example.json`](../d
 | `search.modes` | qué tipos de compra se prueban y en qué orden: `["on-demand"]`, `["spot"]`, o ambos en cualquier orden |
 | `search.interval_minutes` | 1–1440; se cuenta desde que terminó el intento anterior **y su limpieza** |
 | `on_demand`, `spot` | listas ordenadas e independientes; cada entrada da región, AZ, VPC, subred, `assign_public_ip` e `instance_types` (`g6e.xlarge`, `g6e.2xlarge`, en el orden deseado) |
-| `run` | lo común a todos los intentos: `after_run` (Spot usa siempre `delete`), `limits`, y opcionales `ami` (`resolve-latest`, o un objeto región → `ami-…`), `validation` y `parity`, con las reglas de §3 |
+| `run` | lo común a todos los intentos: `after_run` (`delete`, el del ejemplo, borra los recursos del intento al terminar; `keep-stopped`, elegido a propósito, conserva la instancia detenida; Spot usa siempre `delete`), `limits`, y opcionales `ami` (`resolve-latest`, o un objeto región → `ami-…`), `validation` y `parity`, con las reglas de §3 |
 
 El orden es el de la configuración. `plan` muestra el precio Spot actual para orientarlo; no se consultan puntajes de capacidad. Solo la respuesta de EC2 al lanzamiento confirma la capacidad.
 
@@ -414,12 +414,14 @@ El orden es el de la configuración. `plan` muestra el precio Spot actual para o
 |---|---|
 | Rechazo de EC2 por capacidad, precio Spot, cuota o límite de llamadas, confirmado por los eventos del stack; respuesta transitoria explícita de AWS antes de crear nada | con la limpieza verificada, intervalo y combinación siguiente; después de la última, la primera |
 | Lanzamiento aceptado | `CAPACITY FOUND`: la búsqueda se suspende y corre la validación |
-| Validación terminada, aprobada o no | fin con ese resultado, tras verificar la limpieza |
+| Validación terminada, aprobada o no | fin con ese resultado, tras verificar la limpieza y restituir los stacks base; si la restitución falla, salida 6 |
 | Interrupción Spot confirmada y limpia | intento `incomplete`; intervalo y combinación siguiente |
 | Otro error (identidad, IAM, plantilla, arranque, validación) | fin con la evidencia |
 | Limpieza sin verificar | fin con salida 5; ningún lanzamiento hasta resolverla |
 
-Al terminar, cada stack base vuelve a los parámetros que tenía al empezar, salvo que quede un intento sin verificar o una instancia conservada, que dependen de los actuales. La plantilla del stack base sí queda en la versión del checkout.
+Al terminar, cada stack base vuelve a los parámetros que tenía al empezar, salvo que quede un intento sin verificar o una instancia conservada, que dependen de los actuales. La plantilla del stack base sí queda en la versión del checkout. Antes de escribir en un stack base se vuelve a verificar la identidad.
+
+La salida 0 exige las tres cosas: validación aprobada, limpieza del intento verificada y stacks base restituidos (los que corresponda según el párrafo anterior). Si la restitución falla, la sesión queda `restore_pending` y sale con 6: `state.json` guarda el resultado de la validación (`validation_result`) y, por región, el stack, los parámetros a restituir y el error (`restore_pending`). Una búsqueda que termina por otro motivo (presupuesto, interrupción, error) conserva su código de salida y también registra `restore_pending`.
 
 Salida ilustrativa, con datos ficticios (las líneas con `|` son del validador):
 
@@ -456,9 +458,25 @@ El estado vive en `${XDG_STATE_HOME:-~/.local/state}/cce-inference/a09-capacity/
 
 Para recuperar una sesión interrumpida, se repite el mismo `run`: primero resuelve lo pendiente (lee el resultado si el validador terminó solo, o ejecuta `cleanup`), conserva el gasto contado y sigue desde la próxima combinación. También se puede limpiar a mano con `a09-aws-validation cleanup --request <requests/id.json>`.
 
+Si la validación ya había terminado, el mismo `run` **no lanza ni valida nada**: resuelve la limpieza si falta, reintenta solo la restitución pendiente y, una vez verificada, sale con el resultado original (0 aprobada, 1 no aprobada). El validador guarda su resultado en `attempts/<id>/run/validation.json` antes de limpiar, así que también se conserva si el proceso se corta durante el borrado. Una sesión ya cerrada sale con 2.
+
+**Guardar el log y la evidencia en `~/pruebas_aws`.** Todo lo de la sesión se escribe bajo `XDG_STATE_HOME`; no hace falta redirigir la consola:
+
+```bash
+XDG_STATE_HOME="$HOME/pruebas_aws" caffeinate -i deploy/inference/bin/a09-capacity-search run --config ~/.config/cce-inference/a09-capacity/q8-search-01.json --profile mi-perfil
+```
+
+| Qué | Dónde, con `session_id` `q8-search-01` |
+|---|---|
+| Log de la sesión | `~/pruebas_aws/cce-inference/a09-capacity/q8-search-01/session.log` |
+| Estado y resultado | `…/q8-search-01/state.json` |
+| Evidencia de cada intento | `…/q8-search-01/attempts/<id>/` (`run/`, `run.log` y, si hubo, `setup/` y `cleanup-<UTC>/`) |
+
+Para recuperar la sesión, repetir ese comando con **el mismo `XDG_STATE_HOME` y el mismo `session_id`**: con otra ruta, el buscador no ve el estado y empezaría una sesión nueva, que podría lanzar otra GPU. Los bloqueos locales (§12.6) también viven bajo `XDG_STATE_HOME`: mientras la sesión exista, usar la misma variable en `a09-capacity-search plan` y en cualquier `a09-aws-validation` ejecutado a mano.
+
 Si un intento falló después de arrancar y `after_run` es `keep-stopped`, la instancia queda detenida para el diagnóstico y bloquea una búsqueda nueva de la misma sesión; el mensaje indica cómo borrarla.
 
-**Salidas de `run`**: 0 validada; 1 la validación falló o un error inesperado detuvo la búsqueda; 2 rechazada (configuración, identidad, red, stack base, sesión terminada); 3 otro proceso tiene la sesión o un stack base; 4 presupuesto agotado; 5 limpieza sin verificar; 130 interrumpida, con la limpieza verificada. `check` y `plan`: 0, o 2 si hay algo que corregir.
+**Salidas de `run`**: 0 validada; 1 la validación falló o un error inesperado detuvo la búsqueda; 2 rechazada (configuración, identidad, red, stack base, sesión terminada); 3 otro proceso tiene la sesión o un stack base; 4 presupuesto agotado; 5 limpieza sin verificar; 6 hay resultado de validación pero un stack base sin restituir (repetir `run`: solo restituye); 130 interrumpida, con la limpieza verificada. `check` y `plan`: 0, o 2 si hay algo que corregir.
 
 ### 12.6 Límites
 

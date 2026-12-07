@@ -2475,6 +2475,10 @@ class Run:
                     why = interruption["request_status"] or interruption["state_reason"]
                     outcome["validation"] = f"incomplete: Spot interruption ({why})"
             save(self.ev, "provision.json", self.record)
+            if "gpu_validation_exit" in outcome:  # durable before the cleanup, which can take long and be cut off
+                keys = ("gpu_validation_exit", "validation", "interruption")
+                done = {k: outcome.get(k) for k in keys} | {"launch": self.record.get("launch")}
+                save(self.ev, "validation.json", done)
             if code != 3:
                 cleaned = Cleanup(self.req, self.ev, aws=self.aws).main(name="cleanup-run.json")
                 outcome["cleanup_in_run"] = "verified" if cleaned == 0 else "FAILED"

@@ -10,7 +10,8 @@ ya construidos de `0.8.0rc1`.
 
 ### Añadido
 - `deploy/inference/bin/a09-capacity-search`: busca capacidad On-Demand y Spot en las zonas autorizadas y ejecuta la
-  validación de A09-1 cuando EC2 acepta un lanzamiento. Probado con AWS simulado.
+  validación de A09-1 cuando EC2 acepta un lanzamiento. Sale con 0 solo si además los stacks base quedaron
+  restituidos. Probado con AWS simulado.
 - `PurchaseOption` y `SpotMaxPrice` en la plantilla del host (por defecto, `on-demand`).
 
 ### Corregido

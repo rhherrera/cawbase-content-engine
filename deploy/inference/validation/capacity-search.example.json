@@ -51,7 +51,7 @@
     }
   ],
   "run": {
-    "after_run": "keep-stopped",
+    "after_run": "delete",
     "ami": "resolve-latest",
     "limits": {
       "max_runtime_minutes": 240,
