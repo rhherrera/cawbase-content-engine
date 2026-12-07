@@ -13,7 +13,10 @@
   },
   "aws": {
     "account_id": "123456789012",
-    "base_stack": "cce-a09-validation-base"
+    "base_stack": {
+      "us-east-1": "cce-a09-validation-base-east",
+      "us-west-2": "cce-a09-validation-base"
+    }
   },
   "search": {
     "modes": ["on-demand", "spot"],

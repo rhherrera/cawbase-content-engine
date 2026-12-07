@@ -242,13 +242,13 @@ Rama `fix/a09-1-capacity-retries`, desde `main` en `52af50e`. Contrato: [§1.3, 
 
 **Evidencia S (AWS simulado, macOS).** `test_capacity_search.py` cubre la secuencia completa con cambios de zona, región y modalidad y vuelta al principio; el intervalo contado después de la limpieza; el presupuesto acumulado, también entre ejecuciones; el éxito y la validación fallida que detienen la búsqueda; modalidad sin cuota y nada elegible; rechazos que continúan y errores que detienen; el bloqueo entre procesos; Ctrl+C en la espera y durante un intento; la recuperación de procesos perdidos y de una limpieza sin verificar; y la interrupción Spot. `test_aws_validation.py` agrega Spot y los tipos de rechazo.
 
-**Evidencia A (AWS real, solo lecturas, 2026-12-07).** `validate-template` aceptó ambas plantillas. Cuota G/VT: Spot 0 en `us-east-1` y `us-west-2`; bajo demanda, 4 y 8 vCPU. `AWSServiceRoleForEC2Spot` no existe. Tarifas de gp3, IPv4 pública y NAT leídas con la Price List API.
+**Evidencia A (AWS real, solo lecturas, 2026-12-07).** `validate-template` aceptó ambas plantillas. Cuota G/VT: Spot 0 en `us-east-1` y `us-west-2`; bajo demanda, 4 y 8 vCPU. `AWSServiceRoleForEC2Spot` no existe. Tarifas de gp3, IPv4 pública y NAT leídas con la Price List API. `a09-capacity-search plan` con las ocho AZ ya usadas en las solicitudes locales: 12 combinaciones elegibles bajo demanda; `g6e.2xlarge` en `us-east-1` y todo Spot, no elegibles por cuota. Todas requieren actualizar antes el stack base (plantilla nueva).
 
 **No verificado / pendiente.** Nada se lanzó ni se cambió en AWS. Faltan la limpieza corregida y el buscador contra AWS real, los permisos IAM efectivos de Spot, una interrupción real y la validación de Q8_0. Linux local y GitHub Actions no se ejecutaron para este cambio.
 
 | Ambiente | Comando | Resultado |
 |---|---|---|
-| macOS | `cd deploy/inference/controller && uv run pytest -q -rs` | **280 aprobadas**, 1 omitida (guardia de inactividad: necesita `/proc/uptime`) |
+| macOS | `cd deploy/inference/controller && uv run pytest -q -rs` | **280 aprobadas**, 1 omitida (guardia de inactividad: necesita `/proc/uptime`). Después se agregó el nombre del stack base por región y se repitió solo `test_capacity_search.py`: **37 aprobadas** |
 | macOS | `uv run pytest -q -rs` (raíz, SQLite) | **1193 aprobadas**, 670 omitidas (PostgreSQL sin servidor y opcionales), 16 deseleccionadas, 0 fallos |
 | macOS | ruff, formato y mypy de la raíz y del controlador; `mypy --strict` de `aws_validation.py` y `capacity_search.py` | sin hallazgos |
 | macOS | `build_template.py --check`; ShellCheck de `deploy/inference`; `check` de los dos comandos; `check_doc_links.py` | al día; sin hallazgos; 0 errores; `bad 0` |

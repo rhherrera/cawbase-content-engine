@@ -103,6 +103,12 @@ def combos(cfg: dict[str, Any]) -> list[Combo]:
     return out
 
 
+def base_stack(cfg: dict[str, Any], region: str) -> str:
+    """One base stack per region: `aws.base_stack` is one name for all of them or an object region -> name."""
+    given = cfg["aws"].get("base_stack", av.BASE_STACK_DEFAULT)
+    return str(given.get(region, av.BASE_STACK_DEFAULT) if isinstance(given, dict) else given)
+
+
 def build_request(cfg: dict[str, Any], combo: Combo, rid: str) -> dict[str, Any]:
     """The request of one attempt, as an operator would write it for aws_validation.py."""
     auth, run = cfg["authorization"], cfg["run"]
@@ -123,7 +129,7 @@ def build_request(cfg: dict[str, Any], combo: Combo, rid: str) -> dict[str, Any]
             "region": combo.region,
             "instance_type": combo.instance_type,
             "purchase_option": combo.purchase_option,
-            "base_stack": cfg["aws"].get("base_stack", av.BASE_STACK_DEFAULT),
+            "base_stack": base_stack(cfg, combo.region),
         },
         "model": av.manifest()["targets"]["aws"],
         "network": {
@@ -184,7 +190,12 @@ def validate_config(doc: Any) -> list[str]:
     total = auth.get("max_spend_usd_session")
     if not isinstance(total, int | float) or isinstance(total, bool) or not 0 < total <= 1000:
         e.append("authorization.max_spend_usd_session: number in (0, 1000]")
-    av._keys(top["aws"], "aws", {"account_id"}, {"base_stack"}, e)
+    base = av._keys(top["aws"], "aws", {"account_id"}, {"base_stack"}, e).get("base_stack", av.BASE_STACK_DEFAULT)
+    names = list(base.values()) if isinstance(base, dict) else [base]
+    if isinstance(base, dict) and set(base) - set(av.supported_regions()):
+        e.append(f"aws.base_stack: an object maps regions of {av.supported_regions()} to stack names")
+    elif any(not isinstance(n, str) or not av.BASE_STACK_RE.match(n) for n in names):
+        e.append("aws.base_stack: a CloudFormation stack name, or an object region -> name")
     search = av._keys(top["search"], "search", {"modes", "interval_minutes"}, set(), e)
     modes = search.get("modes")
     if (
@@ -238,7 +249,6 @@ def load_config(path: Path) -> dict[str, Any]:
     if errors:
         raise ConfigError(f"{path.name}: " + "; ".join(errors))
     cfg: dict[str, Any] = doc
-    cfg["aws"].setdefault("base_stack", av.BASE_STACK_DEFAULT)
     return cfg
 
 
@@ -320,6 +330,7 @@ class Session:
         self.dir = av.state_root() / "a09-capacity" / self.id
         self.state_file = self.dir / "state.json"
         self.combos = combos(cfg)
+        self.base_stacks = {r: base_stack(cfg, r) for r in av.supported_regions()}
         self.stop: str | None = None  # the signal that asked to stop
         self.locks: dict[str, int] = {}
         self.state: dict[str, Any] = {}
@@ -353,15 +364,17 @@ class Session:
     def load(self) -> None:
         if self.state_file.exists():
             self.state = json.loads(self.state_file.read_text(encoding="utf-8"))
-            same = {k: self.cfg["aws"][k] for k in ("account_id", "base_stack")}
-            if {k: self.state.get(k) for k in same} != same:
+            used = {a["combination"]["region"] for a in self.state["attempts"]} | set(self.state["base_initial"])
+            moved = any(self.state["base_stacks"][r] != self.base_stacks[r] for r in used)
+            if self.state["account_id"] != self.cfg["aws"]["account_id"] or moved:
                 raise End("refused", 2, f"session {self.id} belongs to another account or base stack: new session_id")
+            self.state["base_stacks"] = self.base_stacks
             return
         self.state = {
             "schema_version": 1,
             "session_id": self.id,
             "account_id": self.cfg["aws"]["account_id"],
-            "base_stack": self.cfg["aws"]["base_stack"],
+            "base_stacks": self.base_stacks,
             "created_at": av.iso(av.now()),
             "status": "new",
             "next_combination": self.combos[0].key,
@@ -388,12 +401,15 @@ class Session:
 
     def acquire(self) -> None:
         self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        account, base = self.cfg["aws"]["account_id"], self.cfg["aws"]["base_stack"]
+        account = self.cfg["aws"]["account_id"]
         regions = {c.region for c in self.combos}
         if self.state_file.exists():  # what an earlier run of the session left in a region no longer listed
             old = json.loads(self.state_file.read_text(encoding="utf-8"))
             regions |= set(old.get("base_initial", {})) | {a["combination"]["region"] for a in old["attempts"]}
-        paths = [self.dir / "session.lock", *(av.base_lock_path(account, r, base) for r in sorted(regions))]
+        paths = [
+            self.dir / "session.lock",
+            *(av.base_lock_path(account, r, self.base_stacks[r]) for r in sorted(regions)),
+        ]
         for path in paths:
             self.locks[str(path)] = av.acquire_lock(path, f"capacity search {self.id}")
 
@@ -768,7 +784,7 @@ class Session:
                     self.say(f"base stack in {region}: left at the kept instance's subnet and type (found: {params})")
                     continue
                 req = {
-                    "aws": {k: self.cfg["aws"][k] for k in ("account_id", "base_stack")},
+                    "aws": {"account_id": self.cfg["aws"]["account_id"], "base_stack": self.base_stacks[region]},
                     "network": {"vpc_id": params["VpcId"], "subnet_id": params["SubnetId"]},
                 }
                 aws, itype = self.aws(region), params["InstanceType"]

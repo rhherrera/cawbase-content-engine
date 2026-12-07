@@ -196,6 +196,8 @@ def test_each_purchase_option_can_be_searched_alone_or_in_either_order():
         (lambda d: d["on_demand"][0].update(availability_zone="us-west-2a"), "network.availability_zone"),
         (lambda d: d["on_demand"].append(d["on_demand"][0]), "listed twice"),
         (lambda d: d["authorization"].update(base_stack_update_approved=False), "base_stack_update_approved"),
+        (lambda d: d["aws"].update(base_stack={"eu-west-1": "base"}), "aws.base_stack"),
+        (lambda d: d["aws"].update(base_stack={"us-east-1": 7}), "aws.base_stack"),
         (lambda d: d["authorization"].update(spend_approved=False), "spend_approved"),
         (lambda d: d["authorization"].update(max_spend_usd_per_run=1), "below the worst case"),
         (lambda d: d["authorization"].pop("max_spend_usd_session"), "missing ['max_spend_usd_session']"),
@@ -283,6 +285,30 @@ def test_the_search_changes_zone_region_and_option_wraps_around_and_ends_with_th
     writes = len(ss.cs.writes())
     code, out = ss.run(config(["on-demand", "spot"]))
     assert code == 2 and "use a new session_id" in out and len(ss.cs.writes()) == writes
+
+
+def test_each_region_can_have_its_own_base_stack_name(ss: SearchSim):
+    other = "cce-a09-older-base"
+
+    def rename(s: dict[str, Any]) -> None:
+        stacks = s["regions"]["us-west-2"]["stacks"]
+        stacks[other] = stacks.pop(BASE)
+        stacks[other]["id"] = stacks[other]["id"].replace(BASE, other)
+        stacks[other]["params"]["InstanceType"] = "g6e.2xlarge"  # so the search must update it, and restore it
+
+    ss.cs.patch_state(rename)
+    ss.script("capacity", "ok")
+    names = {"us-east-1": BASE, "us-west-2": other}
+    doc = config(on_demand=[place(), place("us-west-2")], aws={"account_id": ACCOUNT, "base_stack": names})
+    code, out = ss.run(doc)
+    assert code == 0, out
+    assert ss.results() == ["rejected: capacity", "validated"]
+    west = ss.cs.state()["regions"]["us-west-2"]["stacks"]
+    assert BASE not in west and west[other]["params"]["InstanceType"] == "g6e.2xlarge"
+    assert "base stack in us-west-2: back at its initial parameters (verified)" in out
+    doc["aws"]["base_stack"] = BASE  # what the session used cannot change under it
+    code, out = ss.run(doc)
+    assert code == 2 and "another account or base stack" in out
 
 
 def test_a_validation_that_fails_ends_the_search_with_its_result(ss: SearchSim):
