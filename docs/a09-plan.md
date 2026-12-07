@@ -22,3 +22,13 @@ A08 quedó cerrada por el usuario y mergeada en `55fc607` (PR #7), con el alcanc
 - Verificar aislamiento, entradas adversariales, caídas, retención, copias y restauración operativa según el alcance. Entregar evidencia reproducible, límites y configuración soportada. La corrida externa y el smoke test de A09-1 son evidencia preliminar. Si el modelo no alcanza los umbrales, informar y consultar antes de evaluar un reemplazo.
 
 A09 se cierra al completar ambas subtareas. A10 incorpora los despliegues de referencia a la distribución independiente. B01 conecta el mecanismo con la cola y los workers reales de CAWbase.
+
+## Criterios de cierre de A09 registrados en A10 (2026-12-02)
+
+A10 (`0.8.0rc1`) depende del cierre de A09 para su aceptación ([especificación de A10 §4](features/A10-distribucion-y-despliegue-independiente.md#4-dependencia-de-a09-criterios-de-cierre-pendientes)). Quedan pendientes, como trabajo de A09 (A10 no rediseña el evaluador):
+
+- **A09-1:** evidencia real del aprovisionamiento y de la limpieza (verificadas por separado); artefacto y runtime identificados; offload completo a GPU; arranque y carga; readiness; latencia; RAM/VRAM; concurrencia; saturación; drenaje y apagado. AWS: Q8_0 íntegro en GPU sobre L40S, `g6e.xlarge` como referencia y `g6e.2xlarge` como alternativa de capacidad; si solo se valida un tamaño, ese es el validado. Estado al 2026-12-03 (informado por el usuario): en Oregon la cuota G/VT es de 8 vCPU y el stack base está desplegado (de vuelta en `g6e.xlarge`); la corrida `usw2-003` (`us-west-2c`) falló por capacidad para ambos tamaños, sin lanzar GPU, y su limpieza se verificó completa aunque el validador informó `CLEANUP FAILED` durante `DELETE_IN_PROGRESS` (defecto para una corrección separada de A09-1). Q8_0 sigue sin validación real ([informe de A10 §7](a10-implementation-report.md#7-pendientes-de-aceptación)).
+- **A09-2:** corpus inglés con gold; largos separados por idioma; DOCX reales; comprobar qué PDF del benchmark entran en el contrato A05/A08; cobertura ES/EN, largos y texto/DOCX/PDF; criterios no automatizados (residuos documentales, margen de VRAM). Antes de la corrida formal: aprobación del usuario de P-A09-08 a 13; calibración sobre ajuste; configuración congelada; tres repeticiones con Q8_0 real en una ventana de GPU planificada aparte. Benchmark, gold y salidas crudas fuera del repositorio.
+- **Regla S10b (Q-A10-02):** la protección DOCX/PDF (A07/A08) acepta solo análisis del mock; con `llama-server` falla con `analysis_provenance_unsupported`. Habilitar la procedencia `model` es una decisión del usuario dentro de A09-2 (o una feature posterior), no de A10.
+
+Un merge, un smoke simulado o el 43/50 histórico de Q4_K_M no acreditan Q8_0.

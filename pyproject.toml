@@ -1,14 +1,28 @@
 [build-system]
-requires = ["hatchling>=1.25"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
 name = "cawbase-content-engine"
 dynamic = ["version"]
-description = "Independent content-engine foundation: scopes, API keys, persistence and an optional HTTP adapter."
+description = "Independent content engine: sensitive-data analysis, text/DOCX/PDF protection and restoration, jobs and an optional HTTP service."
 readme = "README.md"
 requires-python = ">=3.13"
-# License is pending (see docs/decisions/A01-decisions.md, Q-01). No license is declared on purpose.
+# D-A10-02: own code under Apache-2.0; the wheel also ships a Noto Sans subset under OFL-1.1 (E-A10-02).
+license = "Apache-2.0 AND OFL-1.1"
+license-files = ["LICENSE", "NOTICE", "src/cawbase_content_engine/documents/data/OFL.txt"]
+authors = [{ name = "Rodrigo Herrera Fernandez" }]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: AsyncIO",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Security",
+    "Typing :: Typed",
+]
 dependencies = [
     "sqlalchemy[asyncio]>=2.0.36,<2.2",
     "pydantic>=2.9,<3",
@@ -21,6 +35,11 @@ migrations = ["alembic>=1.14,<2"]
 http = ["fastapi>=0.115,<1", "uvicorn>=0.50,<1", "alembic>=1.14,<2"]
 documents = ["lxml>=6.1,<7", "pikepdf>=10.18,<11", "pypdf>=7,<8"]
 protection = ["cryptography>=44,<50"]
+
+[project.urls]
+Source = "https://github.com/rhherrera/cawbase-content-engine"
+Changelog = "https://github.com/rhherrera/cawbase-content-engine/blob/main/CHANGELOG.md"
+Security = "https://github.com/rhherrera/cawbase-content-engine/blob/main/SECURITY.md"
 
 [project.scripts]
 cawbase-content-engine = "cawbase_content_engine.cli:main"
@@ -56,7 +75,10 @@ path = "src/cawbase_content_engine/_version.py"
 packages = ["src/cawbase_content_engine"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src/cawbase_content_engine", "tests", "docs", "examples", "scripts", "README.md", "CLAUDE.md", "pyproject.toml", "uv.lock"]
+include = [
+    "src/cawbase_content_engine", "tests", "docs", "examples", "scripts", "/README.md", "/CLAUDE.md", "pyproject.toml",
+    "uv.lock", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",
+]
 # Bare-name patterns above also match nested tests and scripts.
 exclude = ["experiments", "/deploy/inference"]
 

@@ -172,5 +172,5 @@ El adaptador respeta el protocolo cerrado de A03 §8.4; no reintenta.
 - La localización literal no detecta un dato que el modelo reescribe (mayúsculas, acentos, formato): eso falla de forma explícita (`fragment_mismatch`), no en silencio.
 - Las puntuaciones son enteros 0–100 del modelo: no están calibradas (`scale.calibrated = false`, A03 §6.3).
 - `max_concurrency` es por proceso: varios procesos del host deben coordinar la capacidad del servidor con su cola (A09-1 §2.2; B01).
-- El servicio HTTP independiente solo puede componer el mock por variables de entorno; componer este adaptador ahí (URL, alias y clave desde configuración del operador) queda para A10.
+- El servicio HTTP independiente compone este adaptador por variables de entorno desde `0.8.0rc1` (A10; URL, alias y clave desde la configuración del operador, sin registrar ninguno de ellos); ver [instalación y operación](installation-and-operations.md).
 - Sin TLS propio: `https` se usa si el host lo configura; la clave viaja en claro sobre `http` dentro de la red privada (A09-1 §7).

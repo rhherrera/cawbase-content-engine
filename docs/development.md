@@ -176,3 +176,25 @@ uv run ruff check deploy/inference/eval && uv run ruff format --check deploy/inf
 ```
 
 La evaluación real (`deploy/inference/eval/evaluate.py inventory|run|score`) se ejecuta desde la raíz con `uv run python …` contra un endpoint en marcha; ver el [plan de evaluación](a09-2-evaluation-plan.md#5-procedimiento-y-comando).
+
+## 19. A10 — Proceso (candidata `0.8.0rc1`)
+
+Pruebas nuevas: `tests/test_a10_service.py` (configuración `llama_server` del servicio, rutas autenticadas, fallos del adaptador con un `llama-server` simulado, procesos reales), `tests/test_a10_examples.py` (worker de ejemplo y recorrido de la API, SQLite y PostgreSQL) y los casos A10 de `tests/test_distribution.py` (marca `dist`: perfiles en entornos separados desde wheel y sdist, archivos de licencia, recorrido y worker desde la wheel instalada).
+
+```bash
+uv run pytest -q -rs tests/test_a10_service.py tests/test_a10_examples.py   # con CCE_TEST_POSTGRES_URL y CCE_REQUIRE_POSTGRES=1
+uv run pytest -m dist -q                                                     # incluye los perfiles de A10
+uv run python scripts/build_release.py                                       # entrega en dist/release/<versión>/ (desde git archive)
+uv run python scripts/license_inventory.py WHEEL OUT.json                    # licencias por perfil
+bash scripts/compose_smoke.sh WHEEL OUT_DIR                                  # imagen + Compose + endpoint simulado (Docker)
+shellcheck -S warning scripts/compose_smoke.sh
+```
+
+Recorrido manual de la API (fixtures sintéticos; inferencia simulada):
+
+```bash
+uv run python scripts/make_walkthrough_fixtures.py /tmp/fx
+uv run python scripts/release_walkthrough.py /tmp/walk.db /tmp/fx /tmp/work
+```
+
+Ninguno de estos checks usa GPU, pesos ni AWS. GitHub Actions no se ejecutó para A10.

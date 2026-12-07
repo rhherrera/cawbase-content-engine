@@ -456,3 +456,7 @@ Las pruebas de concurrencia se escriben **por backend** (§6, última línea).
   - `0.7.0` termina con el extractor v1 congelado los análisis que aceptaron.
   - `0.7.0` sobre el nivel 5 ⇒ `schema_outdated`.
 - **Orden de bloqueos:** el de A07, con el rango 14 = `pdf_derivatives`.
+
+## 14. A10 — Sin migraciones nuevas (candidata `0.8.0rc1`)
+
+A10 no agrega migraciones: la cabeza sigue siendo `0006` (`schema_level` 6, `min_runtime_level` 1). Se verificaron de nuevo, desde la wheel candidata y con bases descartables, el esquema nuevo y la actualización en PostgreSQL 15–18 y SQLite ≥ 3.38.5 (3.37.2 rechazado), con objetos ajenos intactos ([informe de A10](a10-implementation-report.md)). Migración explícita en hosts embebidos, DDL separado del runtime, orden de despliegue, emisión de permisos y recuperación desde copia: [instalación §20.3](installation-and-operations.md#203-migración-explícita-y-orden-de-despliegue).
