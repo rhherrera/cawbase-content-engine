@@ -159,13 +159,13 @@ Un merge, el smoke simulado de este informe o el 43/50 histórico de Q4_K_M no a
 
 ## 10. Revisión para open source (2026-12-07)
 
-Rama `docs/open-source`, desde `main` en `88233ae`. Solo documentación y una prueba documental (`tests/test_a06_docs.py` ahora exige en el README la versión vigente, no la de A06). §1 a §9 describen la entrega original y no se reescribieron, salvo el punto 4 de §7.
+Rama `docs/open-source`, desde `main` en `88233ae`. Documentación, metadatos del build (`pyproject.toml`) y pruebas (`tests/test_a06_docs.py` ahora exige en el README la versión vigente, no la de A06; `tests/test_distribution.py` comprueba la descripción del paquete). Sin cambios en el código del paquete. §1 a §9 describen la entrega original y no se reescribieron, salvo el punto 4 de §7.
 
 - **README** en inglés. Sus comandos se ejecutaron en macOS con Python 3.13: inicio rápido y recorrido de texto, DOCX y PDF en un clon limpio; ejemplo de librería instalado con uv y con pip, desde la wheel y desde Git fijado a `88233ae`; servicio HTTP en loopback con una petición autenticada. Detección simulada.
 - **GitHub Actions** (leído con la API): pasó en `main` sobre `52af50e` (merge de A10) y sobre `88233ae`. No mide el modelo.
 - **Candidata.** El README forma parte de los metadatos de la wheel y del sdist. Lo construido desde esta rama dice `0.8.0rc1`, pero no es la candidata de §3 ni tiene sus hashes: publicar desde aquí requiere el siguiente RC (D-A10-01).
 - **Licencias.** `LICENSE` es idéntica al texto publicado por Apache; `NOTICE`, `OFL.txt` y los metadatos coinciden; las dependencias resueltas ese día ya figuran en `THIRD_PARTY_NOTICES.md`.
-- **Metadatos para PyPI.** El build produce `Metadata-Version: 2.5` (`hatchling` sin cota superior) y `twine check` lo rechaza. Los enlaces relativos del README no funcionarían en la página de PyPI. Ambos quedan por resolver antes de publicar (Q-A10-04).
+- **Metadatos para PyPI (E-A10-09).** El build fija `Metadata-Version: 2.4`; antes seguía el valor por defecto de `hatchling` (2.5), que twine 6.2 rechaza y twine 7.0 acepta. La descripción del paquete es el README con enlaces absolutos a GitHub, porque PyPI no resuelve los relativos ni las anclas de sección. `twine check --strict` pasa en la wheel y el sdist con ambas versiones de twine; una prueba `-m dist` vigila el formato y los enlaces. No se subió nada a PyPI ni a TestPyPI.
 - **Estado del repositorio en GitHub** (API): ya es **público**; sin tags ni releases; el informe privado de vulnerabilidades sigue deshabilitado (Q-A10-01).
 
 Auditoría (patrones de E-A10-07, más rutas locales, otros tokens y direcciones IP privadas), sin registrar valores:

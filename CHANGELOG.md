@@ -17,6 +17,7 @@ de los artefactos ya construidos de `0.8.0rc1`.
 ### Cambiado
 - `README.md` reescrito en inglés como portada del proyecto: instalación como librería, servicio HTTP, uso con Claude
   Code, alcance y límites. El historial por feature queda enlazado desde ahí.
+- Metadatos del paquete listos para PyPI: versión de metadatos 2.4 y descripción con enlaces absolutos.
 
 ### Corregido
 - La limpieza de `a09-aws-validation` espera el borrado que CloudFormation ya inició, en lugar de informar
