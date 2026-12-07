@@ -3,6 +3,20 @@
 Formato basado en *Keep a Changelog*; versiones según PEP 440. Las fechas de aceptación y el estado de cada feature
 viven en `docs/` (informes de implementación y registros de decisiones); este archivo no los reemplaza.
 
+## Sin publicar
+
+Solo la referencia de despliegue (`deploy/inference/`); el paquete Python no cambia. No forma parte de los artefactos
+ya construidos de `0.8.0rc1`.
+
+### Añadido
+- `deploy/inference/bin/a09-capacity-search`: busca capacidad On-Demand y Spot en las zonas autorizadas y ejecuta la
+  validación de A09-1 cuando EC2 acepta un lanzamiento. Probado con AWS simulado.
+- `PurchaseOption` y `SpotMaxPrice` en la plantilla del host (por defecto, `on-demand`).
+
+### Corregido
+- La limpieza de `a09-aws-validation` espera el borrado que CloudFormation ya inició, en lugar de informar
+  `CLEANUP FAILED`.
+
 ## [0.8.0rc1] — candidata de A10 (preparada; no aceptada ni publicada)
 
 Distribución y despliegue independiente. Sin cambios de esquema (migración `0006`, `schema_level` 6), de permisos

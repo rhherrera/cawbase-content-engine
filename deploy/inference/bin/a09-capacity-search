@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# A09-1 capacity search from the operator's machine, in the foreground: check | plan | run.
+# Runs deploy/inference/validation/capacity_search.py inside the controller environment, as bin/a09-aws-validation
+# does (same credentials and tools). On macOS, `caffeinate -i` in front of it keeps the machine awake meanwhile.
+# Contract: docs/a09-1-aws-validation-automation.md §12.
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+exec uv run --quiet --project "$HERE/controller" --extra aws --frozen \
+  python "$HERE/validation/capacity_search.py" "$@"

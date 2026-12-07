@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "session_id": "q8-search-01",
+  "purpose": "EJEMPLO FICTICIO: copiarlo FUERA del checkout y completar la cuenta, las redes y la autorización reales. Busca una g6e en las zonas autorizadas y ejecuta la validación de A09-1 (Qwen3.6-27B Q8_0).",
+  "authorization": {
+    "spend_approved": true,
+    "network_approved": true,
+    "base_stack_update_approved": true,
+    "approved_by": "REEMPLAZAR: quien autoriza el gasto, las redes y los cambios del stack base",
+    "approved_on": "2026-01-01",
+    "max_spend_usd_per_run": 10,
+    "max_spend_usd_session": 25
+  },
+  "aws": {
+    "account_id": "123456789012",
+    "base_stack": "cce-a09-validation-base"
+  },
+  "search": {
+    "modes": ["on-demand", "spot"],
+    "interval_minutes": 15
+  },
+  "on_demand": [
+    {
+      "region": "us-west-2",
+      "availability_zone": "us-west-2a",
+      "vpc_id": "vpc-0123456789abcdef0",
+      "subnet_id": "subnet-0123456789abcdef0",
+      "assign_public_ip": true,
+      "instance_types": ["g6e.xlarge", "g6e.2xlarge"]
+    },
+    {
+      "region": "us-west-2",
+      "availability_zone": "us-west-2b",
+      "vpc_id": "vpc-0123456789abcdef0",
+      "subnet_id": "subnet-11111111111111111",
+      "assign_public_ip": true,
+      "instance_types": ["g6e.2xlarge"]
+    }
+  ],
+  "spot": [
+    {
+      "region": "us-east-1",
+      "availability_zone": "us-east-1d",
+      "vpc_id": "vpc-22222222222222222",
+      "subnet_id": "subnet-22222222222222222",
+      "assign_public_ip": true,
+      "instance_types": ["g6e.xlarge"]
+    }
+  ],
+  "run": {
+    "after_run": "keep-stopped",
+    "ami": "resolve-latest",
+    "limits": {
+      "max_runtime_minutes": 240,
+      "bootstrap_timeout_minutes": 60
+    },
+    "validation": {
+      "profiles": ["reference-8k-1slot", "candidate-16k-1slot", "candidate-16k-2slot"],
+      "server_profile": "reference-8k-1slot"
+    },
+    "parity": null
+  }
+}

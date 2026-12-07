@@ -38,6 +38,13 @@ until it ends; a negative N never ends); FAKE_AWS_EVENTS_FAIL=1
 (describe-stack-events fails). As the base stack's execution role allows RunInstances only of its InstanceType
 parameter, a creation through that role of another type fails with an IAM error event. `offered_types` (default both)
 and `offered_azs` drive describe-instance-type-offerings; vCPU per type as in EC2 (xlarge 4, 2xlarge 8).
+
+Purchase options: `quota` is the On-Demand one, `spot_quota` (default 0) the Spot one. A stack with PurchaseOption=spot
+gets a Spot Instance and its one-time request (`spot_requests`): it cannot be stopped, only terminated; cancelling the
+request does not terminate it. `fake interrupt` does what EC2 does when it takes the Spot Instance back.
+`launch_script` (top level of state.json, shared by every region) is consumed by each creation: a failure kind, or "ok".
+FAKE_AWS_SPOT_OPEN=1: a failed creation leaves its Spot request open. FAKE_AWS_HOST_KEY=1: the host reads the API key of the stack's parameter, as bootstrap.sh configures it. The
+execution role of the base stack launches only in its SubnetId.
 """
 
 from __future__ import annotations
@@ -60,6 +67,7 @@ from pathlib import Path
 from typing import Any
 
 IID = "i-0sim"
+SIR, SG = "sir-0sim", "sg-0sim"
 VOL = "vol-0simweights"
 REGION = os.environ.get("AWS_REGION", "")  # of this call: --region overrides it (main)
 DEFAULT_PRICES = {
@@ -147,9 +155,50 @@ def inst_state(st: dict[str, Any] | None, iid: str) -> str:
     return sim("describe")
 
 
+def close_spot(st: dict[str, Any], iid: str, code: str) -> None:
+    """The Spot request of a terminated instance is closed with EC2's reason (a cancelled one keeps its state)."""
+    for req in regional(st).get("spot_requests", {}).values():
+        if req.get("instance") == iid and req["state"] == "active":
+            req |= {"state": "closed", "code": code}
+
+
+def terminate(st: dict[str, Any], iid: str, reason: str, spot_code: str) -> None:
+    sim("stop")
+    regional(st)["instances"][iid] |= {"terminated": True, "reason": reason}
+    close_spot(st, iid, spot_code)
+
+
+def spot_json(rid: str, req: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "SpotInstanceRequestId": rid,
+        "State": req["state"],
+        "Status": {"Code": req["code"], "Message": "simulated"},
+        "Type": "one-time",
+        "InstanceId": req.get("instance"),
+        "LaunchSpecification": {"InstanceType": req["type"]},
+    }
+
+
+def spot_matches(rid: str, req: dict[str, Any], filters: list[str]) -> bool:
+    fields = {
+        "state": req["state"],
+        "instance-id": req.get("instance"),
+        "network-interface.group-id": req.get("group"),
+        "spot-instance-request-id": rid,
+    }
+    for f in filters:
+        name, values = f.split(",", 1)[0].split("=", 1)[1], f.split("Values=", 1)[1].split(",")
+        if fields[name] not in values:
+            return False
+    return True
+
+
 def inst_json(st: dict[str, Any], iid: str) -> dict[str, Any]:
     inst = regional(st)["instances"][iid]
+    spot = {"InstanceLifecycle": "spot", "SpotInstanceRequestId": SIR} if inst.get("spot") else {}
     return {
+        **spot,
+        **({"StateReason": {"Code": inst["reason"]}} if inst.get("reason") else {}),
         "InstanceId": iid,
         "InstanceType": inst["type"],
         "State": {"Name": inst_state(st, iid)},
@@ -209,6 +258,16 @@ def failure_reason(kind: str, itype: str, az: str) -> str:
         "iam": 'Resource handler returned message: "You are not authorized to perform this operation. User: '
         "arn:aws:sts::000000000000:assumed-role/cce-a09-cfn-execution/sim is not authorized to perform: "
         'ec2:RunInstances (Service: Ec2, Status Code: 403, Request ID: sim)" (HandlerErrorCode: AccessDenied)',
+        "spot-capacity": 'Resource handler returned message: "There is no Spot capacity available that matches your '
+        'request. (Service: Ec2, Status Code: 500, Request ID: sim)" (HandlerErrorCode: GeneralServiceException)',
+        "spot-price": 'Resource handler returned message: "Your Spot request price of 1.861 is lower than the minimum '
+        'required Spot request fulfillment price of 1.9. (Service: Ec2, Status Code: 400, Request ID: sim)" '
+        "(HandlerErrorCode: InvalidRequest)",
+        "quota": 'Resource handler returned message: "You have requested more vCPU capacity than your current vCPU '
+        "limit of 0 allows for the instance bucket that the specified instance type belongs to. (Service: Ec2, Status "
+        'Code: 400, Request ID: sim)" (HandlerErrorCode: ServiceLimitExceeded)',
+        "throttling": 'Resource handler returned message: "Request limit exceeded. (Service: Ec2, Status Code: 503, '
+        'Request ID: sim)" (HandlerErrorCode: Throttling)',
         "other": 'Resource handler returned message: "Internal Failure (simulated)" (HandlerErrorCode: InternalFailure)',
     }[kind]
 
@@ -235,23 +294,37 @@ def failure_events(
             ("2026-11-25T14:12:10.000Z", name, stack, "DELETE_FAILED", "The following resource(s) failed to delete: [WeightsVolume]."),
         ]  # fmt: skip
     keys = ("Timestamp", "LogicalResourceId", "ResourceType", "ResourceStatus", "ResourceStatusReason")
-    return [{k: v for k, v in zip(keys, e, strict=True) if v is not None} for e in reversed(events)]
+    out = [{k: v for k, v in zip(keys, e, strict=True) if v is not None} for e in reversed(events)]
+    return [*out, SG_EVENT]
 
 
-def base_type_for_role(st: dict[str, Any], role: str) -> str | None:
-    """The InstanceType of the base stack (this region) whose execution role is `role`: the only type it may launch."""
+SG_EVENT = {
+    "Timestamp": "2026-11-25T14:11:30.000Z",
+    "LogicalResourceId": "EndpointSecurityGroup",
+    "ResourceType": "AWS::EC2::SecurityGroup",
+    "PhysicalResourceId": SG,
+    "ResourceStatus": "CREATE_COMPLETE",
+}
+
+
+def base_params_for_role(st: dict[str, Any], role: str) -> dict[str, str]:
+    """The parameters of the base stack (this region) whose execution role is `role`: the only type and subnet it may
+    launch."""
     for stack in regional(st).get("stacks", {}).values():
         if stack.get("outputs", {}).get("CfnExecutionRoleArn") == role:
-            return str(stack.get("params", {}).get("InstanceType"))
-    return None
+            return dict(stack.get("params", {}))
+    return {}
 
 
 def creation_fault(st: dict[str, Any], stack: dict[str, Any]) -> str | None:
     """Why this creation fails (a failure kind), or None."""
     itype = stack["params"].get("InstanceType")
-    allowed = base_type_for_role(st, stack.get("role", ""))
-    if allowed is not None and allowed != itype:
-        return "iam"  # RunInstances is allowed only for the base stack's InstanceType
+    allowed = base_params_for_role(st, stack.get("role", ""))
+    if any(allowed.get(k) not in (None, stack["params"].get(k)) for k in ("InstanceType", "SubnetId")):
+        return "iam"  # RunInstances is allowed only for the base stack's InstanceType and SubnetId
+    if st.get("launch_script"):
+        kind = str(st["launch_script"].pop(0))
+        return None if kind == "ok" else kind
     spec = os.environ.get("FAKE_AWS_CREATE_FAIL", "")
     if spec == "1" or itype in [s for s in spec.split(",") if s]:
         return os.environ.get("FAKE_AWS_CREATE_FAIL_KIND", "capacity")
@@ -291,6 +364,10 @@ def complete_creation(st: dict[str, Any], name: str) -> None:
         if failed or polls:
             rg.setdefault("volumes", {})[VOL] = {"stack": name, "stack_id": stack["id"]}
         stack["events"] = failure_events(name, az, itype, fault, deleted=not failed)
+        if os.environ.get("FAKE_AWS_SPOT_OPEN") == "1":  # a request that could still launch an instance later
+            rg.setdefault("spot_requests", {})[SIR] = {
+                "state": "open", "code": "capacity-not-available", "group": SG, "type": itype
+            }  # fmt: skip
         if polls:  # CloudFormation is still deleting: the final event and the final status come later
             stack |= {"polls_left": polls, "ends": "DELETE_FAILED" if failed else "DELETE_COMPLETE"}
             stack["final_events"], stack["events"] = stack["events"], stack["events"][2 if failed else 1 :]
@@ -302,7 +379,17 @@ def complete_creation(st: dict[str, Any], name: str) -> None:
     rg.setdefault("instances", {})[IID] = {
         "type": params["InstanceType"],
         "tags": {**tags, "cce:role": "inference", **cfn},
+        "spot": params.get("PurchaseOption") == "spot",
     }
+    if params.get("PurchaseOption") == "spot":
+        rg.setdefault("spot_requests", {})[SIR] = {
+            "state": "active", "code": "fulfilled", "instance": IID, "group": SG, "type": params["InstanceType"]
+        }  # fmt: skip
+    stack["events"] = [SG_EVENT]
+    if os.environ.get("FAKE_AWS_HOST_KEY") == "1":
+        with (sim_dir / "server.env").open("a") as fh:
+            fh.write(f"CCE_API_KEY_FILE={sim_dir / 'host-api-key'}\nCCE_AWS_REGION={REGION}\n")
+            fh.write(f"CCE_API_KEY_SSM_PARAM={params['ApiKeyParameterName']}\n")
     rg.setdefault("volumes", {})[VOL] = {"stack": name, "stack_id": sid}
     stack["outputs"] = {
         "InstanceId": IID,
@@ -320,7 +407,8 @@ def complete_creation(st: dict[str, Any], name: str) -> None:
             "created_by": "cloudformation",
             "stack_id": sid,
             "target": {
-                "Arn": "arn:aws:scheduler:::aws-sdk:ec2:stopInstances",
+                "Arn": "arn:aws:scheduler:::aws-sdk:ec2:"
+                + ("terminateInstances" if params.get("PurchaseOption") == "spot" else "stopInstances"),
                 "RoleArn": params["WatchdogRoleArn"],
                 "Input": json.dumps({"InstanceIds": [IID]}),
             },
@@ -599,17 +687,16 @@ def cloudformation(op: str, o: dict[str, str]) -> int:
                 return 0
             if os.environ.get("FAKE_AWS_DELETE_FAIL") == "1":
                 stack["status"] = "DELETE_FAILED"
-                if IID in regional(st).get("instances", {}):
-                    sim("stop")
-                    regional(st)["instances"][IID]["terminated"] = True  # the instance went; the volume did not
+                if IID in regional(st).get("instances", {}):  # the instance went; the volume did not
+                    terminate(st, IID, "Client.UserInitiatedShutdown", "instance-terminated-by-user")
                 return 0
             stack["status"] = "DELETE_IN_PROGRESS"
             stack |= {"polls_left": delete_polls(), "ends": "DELETE_COMPLETE"}
             rg = regional(st)
             inst = rg.get("instances", {}).get(IID)
             if inst and inst["tags"].get("aws:cloudformation:stack-id") == stack.get("id"):
-                sim("stop")
-                inst["terminated"] = True
+                if not inst.get("terminated"):
+                    terminate(st, IID, "Client.UserInitiatedShutdown", "instance-terminated-by-user")
             if rg.get("volumes", {}).get(VOL, {}).get("stack_id") == stack.get("id"):
                 rg["volumes"].pop(VOL)
             for key in [k for k, v in rg.get("schedules", {}).items() if v.get("stack_id") == stack.get("id")]:
@@ -720,10 +807,14 @@ def fire_schedules() -> int:
         assert st is not None
         for sched in regional(st).get("schedules", {}).values():
             target = sched["target"]
-            assert target["Arn"] == "arn:aws:scheduler:::aws-sdk:ec2:stopInstances", target
+            verb = target["Arn"].removeprefix("arn:aws:scheduler:::aws-sdk:ec2:")
+            assert verb in ("stopInstances", "terminateInstances"), target
             for iid in json.loads(target["Input"])["InstanceIds"]:
                 if iid == IID and inst_state(st, iid) in ("pending", "running"):
-                    sim("stop")
+                    if verb == "terminateInstances":
+                        terminate(st, iid, "Client.UserInitiatedShutdown", "instance-terminated-by-user")
+                    elif not regional(st)["instances"][iid].get("spot"):
+                        sim("stop")
             sched["fired"] = sched.get("fired", 0) + 1
     return 0
 
@@ -758,6 +849,41 @@ def main(argv: list[str]) -> int:
             assert st is not None
             complete_creation(st, argv[2])
         return 0
+    if (service, op) == ("fake", "interrupt"):  # EC2 takes the Spot Instance back
+        with state() as st:
+            assert st is not None
+            terminate(st, IID, "Server.SpotInstanceTermination", "instance-terminated-no-capacity")
+        return 0
+    if (service, op) == ("ec2", "terminate-instances"):
+        with state() as st:
+            if st is not None:
+                terminate(st, o["instance-ids"], "Client.UserInitiatedShutdown", "instance-terminated-by-user")
+            else:
+                sim("stop")
+        print(json.dumps({"TerminatingInstances": [{"InstanceId": o["instance-ids"]}]}))
+        return 0
+    if (service, op) == ("ec2", "describe-spot-instance-requests"):
+        with state() as st:
+            assert st is not None
+            found = regional(st).get("spot_requests", {}).items()
+            filters = multi(argv, "--filters")
+            out = [spot_json(rid, r) for rid, r in found if spot_matches(rid, r, filters)]
+            print(json.dumps({"SpotInstanceRequests": out}))
+        return 0
+    if (service, op) == ("ec2", "cancel-spot-instance-requests"):
+        with state() as st:
+            assert st is not None
+            for rid in multi(argv, "--spot-instance-request-ids"):
+                req = regional(st)["spot_requests"][rid]
+                active = req["state"] == "active"
+                req |= {"state": "cancelled", "code": "request-canceled-and-instance-running" if active else "canceled"}
+        print("{}")
+        return 0
+    if (service, op) == ("ec2", "describe-spot-price-history"):
+        with state() as st:
+            price = (st or {}).get("spot_price", "1.700000")
+        print(json.dumps({"SpotPriceHistory": [{"SpotPrice": price, "AvailabilityZone": o["availability-zone"]}]}))
+        return 0
     if (service, op) == ("ec2", "describe-instances"):
         return describe_instances(argv, o)
     if (service, op) == ("ec2", "start-instances"):
@@ -768,6 +894,9 @@ def main(argv: list[str]) -> int:
         if os.environ.get("FAKE_AWS_STOP_FAIL") == "1":
             print("An error occurred (UnauthorizedOperation) when calling StopInstances (simulated)", file=sys.stderr)
             return 254
+        with state() as st:
+            if st is not None and regional(st).get("instances", {}).get(o["instance-ids"], {}).get("spot"):
+                return fail("UnsupportedOperation", "You can't stop a one-time Spot Instance", "StopInstances")
         sim("stop")
         print(json.dumps({"StoppingInstances": [{"InstanceId": o["instance-ids"]}]}))
         return 0
@@ -816,7 +945,9 @@ def main(argv: list[str]) -> int:
     if (service, op) == ("service-quotas", "get-service-quota"):
         with state() as st:
             assert st is not None
-            print(json.dumps({"Quota": {"QuotaCode": o["quota-code"], "Value": regional(st)["quota"]}}))
+            key = {"L-DB2E81BA": "quota", "L-3819A6DF": "spot_quota"}[o["quota-code"]]
+            value = regional(st).get(key, 0.0)
+            print(json.dumps({"Quota": {"QuotaCode": o["quota-code"], "Value": value}}))
         return 0
     if (service, op) == ("ec2", "describe-instance-type-offerings"):
         flt = {f.split(",", 1)[0].split("=", 1)[1]: f.split("Values=", 1)[1] for f in multi(argv, "--filters")}

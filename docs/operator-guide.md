@@ -146,6 +146,11 @@ inicia tras ese rechazo y verifica que no quede nada ([limpieza](a09-1-aws-valid
 salida 5 (`CLEANUP FAILED`) significa que el plazo venció o que el borrado falló: repetí `cleanup` con la misma
 solicitud hasta que quede verificada.
 
+Para repetir los intentos en varias zonas hasta conseguir una GPU, usá `deploy/inference/bin/a09-capacity-search
+check | plan | run` ([buscador de capacidad](a09-1-aws-validation-automation.md#12-buscador-de-capacidad)): corre en
+primer plano, con un presupuesto por sesión, y ejecuta la validación cuando EC2 acepta un lanzamiento. `run` gasta: solo
+con autorización expresa. Probado con AWS simulado.
+
 ## 6. Inferencia on-premise (sin AWS)
 
 ```bash

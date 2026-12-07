@@ -73,7 +73,8 @@ def test_no_workflow_can_reach_aws_or_request_an_oidc_token():
         text = wf.read_text()
         assert "id-token" not in text, wf.name
         assert "configure-aws-credentials" not in text and "CCE_A09_AWS_ROLE_ARN" not in text, wf.name
-        assert "aws_validation.py" not in text and "validation-requests" not in text, wf.name
+        assert "aws_validation.py" not in text and "capacity_search.py" not in text, wf.name
+        assert "validation-requests" not in text, wf.name
     assert not (WF_DIR / "a09-1-aws-gpu-validation.yml").exists()
     assert not (WF_DIR / "a09-1-oidc-diagnostic.yml").exists()
     assert not (ROOT / "deploy" / "inference" / "validation-requests").exists()  # merging never spends
@@ -168,6 +169,12 @@ def test_the_base_stack_runs_only_in_the_supported_regions_and_scopes_every_regi
     assert "us-east-1" not in text.split("\nResources:\n", 1)[1]  # only the rule and the naming condition name it
 
 
+def test_the_capacity_search_takes_every_region_from_its_configuration_and_schedules_nothing():
+    src = (ROOT / "deploy" / "inference" / "validation" / "capacity_search.py").read_text()
+    assert not re.search(r"us-(east|west)-[12]", src)
+    assert not re.search(r"launchctl|crontab|create-schedule|request-spot|run-instances|create-fleet", src)
+
+
 def test_the_orchestrator_takes_the_region_only_from_the_request():
     """No region is hard-coded in the orchestration besides the Price List endpoint and the region whose base stack
     keeps its original IAM names."""
@@ -200,8 +207,33 @@ def test_the_execution_role_creates_only_bounded_host_roles_and_the_authorized_i
 def test_the_watchdog_stops_validation_instances_only():
     role = BASE["Resources"]["WatchdogRole"]["Properties"]
     assert role["AssumeRolePolicyDocument"]["Statement"][0]["Principal"] == {"Service": "scheduler.amazonaws.com"}
-    (st,) = statements("WatchdogRole")
-    assert st["Action"] == "ec2:StopInstances" and "cce:validation-id" in str(st["Condition"])
+    stop, terminate = statements("WatchdogRole")
+    assert stop["Action"] == "ec2:StopInstances" and "cce:validation-id" in str(stop["Condition"])
+    # a one-time Spot Instance cannot be stopped: only those of a validation may be terminated
+    assert terminate["Action"] == "ec2:TerminateInstances"
+    assert terminate["Condition"] == {
+        "StringEquals": {"aws:ResourceTag/cce:role": "inference", "aws:ResourceTag/cce:purchase-option": "spot"},
+        "Null": {"aws:ResourceTag/cce:validation-id": "false"},
+    }
+
+
+def test_spot_is_one_time_terminates_and_is_never_the_default():
+    tpl = load_cfn("deploy/inference/aws/cloudformation.template.yaml")
+    assert tpl["Parameters"]["PurchaseOption"]["Default"] == "on-demand"
+    assert tpl["Conditions"]["IsSpot"] == {"Equals": [{"Ref": "PurchaseOption"}, "spot"]}
+    lt = tpl["Resources"]["SpotLaunchTemplate"]
+    assert lt["Type"] == "AWS::EC2::LaunchTemplate" and lt["Condition"] == "IsSpot"
+    market = lt["Properties"]["LaunchTemplateData"]["InstanceMarketOptions"]
+    assert market["MarketType"] == "spot" and market["SpotOptions"]["SpotInstanceType"] == "one-time"
+    assert market["SpotOptions"]["InstanceInterruptionBehavior"] == "terminate"
+    host = tpl["Resources"]["Host"]["Properties"]
+    assert host["LaunchTemplate"]["If"][0] == "IsSpot" and host["LaunchTemplate"]["If"][2] == {"Ref": "AWS::NoValue"}
+    assert host["InstanceInitiatedShutdownBehavior"] == {"If": ["IsSpot", "terminate", "stop"]}
+    sts = {st.get("Sid"): st for st in statements("CfnExecutionRole")}
+    for sid in ("SpotLaunchTemplate", "UseAndDeleteTheSpotLaunchTemplate"):
+        assert "launch-template/*" in str(sts[sid]["Resource"]) and "inference" in str(sts[sid]["Condition"])
+    acts = [a for st in statements("CfnExecutionRole") for a in actions(st)]
+    assert not {"ec2:RequestSpotInstances", "ec2:RequestSpotFleet", "ec2:CreateFleet"} & set(acts)
 
 
 def test_the_host_template_accepts_the_boundary_and_stays_compatible():
@@ -216,7 +248,8 @@ def test_the_aws_side_stop_is_created_by_cloudformation_with_the_instance():
     wd = tpl["Resources"]["Watchdog"]
     assert wd["Type"] == "AWS::Scheduler::Schedule" and wd["Condition"] == "HasWatchdog"
     props = wd["Properties"]
-    assert props["Target"]["Arn"] == "arn:aws:scheduler:::aws-sdk:ec2:stopInstances"
+    sdk = "arn:aws:scheduler:::aws-sdk:ec2:"
+    assert props["Target"]["Arn"] == {"If": ["IsSpot", f"{sdk}terminateInstances", f"{sdk}stopInstances"]}
     assert props["Target"]["Input"] == {"Sub": '{"InstanceIds": ["${Host}"]}'}  # the instance of this stack
     assert props["StartDate"] == {"Ref": "WatchdogStart"} and props["State"] == "ENABLED"
     assert tpl["Parameters"]["WatchdogStart"]["Default"] == ""  # manual deployments: no schedule
@@ -263,3 +296,10 @@ def test_the_example_request_is_fictitious():
     doc = json.loads((ROOT / "deploy" / "inference" / "validation" / "request.example.json").read_text())
     assert doc["aws"]["account_id"] == "123456789012" and doc["parity"] is None
     assert fictitious(doc["network"]["vpc_id"]) and fictitious(doc["network"]["subnet_id"])
+
+
+def test_the_example_capacity_search_is_fictitious():
+    doc = json.loads((ROOT / "deploy" / "inference" / "validation" / "capacity-search.example.json").read_text())
+    assert doc["aws"]["account_id"] == "123456789012" and doc["run"]["parity"] is None
+    for entry in doc["on_demand"] + doc["spot"]:
+        assert fictitious(entry["vpc_id"]) and fictitious(entry["subnet_id"])

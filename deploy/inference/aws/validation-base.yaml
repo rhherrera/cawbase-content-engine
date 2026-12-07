@@ -90,6 +90,19 @@ Resources:
                   - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
                   - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*"
                   - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*"
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/*"
+              - Sid: SpotLaunchTemplate # only to ask for a one-time Spot Instance (cloudformation.yaml, PurchaseOption)
+                Effect: Allow
+                Action: ec2:CreateLaunchTemplate
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/*"
+                Condition:
+                  StringEquals: {aws:RequestTag/cce:role: inference}
+              - Sid: UseAndDeleteTheSpotLaunchTemplate
+                Effect: Allow
+                Action: [ec2:RunInstances, ec2:DeleteLaunchTemplate]
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/*"
+                Condition:
+                  StringEquals: {aws:ResourceTag/cce:role: inference}
               - Sid: EncryptedWeightsVolume
                 Effect: Allow
                 Action: ec2:CreateVolume
@@ -254,6 +267,14 @@ Resources:
                 Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
                 Condition:
                   StringEquals: {aws:ResourceTag/cce:role: inference}
+                  "Null": {aws:ResourceTag/cce:validation-id: "false"}
+              - Effect: Allow # a one-time Spot Instance cannot be stopped: only those may be terminated
+                Action: ec2:TerminateInstances
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/cce:role: inference
+                    aws:ResourceTag/cce:purchase-option: spot
                   "Null": {aws:ResourceTag/cce:validation-id: "false"}
 
   WatchdogScheduleGroup:

@@ -232,6 +232,27 @@ Rama `fix/a09-1-g6e-2xlarge`, creada desde `main` en `0eccb24` (merge del PR #13
 | macOS | `uv build` (wheel y sdist) y `uv run python scripts/audit_artifacts.py dist/*` | construidos; 0 hallazgos; ningún archivo de `deploy/` en la wheel ni en el sdist |
 | macOS | `uv run pytest -m dist -q` | 9 aprobadas, 1 omitida (PostgreSQL sin `CCE_TEST_POSTGRES_URL`) |
 
+### 2.14 Limpieza corregida y buscador de capacidad (encargo del usuario, 2026-12-07)
+
+Rama `fix/a09-1-capacity-retries`, desde `main` en `52af50e`. Contrato: [§1.3, §1.4 y §12 de la validación AWS](a09-1-aws-validation-automation.md#12-buscador-de-capacidad).
+
+**Limpieza (`c757280`, E-A09-55).** En las corridas reales 003 y 004, EC2 rechazó ambos tamaños por capacidad y CloudFormation empezó a borrar el stack; con `keep-stopped`, el validador informó `CLEANUP FAILED` durante `DELETE_IN_PROGRESS` y dejó el stack base en `g6e.2xlarge`. Ahora espera por `StackId` con un plazo, verifica que no queden instancias ni volúmenes, retira la clave y el registro de propiedad si siguen siendo suyos y recién entonces restituye el stack base. Regresiones: borrado en curso durante varios sondeos con ambos tamaños rechazados, `DELETE_FAILED`, plazo vencido y nombre reutilizado por otro intento.
+
+**Buscador y Spot (D-A09-12, E-A09-56 a 59).** Comando `a09-capacity-search`; `aws.purchase_option` en la solicitud; launch template Spot `one-time` en la plantilla del host; permisos acotados en el stack base; bloqueo local compartido por los dos comandos.
+
+**Evidencia S (AWS simulado, macOS).** `test_capacity_search.py` cubre la secuencia completa con cambios de zona, región y modalidad y vuelta al principio; el intervalo contado después de la limpieza; el presupuesto acumulado, también entre ejecuciones; el éxito y la validación fallida que detienen la búsqueda; modalidad sin cuota y nada elegible; rechazos que continúan y errores que detienen; el bloqueo entre procesos; Ctrl+C en la espera y durante un intento; la recuperación de procesos perdidos y de una limpieza sin verificar; y la interrupción Spot. `test_aws_validation.py` agrega Spot y los tipos de rechazo.
+
+**Evidencia A (AWS real, solo lecturas, 2026-12-07).** `validate-template` aceptó ambas plantillas. Cuota G/VT: Spot 0 en `us-east-1` y `us-west-2`; bajo demanda, 4 y 8 vCPU. `AWSServiceRoleForEC2Spot` no existe. Tarifas de gp3, IPv4 pública y NAT leídas con la Price List API.
+
+**No verificado / pendiente.** Nada se lanzó ni se cambió en AWS. Faltan la limpieza corregida y el buscador contra AWS real, los permisos IAM efectivos de Spot, una interrupción real y la validación de Q8_0. Linux local y GitHub Actions no se ejecutaron para este cambio.
+
+| Ambiente | Comando | Resultado |
+|---|---|---|
+| macOS | `cd deploy/inference/controller && uv run pytest -q -rs` | **280 aprobadas**, 1 omitida (guardia de inactividad: necesita `/proc/uptime`) |
+| macOS | `uv run pytest -q -rs` (raíz, SQLite) | **1193 aprobadas**, 670 omitidas (PostgreSQL sin servidor y opcionales), 16 deseleccionadas, 0 fallos |
+| macOS | ruff, formato y mypy de la raíz y del controlador; `mypy --strict` de `aws_validation.py` y `capacity_search.py` | sin hallazgos |
+| macOS | `build_template.py --check`; ShellCheck de `deploy/inference`; `check` de los dos comandos; `check_doc_links.py` | al día; sin hallazgos; 0 errores; `bad 0` |
+
 ## 3. Trazabilidad AC-A09-1
 
 | AC | Prueba / evidencia | Nivel | Resultado |
@@ -264,6 +285,7 @@ Rama `fix/a09-1-g6e-2xlarge`, creada desde `main` en `0eccb24` (merge del PR #13
 | 26 | `parity.sh` con `--model`, artefacto registrado y 43/50 aparte (revisión y prueba estática) | D | **pendiente** (G) |
 | 27 | §2.10 (reformulado por D-A09-09): `test_aws_validation.py` (corrida completa local, `plan` sin escrituras, reintento sin gasto, reutilización, rechazos del preflight, paridad local, offload); `test_gpu_validation.py` (offload); `tests/test_a09_aws_validation_local.py`; lecturas reales (`setup` plan, `plan`) | S, A | cumplido en S/A; primera corrida real **pendiente** (G) |
 | 28 | §2.10: identidad única CLI/boto3/hijos y cuenta verificada antes de escribir (cuenta equivocada, CLI ≠ boto3, sin credenciales, perfil ambiguo), sin GitHub ni OIDC, stack base sin confianza federada y revocación del rol de CI en simulación, limpieza solo de lo propio, parada creada con la instancia, fallo de validación ≠ fallo de limpieza (`test_aws_validation.py`); IaC y árbol sin datos reales (`test_a09_aws_validation_local.py`); plan real del stack base | S, A | cumplido en S/A; revocación real aplicada y verificada (§2.11); semántica IAM real **pendiente** (G) |
+| 29 | §2.14: `test_capacity_search.py`, `test_aws_validation.py` (Spot, rechazos y limpieza), `tests/test_a09_aws_validation_local.py` (sin Spot persistente, ejemplo ficticio) | S | cumplido en S; búsqueda real **pendiente** (G) |
 
 ## 4. Validación pendiente en GPU real
 
