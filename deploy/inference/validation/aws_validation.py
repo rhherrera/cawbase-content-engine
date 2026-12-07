@@ -30,25 +30,34 @@ an SSM tunnel) -> cleanup as the request says (keep-stopped | delete) and its ve
 interruption. Neither the quota nor the preflight guarantee capacity: a launch can still fail for lack of it (the
 failure is reported from the stack's events, read by StackId).
 
+`aws.purchase_option: spot` launches ONE one-time Spot Instance (never a persistent request). It cannot be stopped, so
+step B starts with it running, the demand start and the final stop stay NOT COVERED, the cleanup terminates it and
+deletes the stack, and an interruption by EC2 leaves the run `incomplete` (exit 1, `interruption` in outcome.json).
+`run`, `cleanup` and `setup --apply` hold a local lock per account, region and base stack (busy: exit 2). The search
+for capacity over several zones and purchase options is capacity_search.py (bin/a09-capacity-search).
+
 Exit status of `run`: 0 validated; 1 validation failed or incomplete (also a failed provisioning); 2 refused before any
 write (invalid request, identity, account, preflight: nothing claimed, nothing created); 3 request id already claimed
 (no new spend); 130 interrupted; 5 CLEANUP FAILED (whatever the validation said: resources not verified). The
 validation result and the cleanup result are printed and recorded apart (`outcome.json`, `cleanup-run.json`).
-`cleanup`: 0 cleanup verified; 5 CLEANUP FAILED. `plan`/`setup`: 0 ready (or plan written); 2 refused; 1 setup not
-verified.
+`cleanup`: 0 cleanup verified; 1 verified, but the base stack's type was not restored; 5 CLEANUP FAILED.
+`plan`/`setup`: 0 ready (or plan written); 2 refused; 1 setup not verified.
 
 Tool overrides (tests only): CCE_AWS_BIN, CCE_POLL_S, CCE_CI_CONTROLLER_TEMPLATE, CCE_CI_HOST_<NAME>_CMD,
-CCE_SERVER_LOG_CMD, CCE_MANIFEST. Needs Python >= 3.11; the wrapper runs it in the controller environment (boto3).
+CCE_SERVER_LOG_CMD, CCE_MANIFEST, CCE_DELETE_WAIT_S, CCE_IAM_SETTLE_S. Needs Python >= 3.11; the wrapper runs it in the
+controller environment (boto3).
 """
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fcntl
 import hashlib
 import importlib.util
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
@@ -59,6 +68,8 @@ import sys
 import time
 import urllib.parse
 import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -91,12 +102,30 @@ API_KEY_PREFIX = "/cce/inference/validation/"
 OWNER_PREFIX = "/cce/inference/validation-stacks/"  # which request owns each stack (created it, or adopted it by reuse)
 AMI_PARAM = "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-24.04/latest/ami-id"
 AMI_NAME = "Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 24.04)"
-G_QUOTA_CODE = "L-DB2E81BA"  # Running On-Demand G and VT instances (vCPU)
+PURCHASE_OPTIONS = ("on-demand", "spot")
+G_QUOTA_CODES = {  # vCPU; each purchase option has its own quota
+    "on-demand": "L-DB2E81BA",  # Running On-Demand G and VT instances
+    "spot": "L-3819A6DF",  # All G and VT Spot Instance Requests
+}
+SPOT_ROLE = "AWSServiceRoleForEC2Spot"  # service-linked role EC2 needs to launch Spot Instances (once per account)
+# Spot request status codes: EC2 took the instance back (interruption), or announced it (two-minute notice)
+SPOT_INTERRUPTED = (
+    "instance-terminated-no-capacity",
+    "instance-terminated-by-price",
+    "instance-terminated-capacity-oversubscribed",
+)
+SPOT_WARNED = "marked-for-termination"
+LOCK_FDS_ENV = "CCE_LOCK_FDS"  # {lock file: inherited descriptor}, from the capacity search to its children
 WATCHDOG_GRACE_MIN = 15  # the watchdog starts this long after the run's time limit
 WATCHDOG_RATE_MIN = 10
 WATCHDOG_WINDOW_H = 3
 CLEANUP_RESERVE_S = 25 * 60  # kept out of the gpu-validation budget for the in-run cleanup
+SPOT_INTERRUPTION_WAIT_S = 300  # bound of the wait for an announced interruption to happen (the notice is 2 minutes)
+LAUNCH_ACCEPTED = "EC2 accepted the launch"  # log line; the capacity search suspends the search on it
 MIN_VALIDATION_S = 600  # gpu-validation.py needs at least this long (see Run.gpu_validation)
+DELETE_WAIT_S = 2400  # bound of each wait for a stack deletion (ours or the one CloudFormation started)
+# a stack the cleanup may KEEP (after_run keep-stopped): its creation finished, so its instance is whole
+KEEPABLE = ("CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE")
 BOOT_DONE = "units installed; server started"
 DEFAULT_PROFILES = ["reference-8k-1slot", "candidate-16k-1slot", "candidate-16k-2slot"]
 CREDENTIAL_ENV = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
@@ -130,7 +159,12 @@ class RequestError(Exception):
 
 
 class Refused(Exception):
-    pass
+    """Refused before any write. `code` names the reasons another moment or combination can solve (quota,
+    not_offered, spot_role); empty: the request, the identity or the account must be fixed."""
+
+    def __init__(self, message: str, code: str = "") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 class Duplicate(Exception):
@@ -149,6 +183,10 @@ class StackCreationFailed(ValidationFailed):
         self.failure = failure
 
 
+class SpotInterrupted(ValidationFailed):
+    """EC2 took the Spot Instance back, or announced it."""
+
+
 class Interrupted(BaseException):
     pass
 
@@ -159,6 +197,38 @@ class AwsError(Exception):
         self.code = m.group(1) if m else ""
         self.rc = rc
         super().__init__(f"aws {' '.join(argv[:2])}: exit {rc}: {stderr.strip()[-400:]}")
+
+
+# explicit transient answers of AWS (throttling, service unavailable) or no answer at all (the operator's network)
+TRANSIENT_RE = re.compile(
+    r"Throttl|RequestLimitExceeded|Rate exceeded|TooManyRequests|ServiceUnavailable|Service Unavailable"
+    r"|Could not connect to the endpoint|Connection was closed before|(Read|Connect) timeout on endpoint"
+)
+
+
+def transient(exc: BaseException | None) -> bool:
+    """An AWS call (or a refusal caused by one) that failed for an explicitly transient reason."""
+    while exc is not None:
+        if isinstance(exc, subprocess.TimeoutExpired) or (isinstance(exc, AwsError) and TRANSIENT_RE.search(str(exc))):
+            return True
+        exc = exc.__cause__
+    return False
+
+
+@contextmanager
+def signals_deferred() -> Iterator[None]:
+    """SIGINT, SIGTERM and SIGHUP wait until the block ends: CreateStack (run in its own session, out of reach of the
+    terminal's Ctrl-C) is never cut between AWS accepting it and this process learning the StackId."""
+    pending: list[int] = []
+    sigs = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    old = {s: signal.signal(s, lambda n, _f: pending.append(n)) for s in sigs}
+    try:
+        yield
+    finally:
+        for s in sigs:
+            signal.signal(s, old[s])
+        if pending:
+            signal.raise_signal(pending[0])
 
 
 def _raise_interrupted(signum: int, _frame: Any) -> None:
@@ -235,6 +305,16 @@ def request_types(req: dict[str, Any]) -> list[str]:
     return list(aws["instance_types"]) if aws.get("instance_types") else [aws["instance_type"]]
 
 
+def purchase_option(req: dict[str, Any]) -> str:
+    return str(req["aws"].get("purchase_option", "on-demand"))
+
+
+def hourly_ceiling(usd_per_hour: float, option: str) -> float:
+    """The most an hour of the instance can cost: its on-demand price or, with Spot, the maximum price given to EC2:
+    the on-demand price rounded up to the four decimals of the Spot price (which can equal it, rounded)."""
+    return math.ceil(round(usd_per_hour * 10_000, 6)) / 10_000 if option == "spot" else usd_per_hour
+
+
 def aws_target(region: str | None = None, instance_type: str | None = None) -> dict[str, Any]:
     """An AWS target of the manifest (default: the primary type); with a supported `region`, also its hourly price."""
     m = manifest()
@@ -297,7 +377,7 @@ def worst_case_usd(req: dict[str, Any], usd_per_hour: float | None = None, insta
     minutes = int(req["limits"]["max_runtime_minutes"]) + WATCHDOG_GRACE_MIN + WATCHDOG_RATE_MIN
     itype = instance_type or request_types(req)[0]
     price = usd_per_hour if usd_per_hour is not None else float(aws_target(req["aws"]["region"], itype)["usd_per_hour"])
-    return round(price * minutes / 60, 2)
+    return round(hourly_ceiling(price, purchase_option(req)) * minutes / 60, 2)
 
 
 def validate_request(doc: Any) -> list[str]:
@@ -337,7 +417,8 @@ def validate_request(doc: Any) -> list[str]:
         spend = auth.get("max_spend_usd")
         if not isinstance(spend, int | float) or isinstance(spend, bool) or not 0 < spend <= 100:
             e.append("authorization.max_spend_usd: number in (0, 100]")
-    aws = _keys(top.get("aws"), "aws", {"account_id", "region"}, {"base_stack", "instance_type", "instance_types"}, e)
+    optional = {"base_stack", "instance_type", "instance_types", "purchase_option"}
+    aws = _keys(top.get("aws"), "aws", {"account_id", "region"}, optional, e)
     sequence_ok = False
     if aws:
         if not isinstance(aws.get("account_id"), str) or not ACCOUNT_RE.match(aws["account_id"]):
@@ -352,6 +433,8 @@ def validate_request(doc: Any) -> list[str]:
                 f"aws.region: one of {supported_regions()} "
                 "(manifest.json aws.instance_types.<type>.on_demand_usd_per_hour.regions)"
             )
+        if aws.get("purchase_option", "on-demand") not in PURCHASE_OPTIONS:
+            e.append(f"aws.purchase_option: one of {list(PURCHASE_OPTIONS)} (default on-demand)")
         known_types = sorted(instance_types())
         if ("instance_type" in aws) == ("instance_types" in aws):
             e.append(
@@ -417,6 +500,14 @@ def validate_request(doc: Any) -> list[str]:
             e.append('stack.after_run: "keep-stopped" (kept for A09-2) or "delete" (removed after the run)')
         if aws and "instance_types" in aws and stack.get("mode") == "reuse":
             e.append("aws.instance_types: only with stack.mode create (a reused stack already has its instance type)")
+        if aws and aws.get("purchase_option") == "spot":
+            if stack.get("mode") != "create" or stack.get("after_run") != "delete":
+                e.append(
+                    "aws.purchase_option spot: only with stack.mode create and after_run delete (a one-time Spot "
+                    "Instance cannot be stopped, kept or reused)"
+                )
+            if "instance_types" in aws:
+                e.append("aws.purchase_option spot: one aws.instance_type (no capacity sequence inside the run)")
     limits = _keys(top.get("limits"), "limits", {"max_runtime_minutes"}, {"bootstrap_timeout_minutes"}, e)
     if limits:
         _int(limits, "max_runtime_minutes", 60, 480, "limits", e)
@@ -526,15 +617,23 @@ class Aws:
         self.region = region
         self.env = aws_env(self.profile, region)
 
-    def raw(self, *args: str, timeout: float = 120) -> str:
+    def raw(self, *args: str, timeout: float = 120, own_session: bool = False) -> str:
         argv = [self.bin, *args]
-        r = subprocess.run(argv, capture_output=True, text=True, env=self.env, timeout=timeout, check=False)
+        r = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            env=self.env,
+            timeout=timeout,
+            check=False,
+            start_new_session=own_session,
+        )
         if r.returncode != 0:
             raise AwsError(list(args), r.returncode, r.stderr)
         return r.stdout
 
-    def json(self, *args: str, timeout: float = 120) -> Any:
-        out = self.raw(*args, "--output", "json", timeout=timeout).strip()
+    def json(self, *args: str, timeout: float = 120, own_session: bool = False) -> Any:
+        out = self.raw(*args, "--output", "json", timeout=timeout, own_session=own_session).strip()
         return json.loads(out) if out else {}
 
     # --- helpers used by run and cleanup ---
@@ -567,15 +666,19 @@ class Aws:
     def outputs(stack: dict[str, Any]) -> dict[str, str]:
         return {o["OutputKey"]: o["OutputValue"] for o in stack.get("Outputs", [])}
 
-    def instance_state(self, iid: str) -> str:
+    def instance(self, iid: str) -> dict[str, Any] | None:
         try:
             res = self.json("ec2", "describe-instances", "--instance-ids", iid)
         except AwsError as exc:
             if exc.code.startswith("InvalidInstanceID"):
-                return "absent"
+                return None
             raise
-        insts = [i for r in res.get("Reservations", []) for i in r.get("Instances", [])]
-        return str(insts[0]["State"]["Name"]) if insts else "absent"
+        insts: list[dict[str, Any]] = [i for r in res.get("Reservations", []) for i in r.get("Instances", [])]
+        return insts[0] if insts else None
+
+    def instance_state(self, iid: str) -> str:
+        inst = self.instance(iid)
+        return str(inst["State"]["Name"]) if inst else "absent"
 
     def get_param(self, name: str, decrypt: bool = False) -> str | None:
         try:
@@ -922,7 +1025,7 @@ def check_network(aws: Aws, vpc_id: str, subnet_id: str, az: str, instance_type:
             f"subnet {subnet_id} is in {sn.get('VpcId')}/{sn.get('AvailabilityZone')}, the request says {vpc_id}/{az}"
         )
     if not type_offered(aws, instance_type, az):
-        raise Refused(f"{instance_type} is not offered in {az}")
+        raise Refused(f"{instance_type} is not offered in {az}", "not_offered")
     rts = aws.json("ec2", "describe-route-tables", "--filters", f"Name=association.subnet-id,Values={subnet_id}").get(
         "RouteTables", []
     )
@@ -961,13 +1064,13 @@ def type_offered(aws: Aws, instance_type: str, az: str) -> bool:
     return bool(offers)
 
 
-def g_quota(aws: Aws) -> dict[str, Any]:
-    """Read-only, in the request's region: the On-Demand G and VT vCPU quota and the vCPU of the G/VT instances that
-    count against it now (pending, running, stopping)."""
+def g_quota(aws: Aws, option: str = "on-demand") -> dict[str, Any]:
+    """Read-only, in the request's region: the G and VT vCPU quota of the purchase option and what counts against it
+    now: its instances (pending, running, stopping) and, for Spot, also the open requests."""
     quota = float(
-        aws.json("service-quotas", "get-service-quota", "--service-code", "ec2", "--quota-code", G_QUOTA_CODE)["Quota"][
-            "Value"
-        ]
+        aws.json("service-quotas", "get-service-quota", "--service-code", "ec2", "--quota-code", G_QUOTA_CODES[option])[
+            "Quota"
+        ]["Value"]
     )
     res = aws.json(
         "ec2",
@@ -976,18 +1079,75 @@ def g_quota(aws: Aws) -> dict[str, Any]:
         "Name=instance-state-name,Values=pending,running,stopping",
         "Name=instance-type,Values=g*,vt*",
     )
-    insts = [i for r in res.get("Reservations", []) for i in r.get("Instances", [])]
+    insts = [
+        i
+        for r in res.get("Reservations", [])
+        for i in r.get("Instances", [])
+        if (i.get("InstanceLifecycle") == "spot") == (option == "spot")
+    ]
     used = [{"id": i["InstanceId"], "type": i["InstanceType"], "state": i["State"]["Name"]} for i in insts]
     vcpu_used = sum(
         int(i.get("CpuOptions", {}).get("CoreCount", 2)) * int(i.get("CpuOptions", {}).get("ThreadsPerCore", 2))
         for i in insts
     )
+    if option == "spot":
+        for sir in spot_requests(aws, "Name=state,Values=open"):
+            itype = str(sir.get("LaunchSpecification", {}).get("InstanceType", ""))
+            if itype.startswith(("g", "vt")):
+                used.append({"id": sir["SpotInstanceRequestId"], "type": itype, "state": "open request"})
+                vcpu_used += int(instance_types().get(itype, {}).get("vcpu", 8))
     return {
+        "purchase_option": option,
         "g_vt_vcpu_quota": quota,
         "vcpu_in_use": vcpu_used,
         "vcpu_free": quota - vcpu_used,
         "instances_in_use": used,
     }
+
+
+def require_quota(q: dict[str, Any], instance_type: str) -> None:
+    vcpu = int(instance_types()[instance_type]["vcpu"])
+    if q["vcpu_free"] < vcpu:
+        raise Refused(
+            f"quota: {q['g_vt_vcpu_quota']:g} vCPU of G/VT {q['purchase_option']} with {q['vcpu_in_use']} in use "
+            f"({q['instances_in_use']}); {instance_type} needs {vcpu}: wait for the other run or raise the quota",
+            "quota",
+        )
+
+
+def spot_requests(aws: Aws, *filters: str) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = aws.json("ec2", "describe-spot-instance-requests", "--filters", *filters).get(
+        "SpotInstanceRequests", []
+    )
+    return found
+
+
+def spot_prerequisites(aws: Aws, instance_type: str, az: str) -> dict[str, Any]:
+    """Read-only: the service-linked role EC2 Spot needs (CloudFormation's execution role cannot create it) and the
+    current Spot price in the zone. The price only informs: the launch is what confirms price and capacity."""
+    try:
+        aws.json("iam", "get-role", "--role-name", SPOT_ROLE)
+    except AwsError as exc:
+        if exc.code != "NoSuchEntity":
+            raise
+        raise Refused(
+            f"Spot: the account has no {SPOT_ROLE} role; create it once with "
+            "`aws iam create-service-linked-role --aws-service-name spot.amazonaws.com`",
+            "spot_role",
+        ) from exc
+    history = aws.json(
+        "ec2",
+        "describe-spot-price-history",
+        "--instance-types",
+        instance_type,
+        "--availability-zone",
+        az,
+        "--product-descriptions",
+        "Linux/UNIX",
+        "--start-time",
+        iso(now()),
+    ).get("SpotPriceHistory", [])
+    return {"role": SPOT_ROLE, "spot_usd_per_hour_now": float(history[0]["SpotPrice"]) if history else None}
 
 
 # EC2's answer when an Availability Zone has no capacity of a type, as CloudFormation reports it in the Host's event
@@ -1026,6 +1186,46 @@ def capacity_rejection(failure: dict[str, Any], instance_type: str, az: str) -> 
         if m.group("az") and m.group("az") != az:
             return False, f"capacity message about {m.group('az')}, the request's Availability Zone is {az}"
     return True, f"EC2 has no {instance_type} capacity in {az} (Host CREATE_FAILED, confirmed by the stack's events)"
+
+
+# Other explicit answers of EC2 to a launch that another moment can solve, as CloudFormation reports them
+REJECTIONS = (
+    ("capacity", re.compile(r"There is no Spot capacity available that matches your request", re.I)),
+    ("spot_price", re.compile(r"SpotMaxPriceTooLow|Spot request price .{0,80} is (?:lower|less) than", re.I)),
+    (
+        "quota",
+        re.compile(
+            r"VcpuLimitExceeded|requested more vCPU capacity than your current vCPU limit"
+            r"|MaxSpotInstanceCountExceeded|Max spot instance count exceeded",
+            re.I,
+        ),
+    ),
+    ("throttling", re.compile(r"RequestLimitExceeded|Request limit exceeded|Rate exceeded|Throttling", re.I)),
+)
+
+
+def launch_rejection(failure: dict[str, Any], instance_type: str, az: str) -> dict[str, Any]:
+    """Why EC2 did not launch the Host, from the stack's events: kind capacity | spot_price | quota | throttling, with
+    `confirmed` true only when every cause is the Host's and all have the same kind. Anything else is kind None: an
+    unexpected failure."""
+    confirmed, why = capacity_rejection(failure, instance_type, az)
+    if confirmed:
+        return {"kind": "capacity", "confirmed": True, "reason": why}
+    causes = [
+        e
+        for e in failure.get("failed_events", [])
+        if e.get("ResourceStatus") == "CREATE_FAILED"
+        and "cancelled" not in str(e.get("ResourceStatusReason", "")).lower()
+    ]
+    kinds = set()
+    for ev in causes:
+        host = ev.get("LogicalResourceId") == "Host" and ev.get("ResourceType") == "AWS::EC2::Instance"
+        reason = str(ev.get("ResourceStatusReason") or "")
+        kinds.add(next((k for k, rx in REJECTIONS if rx.search(reason)), None) if host else None)
+    if failure.get("events_error") or len(kinds) != 1 or None in kinds:
+        return {"kind": None, "confirmed": False, "reason": why}
+    reason = str(causes[0].get("ResourceStatusReason"))[:300]
+    return {"kind": kinds.pop(), "confirmed": True, "reason": f"EC2 rejected {instance_type} in {az}: {reason}"}
 
 
 def poll_s() -> float:
@@ -1125,6 +1325,8 @@ class Run:
         self.workdir = (workdir or ev.parent / f"{ev.name}-work").resolve()
         self.python = python or sys.executable
         self.region: str = req["aws"]["region"]  # the single source of the region
+        self.option: str = purchase_option(req)
+        self.spot: bool = self.option == "spot"
         self.aws = Aws(profile, region=self.region)
         self.id: str = req["id"]
         self.stack_name: str = req["stack"]["name"]
@@ -1151,6 +1353,7 @@ class Run:
             "region": self.region,
             "stack": self.stack_name,
             "after_run": req["stack"]["after_run"],
+            "purchase_option": self.option,
             "instance_types": self.types,
             "attempts": self.attempts,
         }
@@ -1219,13 +1422,8 @@ class Run:
         checks["base_stack"] = True
         checks["network_matches_base_stack"] = True
         # quota (not capacity): the first type must fit in the free vCPU of G/VT now; the alternative is planned below
-        q = pre["quota"] = g_quota(self.aws)
-        quota, vcpu_used, used = q["g_vt_vcpu_quota"], q["vcpu_in_use"], q["instances_in_use"]
-        if quota - vcpu_used < target["vcpu"]:
-            raise Refused(
-                f"quota: {quota:g} vCPU of G/VT with {vcpu_used} in use ({used}); {target['instance_type']} needs "
-                f"{target['vcpu']}: wait for the other run or raise the quota"
-            )
+        q = pre["quota"] = g_quota(self.aws, self.option)
+        require_quota(q, target["instance_type"])
         checks["quota"] = True
         pre["network"] = check_network(
             self.aws, net["vpc_id"], net["subnet_id"], net["availability_zone"], target["instance_type"]
@@ -1302,6 +1500,16 @@ class Run:
                 f"authorization.max_spend_usd {req['authorization']['max_spend_usd']}"
             )
         checks["price"] = True
+        pre["purchase_option"] = self.option
+        if self.spot:
+            if not base.get("template_matches"):  # its roles must allow the launch template and the termination
+                raise Refused(
+                    f"Spot: base stack {base['name']} was deployed from another validation-base.yaml: "
+                    "apply it with `setup --apply`"
+                )
+            pre["spot"] = spot_prerequisites(self.aws, target["instance_type"], net["availability_zone"])
+            pre["spot"]["max_usd_per_hour"] = hourly_ceiling(pre["price"]["usd_per_hour_used"], "spot")
+            checks["spot"] = True
         pre["attempts"] = self.planned = self.plan_attempts(pre)
         pre["tools"] = local_tools(self.aws, self.python)
         if shutil.which("session-manager-plugin") is None:
@@ -1430,6 +1638,8 @@ class Run:
             "ClientCidr": net["client_cidr"],
             "ImageId": self.record["ami"],
             "InstanceType": self.itype,  # the attempt's type: the base stack's execution role may launch only it
+            "PurchaseOption": self.option,
+            "SpotMaxPrice": f"{hourly_ceiling(self.attempt_price(), 'spot'):.4f}" if self.spot else "",
             "ServerProfile": self.req["validation"].get("server_profile", "reference-8k-1slot"),
             "ApiKeyParameterName": self.key_param,
             "HostPermissionsBoundaryArn": self.access["HostPermissionsBoundaryArn"],
@@ -1445,6 +1655,7 @@ class Run:
             "cce:template-sha256": pre["template_sha256"],
             "cce:after-run": self.req["stack"]["after_run"],
             "cce:instance-type": self.itype,
+            "cce:purchase-option": self.option,  # on the instance too: the watchdog may terminate only Spot ones
         }
         self.record["stack_parameters"] = params
         wd = {
@@ -1454,39 +1665,47 @@ class Run:
             "first_stop_at": params["WatchdogStart"],
             "until": params["WatchdogEnd"],
             "every_minutes": WATCHDOG_RATE_MIN,
+            "action": "terminate" if self.spot else "stop",
         }
         self.record["watchdog"] = wd
         save(self.ev, "watchdog.json", wd)
         # before CreateStack: a lost process leaves a record to clean by. A later attempt resets the ids of the
         # previous (deleted) stack, so a lost process finds the new stack by its claim-token tag
         self.write_owner(created_by=self.id, stack_id=None, instance_id=None, instance_type=self.itype)
-        out = self.aws.json(
-            "cloudformation",
-            "create-stack",
-            "--stack-name",
-            self.stack_name,
-            "--template-body",
-            f"file://{TEMPLATE}",
-            "--capabilities",
-            "CAPABILITY_IAM",
-            "--role-arn",
-            self.access["CfnExecutionRoleArn"],
-            "--on-failure",
-            "DELETE",
-            "--parameters",
-            json.dumps([{"ParameterKey": k, "ParameterValue": v} for k, v in params.items()]),
-            "--tags",
-            json.dumps([{"Key": k, "Value": v} for k, v in tags.items()]),
-        )
-        self.record["timeline"]["create_stack"] = now()
-        self.stack_id = str(out.get("StackId") or "") or None
-        self.record["stack_id"] = self.stack_id
-        if self.stack_id and self.alternative and self.attempt["order"] > 1:
-            self.alternative["status"] = "launched"
-        self.write_owner(stack_id=self.stack_id)
+        with signals_deferred():
+            out = self.aws.json(
+                "cloudformation",
+                "create-stack",
+                "--stack-name",
+                self.stack_name,
+                "--template-body",
+                f"file://{TEMPLATE}",
+                "--capabilities",
+                "CAPABILITY_IAM",
+                "--role-arn",
+                self.access["CfnExecutionRoleArn"],
+                "--on-failure",
+                "DELETE",
+                "--client-request-token",  # a repeated request of this attempt never creates a second stack
+                f"{self.token}-{self.attempt.get('order', 1)}",
+                "--parameters",
+                json.dumps([{"ParameterKey": k, "ParameterValue": v} for k, v in params.items()]),
+                "--tags",
+                json.dumps([{"Key": k, "Value": v} for k, v in tags.items()]),
+                own_session=True,
+            )
+            self.record["timeline"]["create_stack"] = now()
+            self.stack_id = str(out.get("StackId") or "") or None
+            self.record["stack_id"] = self.stack_id
+            if self.stack_id and self.alternative and self.attempt["order"] > 1:
+                self.alternative["status"] = "launched"
+            self.write_owner(stack_id=self.stack_id)
         if self.stack_id and arn_region(self.stack_id) != self.region:
             raise ValidationFailed(f"stack {self.stack_id} was created outside {self.region}")
-        log(f"stack {self.stack_name} requested ({self.stack_id})")
+        log(
+            f"stack {self.stack_name} requested ({self.stack_id}): {self.option} {self.itype} in "
+            f"{self.req['network']['availability_zone']}"
+        )
 
     @property
     def stack_ref(self) -> str:
@@ -1589,7 +1808,85 @@ class Run:
         save(self.ev, "watchdog.json", wd)
         log(f"watchdog armed in AWS: stop {self.iid} every {WATCHDOG_RATE_MIN} min from {iso(start)}")
 
+    # --- Spot: what EC2 launched and whether it took it back ---
+
+    def launch_accepted(self) -> None:
+        """EC2 accepted the launch: recorded with the purchase option EC2 reports, which must be the requested one."""
+        inst = self.aws.instance(str(self.iid)) or {}
+        rec = {
+            "instance_id": self.iid,
+            "instance_type": self.itype,
+            "availability_zone": self.req["network"]["availability_zone"],
+            "purchase_option": self.option,
+            "lifecycle": inst.get("InstanceLifecycle", "on-demand") if inst else None,  # not visible yet
+            "spot_request_id": inst.get("SpotInstanceRequestId"),
+            "accepted_at": iso(now()),
+        }
+        self.record["launch"] = rec
+        save(self.ev, "launch.json", rec)
+        if inst and (rec["lifecycle"] == "spot") != self.spot:
+            raise ValidationFailed(f"EC2 launched {self.iid} as {rec['lifecycle']}, the request says {self.option}")
+        log(
+            f"{LAUNCH_ACCEPTED}: {self.iid}, {self.option} {self.itype} in {rec['availability_zone']}"
+            + (f" ({rec['spot_request_id']})" if self.spot else "")
+        )
+
+    def spot_state(self) -> dict[str, Any]:
+        """Read-only: the instance and its Spot request, and what they say about an interruption."""
+        inst = self.aws.instance(str(self.iid)) or {}
+        rid = inst.get("SpotInstanceRequestId") or self.record.get("launch", {}).get("spot_request_id")
+        found = spot_requests(self.aws, f"Name=spot-instance-request-id,Values={rid}") if rid else []
+        status = found[0].get("Status", {}) if found else {}
+        rec = {
+            "instance_id": self.iid,
+            "instance_state": inst.get("State", {}).get("Name", "absent"),
+            "state_reason": inst.get("StateReason", {}).get("Code"),
+            "spot_request_id": rid,
+            "request_status": status.get("Code"),
+            "request_message": status.get("Message"),
+            "checked_at": iso(now()),
+        }
+        rec["announced"] = rec["request_status"] == SPOT_WARNED
+        rec["interrupted"] = (
+            rec["request_status"] in SPOT_INTERRUPTED or rec["state_reason"] == "Server.SpotInstanceTermination"
+        )
+        return rec
+
+    def check_interruption(self) -> None:
+        """While waiting on a Spot Instance: stop waiting as soon as EC2 says it took it back (or will)."""
+        if not (self.spot and self.iid):
+            return
+        try:
+            rec = self.spot_state()
+        except (AwsError, subprocess.TimeoutExpired) as exc:
+            if transient(exc):
+                return  # asked again at the next poll
+            raise
+        if rec["interrupted"] or rec["announced"]:
+            raise SpotInterrupted(f"Spot interruption of {self.iid}: {rec['request_status'] or rec['state_reason']}")
+
+    def verify_interruption(self) -> dict[str, Any] | None:
+        """After a failure on Spot, before the cleanup touches anything: was it an interruption? An announced one is
+        awaited (EC2 gives two minutes). `verified` only with EC2's own reason and the instance gone; None when the
+        instance shows no sign of it."""
+        if not (self.spot and self.iid):
+            return None
+        end = time.monotonic() + SPOT_INTERRUPTION_WAIT_S
+        try:
+            while True:
+                rec = self.spot_state()
+                going = rec["instance_state"] in ("shutting-down", "terminated", "absent")
+                rec["verified"] = bool(rec["interrupted"] and going)
+                if rec["verified"] or not (rec["announced"] or rec["interrupted"] or going):
+                    return rec if rec["verified"] else None
+                if time.monotonic() >= end:
+                    return rec
+                time.sleep(poll_s())
+        except (AwsError, subprocess.TimeoutExpired) as exc:
+            return {"instance_id": self.iid, "verified": False, "error": str(exc)}
+
     def bootstrap_done(self) -> bool:
+        self.check_interruption()
         text = self.on_host(self.host_cmd("BOOTSTRAP"), timeout=60)
         (self.ev / "bootstrap.log").write_text(text, encoding="utf-8")
         if BOOT_DONE in text:
@@ -1601,6 +1898,7 @@ class Run:
         return False
 
     def server_healthy(self) -> bool:
+        self.check_interruption()
         service = self.on_host(self.host_cmd("SERVICE"), timeout=60).strip()
         if service in ("failed",):
             raise ValidationFailed("cce-inference.service failed after the bootstrap")
@@ -1627,8 +1925,10 @@ class Run:
         self.iid = wait_for("the instance of the stack", self.host_id, 1200, deadline=self.deadline)
         tl["instance_created"] = now()
         self.write_owner(instance_id=self.iid)
+        self.launch_accepted()
 
         def complete() -> bool:
+            self.check_interruption()
             stack = self.aws.stack(self.stack_ref)
             if stack and stack.get("StackStatus") == "CREATE_COMPLETE":
                 self.record["outputs"] = self.aws.outputs(stack)
@@ -1649,6 +1949,7 @@ class Run:
         save(self.ev, "watchdog.json", wd)
 
         def ssm_online() -> bool:
+            self.check_interruption()
             info = self.aws.json(
                 "ssm", "describe-instance-information", "--filters", f"Key=InstanceIds,Values={self.iid}"
             ).get("InstanceInformationList", [])
@@ -1668,6 +1969,10 @@ class Run:
         self.record["first_load_gpu_offload"] = offload
         if not offload["all_layers_on_gpu"]:
             raise ValidationFailed(f"first load: not every layer on the GPU: {offload}")
+        if self.spot:  # a one-time Spot Instance cannot be stopped: the validation starts with it running
+            save(self.ev, "provision.json", self.record)
+            log(f"step A done: {self.iid} bootstrapped, first load verified on the GPU (Spot: left running)")
+            return
         # the validation starts from `stopped` (gpu-validation.py refuses anything else)
         self.aws.raw("ec2", "stop-instances", "--instance-ids", self.iid)
         wait_for("instance stopped", lambda: self.aws.instance_state(str(self.iid)) == "stopped", 900)
@@ -1722,6 +2027,7 @@ class Run:
             except StackCreationFailed as exc:
                 self.attempt["result"] = "creation_failed"
                 self.attempt["failure"] = {k: exc.failure.get(k) for k in ("status", "status_reason", "root_cause")}
+                self.attempt["launch_rejection"] = launch_rejection(exc.failure, itype, az)
                 if n == len(self.types):
                     raise
                 nxt = self.types[n]
@@ -1849,7 +2155,7 @@ class Run:
         blocked = [b for b in planned["blocked"] if not b.startswith(("quota:", "budget:"))]
         rec: dict[str, Any] = {"attempt": n, "instance_type": itype, "checked_at": iso(now())}
         vcpu = int(instance_types()[itype]["vcpu"])
-        q = rec["quota"] = g_quota(self.aws)
+        q = rec["quota"] = g_quota(self.aws, self.option)
         if q["vcpu_free"] < vcpu:
             blocked.append(
                 f"quota: {q['vcpu_free']:g} vCPU of G/VT free ({q['g_vt_vcpu_quota']:g} quota, {q['vcpu_in_use']} "
@@ -1900,13 +2206,14 @@ class Run:
             rec["change"] = "none"
             save(self.attempt_dir, "base-stack.json", rec)
             return
+        self.base_switched = True  # before the change: a lost process leaves it in the claim, `cleanup` restores it
+        self.ledger_update(base_switched=True)
         try:
             rec["deploy"] = deploy_base(self.aws, self.req, itype)
         except AwsError as exc:
             rec["change"] = f"FAILED: {exc}"
             save(self.attempt_dir, "base-stack.json", rec)
             raise ValidationFailed(f"base stack switch to {itype} failed: {exc}") from exc
-        self.base_switched = True
         after = base_stack_state(self.aws, self.req, instance_type=itype)
         rec["after"] = {k: after.get(k) for k in ("status", "ready", "instance_type", "parameters_changed")}
         rec["change"] = "verified" if after["ready"] and after.get("instance_type") == itype else "NOT VERIFIED"
@@ -1920,18 +2227,13 @@ class Run:
 
     def restore_base_type(self, cleanup_ok: bool) -> str:
         """After the run: back to the request's first type (the state `setup --apply` leaves), only once the cleanup
-        was verified."""
-        first = self.types[0]
+        was verified; otherwise the claim keeps `base_switched` and a verified `cleanup` restores it."""
         if not cleanup_ok:
-            return f"skipped: cleanup not verified; `setup --apply` restores {first} after a verified `cleanup`"
-        try:
-            deploy_base(self.aws, self.req, first)
-            after = base_stack_state(self.aws, self.req, instance_type=first)
-        except AwsError as exc:
-            return f"FAILED: {exc}; `setup --apply` restores {first}"
-        if after["ready"] and after.get("instance_type") == first:
-            return f"verified ({first})"
-        return f"FAILED: {base_not_ready(after)}"
+            return f"skipped: cleanup not verified; a verified `cleanup` restores {self.types[0]}"
+        result = restore_base(self.aws, self.req)
+        if result.startswith("verified"):
+            self.ledger_update(base_switched=False)
+        return result
 
     def attempts_outcome(self, validation: Any) -> dict[str, Any]:
         """The summary of the attempts: the type provisioned (and validated), each attempt apart, and for a capacity
@@ -1943,6 +2245,7 @@ class Run:
             "result",
             "stack_id",
             "capacity_rejection",
+            "launch_rejection",
             "cleanup",
             "cleanup_run",
             "charged_usd_upper_bound",
@@ -2016,6 +2319,8 @@ class Run:
             f"http://127.0.0.1:{self.tunnel_port}",
             "--profiles",
             " ".join(val.get("profiles", DEFAULT_PROFILES)),
+            "--purchase-option",
+            self.option,
         ]
         if "requests" in val:
             argv += ["--requests", str(val["requests"])]
@@ -2031,7 +2336,14 @@ class Run:
         with open(self.ev / "gpu-validation.log", "wb") as fh:
             p = subprocess.Popen(argv, stdout=fh, stderr=subprocess.STDOUT, env=env)
             try:
-                return p.wait(timeout=budget)
+                return self.wait_validation(p, budget)
+            except SpotInterrupted:
+                p.send_signal(signal.SIGTERM)
+                try:
+                    p.wait(timeout=900)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                raise
             except subprocess.TimeoutExpired:
                 log("gpu-validation.py exceeded its budget: SIGTERM (its own cleanup stops the instance)")
                 p.send_signal(signal.SIGTERM)
@@ -2047,6 +2359,29 @@ class Run:
                 except subprocess.TimeoutExpired:
                     p.kill()
                 raise
+
+    def wait_validation(self, p: subprocess.Popen[bytes], budget: float) -> int:
+        """gpu-validation.py's exit status; raises TimeoutExpired after `budget`, or SpotInterrupted meanwhile."""
+        if not self.spot:
+            return p.wait(timeout=budget)
+        end = time.monotonic() + budget
+        while True:
+            left = end - time.monotonic()
+            try:
+                return p.wait(timeout=max(0.0, min(left, poll_s())))
+            except subprocess.TimeoutExpired:
+                if left <= 0:
+                    raise
+            self.check_interruption()
+
+    def final_rejection(self) -> dict[str, Any]:
+        """The rejected launch classified again on the stack's FINAL events (the cleanup has finished)."""
+        try:
+            events = self.aws.stack_events(self.stack_ref)
+            failure: dict[str, Any] = {"failed_events": [e for e in events if "FAILED" in str(e.get("ResourceStatus"))]}
+        except (AwsError, subprocess.TimeoutExpired) as exc:
+            failure = {"events_error": str(exc), "failed_events": []}
+        return launch_rejection(failure, self.itype, self.req["network"]["availability_zone"])
 
     def parity_status(self) -> dict[str, Any]:
         if not self.req.get("parity"):
@@ -2072,6 +2407,7 @@ class Run:
             "region": self.region,
             "stack": self.stack_name,
             "after_run": self.req["stack"]["after_run"],
+            "purchase_option": self.option,
         }
         try:
             pre = self.preflight()
@@ -2090,9 +2426,10 @@ class Run:
             )
             report(self.ev, outcome)
             return 3
-        except (Refused, AwsError) as exc:
+        except (Refused, AwsError, subprocess.TimeoutExpired) as exc:
             save(self.ev, "preflight.json", {"refused": str(exc), "identity": self.identity or None})
             outcome |= {"validation": "refused", "exit": 2, "reason": str(exc), "cleanup_in_run": "not_needed"}
+            outcome["refusal"] = "transient" if transient(exc) else getattr(exc, "code", "") or "error"
             save(self.ev, "outcome.json", outcome)
             print(f"REFUSED (nothing claimed or created): {exc}", file=sys.stderr)
             report(self.ev, outcome)
@@ -2124,10 +2461,24 @@ class Run:
             outcome["validation"] = f"failed: {exc}"
             print(f"FAILED: {exc}", file=sys.stderr)
             code = 1
+            if self.stack_id is None and transient(exc):  # AWS never accepted the stack, for a transient reason
+                outcome["launch_rejection"] = {"kind": "transient", "confirmed": True, "reason": str(exc)[:400]}
         finally:
             for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                 signal.signal(sig, signal.SIG_IGN)  # never abort the cleanup half-way
+            if code == 1:
+                interruption = self.verify_interruption()
+                if interruption:
+                    outcome["interruption"] = interruption
+                    save(self.ev, "interruption.json", interruption)
+                if interruption and interruption["verified"]:
+                    why = interruption["request_status"] or interruption["state_reason"]
+                    outcome["validation"] = f"incomplete: Spot interruption ({why})"
             save(self.ev, "provision.json", self.record)
+            if "gpu_validation_exit" in outcome:  # durable before the cleanup, which can take long and be cut off
+                keys = ("gpu_validation_exit", "validation", "interruption")
+                done = {k: outcome.get(k) for k in keys} | {"launch": self.record.get("launch")}
+                save(self.ev, "validation.json", done)
             if code != 3:
                 cleaned = Cleanup(self.req, self.ev, aws=self.aws).main(name="cleanup-run.json")
                 outcome["cleanup_in_run"] = "verified" if cleaned == 0 else "FAILED"
@@ -2141,6 +2492,9 @@ class Run:
                     shutil.copy(self.ev / "cleanup-run.json", self.attempt_dir / target)
                 if self.base_switched:
                     outcome["base_stack_restore"] = self.restore_base_type(cleaned == 0)
+            if self.attempts and self.attempts[-1].get("result") == "creation_failed":
+                outcome["launch_rejection"] = self.final_rejection()
+            outcome["launch"] = self.record.get("launch")
             outcome |= self.attempts_outcome(outcome.get("validation"))
             save(self.ev, "attempts.json", {k: outcome.get(k) for k in ATTEMPT_KEYS})
             outcome["parity"] = self.parity_status()
@@ -2148,7 +2502,8 @@ class Run:
             if summary.exists():
                 gv = json.loads(summary.read_text())
                 outcome["gpu_validation"] = {
-                    k: gv.get(k) for k in ("outcome", "exit", "verdicts", "escalation", "profile", "final")
+                    k: gv.get(k)
+                    for k in ("outcome", "exit", "verdicts", "escalation", "profile", "final", "not_covered")
                 }
                 outcome["gpu_offload"] = gv.get("steps", {}).get("gpu_offload")
             outcome["exit"] = code
@@ -2183,7 +2538,13 @@ def report(ev: Path, outcome: dict[str, Any]) -> None:
         f"   CLEANUP:            {outcome.get('cleanup_in_run')}"
         + (f" instance={clean.get('instance')} stack={clean.get('stack_status')}" if clean else ""),
         f"   PARITY:             {(outcome.get('parity') or {}).get('status', 'pending')}",
+        f"   PURCHASE OPTION:    {outcome.get('purchase_option')}",
     ]
+    for item in (outcome.get("gpu_validation") or {}).get("not_covered") or []:
+        lines.append(f"   NOT COVERED:        {item}")
+    if (outcome.get("launch_rejection") or {}).get("confirmed"):
+        rejection = outcome["launch_rejection"]
+        lines.append(f"   LAUNCH REJECTED:    {rejection['kind']}: {rejection['reason']}"[:400])
     if outcome.get("attempts"):
         tried = " -> ".join(f"{a['instance_type']}: {a.get('result')}" for a in outcome["attempts"])
         lines.append(
@@ -2220,10 +2581,11 @@ def tags_of(obj: dict[str, Any]) -> dict[str, str]:
 
 
 class Cleanup:
-    """Stops and, if the request says delete, deletes ONLY what this request owns: the request must be claimed, the
-    stack's ownership record must name this claim (id and token: it created the stack or adopted it with reuse), the
-    stack must be that one (StackId, or the claim token tag if the process was lost before learning the id), and only
-    the concrete instance of that stack is touched. Anything else is preserved and reported."""
+    """Stops or removes ONLY what this request owns: the request must be claimed, the stack's ownership record must name
+    this claim (id and token: it created the stack or adopted it with reuse), the stack must be that one (StackId, or
+    the claim token tag if the process was lost before learning the id), and only the concrete instance of that stack
+    is touched. Anything else is preserved and reported. keep-stopped keeps a whole stack with its instance stopped;
+    with `delete`, or when the creation failed or never finished, the stack is removed and the removal verified."""
 
     def __init__(self, req: dict[str, Any], ev: Path, aws: Aws | None = None) -> None:
         self.req = req
@@ -2235,6 +2597,7 @@ class Cleanup:
         self.id: str = req["id"]
         self.stack_name: str = req["stack"]["name"]
         self.after: str = req["stack"]["after_run"]
+        self.spot: bool = purchase_option(req) == "spot"
         self.key_param = f"{API_KEY_PREFIX}{self.stack_name}/api-key"
         self.schedule = f"cce-a09-{req['id']}"
         self.ledger = LEDGER_PREFIX + req["id"]
@@ -2293,23 +2656,31 @@ class Cleanup:
                 iid = None
         return str(iid) if iid else None
 
+    def owned_state(self, iid: str, stack_id: str, rec: dict[str, Any]) -> str | None:
+        """The state of the recorded instance if it is the owned stack's (`absent` once EC2 forgot it); None when it
+        belongs to another stack: preserved, neither stopped nor counted as left over."""
+        inst = self.aws.instance(iid)
+        state = str(inst["State"]["Name"]) if inst else "absent"
+        rec["instance"] = {"id": iid, "state": state}
+        if inst and inst.get("InstanceLifecycle") == "spot":
+            rec["instance"]["lifecycle"] = "spot"
+        if inst and tags_of(inst).get("aws:cloudformation:stack-id") not in (None, stack_id):
+            rec["instance"]["preserved"] = "belongs to another stack"
+            return None
+        return state
+
     def stop_owned(self, iid: str, stack_id: str, rec: dict[str, Any], errors: list[str]) -> bool:
-        res = self.aws.json("ec2", "describe-instances", "--instance-ids", iid) if iid else {}
-        insts = [i for r in res.get("Reservations", []) for i in r.get("Instances", [])]
-        if not insts:
-            rec["instance"] = {"id": iid, "state": "absent"}
+        state = self.owned_state(iid, stack_id, rec)
+        if state is None or state == "absent":
             return True
-        inst = insts[0]
-        if tags_of(inst).get("aws:cloudformation:stack-id") not in (None, stack_id):
-            rec["instance"] = {"id": iid, "state": inst["State"]["Name"], "preserved": "belongs to another stack"}
-            return True  # not ours: neither stopped nor counted as left over
-        state = inst["State"]["Name"]
+        # a one-time Spot Instance cannot be stopped: it is terminated
+        verb = "terminate" if rec["instance"].get("lifecycle") == "spot" else "stop"
         if state in ("pending", "running"):
             try:
-                self.aws.raw("ec2", "stop-instances", "--instance-ids", iid)
-                rec["stopped_by_cleanup"] = iid
+                self.aws.raw("ec2", f"{verb}-instances", "--instance-ids", iid)
+                rec["terminated_by_cleanup" if verb == "terminate" else "stopped_by_cleanup"] = iid
             except AwsError as exc:
-                errors.append(f"stop_instances_failed {iid}: {exc}")
+                errors.append(f"{verb}_instances_failed {iid}: {exc}")
         try:
             final = wait_for(
                 f"{iid} stopped",
@@ -2336,15 +2707,23 @@ class Cleanup:
                     return False
 
             def gone() -> str | bool:
-                s = self.aws.stack(stack_id)
+                try:
+                    s = self.aws.stack(stack_id)
+                except (AwsError, subprocess.TimeoutExpired) as exc:
+                    if transient(exc):
+                        return False  # asked again at the next poll, within the same bound
+                    raise
                 if s is None:
                     return "deleted"
                 return "failed" if str(s.get("StackStatus")) == "DELETE_FAILED" else False
 
             try:
-                result = wait_for("stack deleted", gone, 2400)
+                result = wait_for(
+                    f"the deletion of {stack_id}", gone, float(os.environ.get("CCE_DELETE_WAIT_S", DELETE_WAIT_S))
+                )
             except ValidationFailed as exc:
                 errors.append(str(exc))
+                rec["stack_status"] = str((self.aws.stack(stack_id) or {}).get("StackStatus", "DELETE_COMPLETE"))
                 return False
             if result == "deleted":
                 break
@@ -2361,6 +2740,97 @@ class Cleanup:
             "ec2", "describe-volumes", "--filters", f"Name=tag:aws:cloudformation:stack-id,Values={stack_id}"
         )
         return [v["VolumeId"] for v in res.get("Volumes", [])]
+
+    def instances_left(self, stack_id: str) -> list[dict[str, str]]:
+        """Instances of the stack (by its StackId tag) in any state but terminated."""
+        tag = f"Name=tag:aws:cloudformation:stack-id,Values={stack_id}"
+        res = self.aws.json("ec2", "describe-instances", "--filters", tag)
+        insts = [i for r in res.get("Reservations", []) for i in r.get("Instances", [])]
+        return [
+            {"id": i["InstanceId"], "state": i["State"]["Name"]} for i in insts if i["State"]["Name"] != "terminated"
+        ]
+
+    def spot_requests_of(self, stack_id: str, iid: str | None) -> list[dict[str, Any]]:
+        """Open or active Spot requests of the owned stack: those of its security group (only this stack uses it; its
+        id is in the events, also after the deletion) and the one that launched its instance."""
+        live = "Name=state,Values=open,active"
+        groups = {
+            str(e["PhysicalResourceId"])
+            for e in self.aws.stack_events(stack_id)
+            if e.get("LogicalResourceId") == "EndpointSecurityGroup"
+            and str(e.get("PhysicalResourceId") or "").startswith("sg-")
+        }
+        found = [
+            r
+            for g in sorted(groups)
+            for r in spot_requests(self.aws, f"Name=network-interface.group-id,Values={g}", live)
+        ]
+        if iid:
+            found += spot_requests(self.aws, f"Name=instance-id,Values={iid}", live)
+        return list({r["SpotInstanceRequestId"]: r for r in found}.values())
+
+    def cancel_spot_requests(self, stack_id: str, iid: str | None, rec: dict[str, Any]) -> None:
+        """Before removing anything: no request of this attempt may launch an instance later. Cancelling does not
+        terminate a running instance (the removal does)."""
+        ids = [r["SpotInstanceRequestId"] for r in self.spot_requests_of(stack_id, iid)]
+        if ids:
+            self.aws.raw("ec2", "cancel-spot-instance-requests", "--spot-instance-request-ids", *ids)
+        rec["spot_requests_cancelled"] = ids
+
+    def remove(
+        self,
+        owner: dict[str, Any],
+        stack: dict[str, Any] | None,
+        iid: str | None,
+        rec: dict[str, Any],
+        errors: list[str],
+    ) -> bool:
+        """Remove the owned stack and verify it: deleted by StackId (a deletion CloudFormation already started is
+        awaited, with a bound, never repeated on top), no instance or volume of it left, and only then the API key and
+        the ownership record of the name are released. The claim (audit record) always stays. False with the reason
+        in `errors` when the bound expires or the deletion fails: `cleanup` can be repeated."""
+        stack_id = str(owner["stack_id"] or "")
+        deleting = stack is not None and str(stack.get("StackStatus")) == "DELETE_IN_PROGRESS"
+        if self.spot and stack_id:
+            self.cancel_spot_requests(stack_id, iid, rec)
+        # an instance of a stack being deleted is already being terminated by CloudFormation: nothing to stop
+        if iid and deleting:
+            self.owned_state(iid, stack_id, rec)
+        stopped = self.stop_owned(iid, stack_id, rec, errors) if iid and not deleting else True
+        deleted = self.delete_stack(stack_id, rec, errors) if (stack is not None and stack_id) else True
+        if not deleted and deleting and iid:  # the awaited deletion did not finish: at least nothing keeps running
+            stopped = self.stop_owned(iid, stack_id, rec, errors)
+        rec["instances_stopped"], rec["stack_deleted"] = stopped, deleted
+        rec.setdefault("stack_status", "absent")
+        vols = self.volumes_left(stack_id) if stack_id else []
+        left = self.instances_left(stack_id) if stack_id else []
+        ours = bool(iid) and "preserved" not in rec.get("instance", {})
+        final = self.aws.instance_state(str(iid)) if ours else "absent"
+        rec["volumes_left"], rec["instances_left"], rec["instance_final"] = vols, left, final
+        if vols or left or final not in ("terminated", "absent"):
+            errors.append(f"resources_left: instance {iid} {final}, instances {left}, volumes {vols}")
+        ok = stopped and deleted and not vols and not left and final in ("terminated", "absent")
+        if self.spot and stack_id:
+            rec["spot_requests_left"] = [r["SpotInstanceRequestId"] for r in self.spot_requests_of(stack_id, iid)]
+            if rec["spot_requests_left"]:
+                errors.append(f"spot_requests_left: {rec['spot_requests_left']}")
+                ok = False
+        if ok:
+            self.release(owner, rec)
+        return ok
+
+    def release(self, owner: dict[str, Any], rec: dict[str, Any]) -> None:
+        """The parameters are per stack NAME: released only if the name is free and the ownership record is still
+        this claim's (read again now: the removal may have taken long)."""
+        current = owner_record(self.aws, self.stack_name)
+        mine = bool(current) and all((current or {}).get(k) == owner.get(k) for k in ("owner_id", "token"))
+        if self.aws.stack(self.stack_name) is not None or not mine:
+            rec["api_key_parameter_deleted"] = False
+            rec["owner_record"] = "kept: the stack name belongs to another attempt"
+            return
+        rec["api_key_parameter_deleted"] = self.aws.delete_param(self.key_param)
+        self.aws.delete_param(OWNER_PREFIX + self.stack_name)  # nothing left to own
+        rec["owner_record"] = "deleted"
 
     def main(self, name: str = "cleanup.json") -> int:
         self.ev.mkdir(parents=True, exist_ok=True)
@@ -2383,36 +2853,27 @@ class Cleanup:
                 return 0
             stack_id = str(owner["stack_id"] or "")
             rec["stack_id"] = stack_id
-            rec["stack_status_before"] = stack.get("StackStatus") if stack else "absent"
+            before = str(stack.get("StackStatus")) if stack else "absent"
+            rec["stack_status_before"] = before
             iid = self.instance_of(owner, stack)
-            stopped = self.stop_owned(iid, stack_id, rec, errors) if iid else True
-            rec["instances_stopped"] = stopped
-            if self.after == "delete":
-                deleted = self.delete_stack(stack_id, rec, errors) if (stack is not None and stack_id) else True
-                rec["stack_deleted"] = deleted
-                vols = self.volumes_left(stack_id) if stack_id else []
-                ours = bool(iid) and "preserved" not in rec.get("instance", {})
-                final = self.aws.instance_state(str(iid)) if ours else "absent"
-                rec["volumes_left"], rec["instance_final"] = vols, final
-                if vols or final not in ("terminated", "absent"):
-                    errors.append(f"resources_left: instance {iid} {final}, volumes {vols}")
-                ok = stopped and deleted and not vols and final in ("terminated", "absent")
-                if ok and self.aws.stack(self.stack_name) is None:  # parameters are per NAME: only if it is free
-                    rec["api_key_parameter_deleted"] = self.aws.delete_param(self.key_param)
-                    self.aws.delete_param(OWNER_PREFIX + self.stack_name)  # nothing left to own
-                    rec["owner_record"] = "deleted"
-                elif ok:
-                    rec["api_key_parameter_deleted"] = False  # the name now belongs to another stack: kept
-            else:
-                after = self.aws.stack(stack_id) if stack_id else None
+            # keep-stopped keeps a whole stack (its creation finished). A failed creation (CloudFormation is deleting
+            # it: --on-failure DELETE), one interrupted half-way or a stack already gone leaves nothing to keep: it
+            # is removed and its removal verified, as with `delete`
+            keep = self.after == "keep-stopped" and before in KEEPABLE
+            rec["action"] = "keep" if keep else "remove"
+            if keep:
+                assert stack is not None
+                ok = rec["instances_stopped"] = self.stop_owned(iid, stack_id, rec, errors) if iid else True
+                after = self.aws.stack(stack_id)
                 rec["stack_status"] = after.get("StackStatus") if after else "absent"
-                in_progress = after is not None and str(after.get("StackStatus")).endswith("_IN_PROGRESS")
-                if in_progress:
-                    errors.append(f"stack_in_progress: {rec['stack_status']}")
-                rec["kept"] = bool(after) and stopped
-                ok = stopped and not in_progress
+                if rec["stack_status"] not in KEEPABLE:  # it changed while we stopped the instance
+                    errors.append(f"stack_not_kept: {before} became {rec['stack_status']}")
+                    ok = False
+                rec["kept"] = ok
                 if after:
                     rec["residual"] = "EBS of the stopped stack (root + weights) until it is deleted"
+            else:
+                ok = self.remove(owner, stack, iid, rec, errors)
             # runner watchdog (reused stacks) removed only once the instance is verified stopped; the in-stack one
             # goes with the stack (delete) or ends at its EndDate (keep-stopped)
             rec["watchdog"] = self.disarm() if ok else "kept_armed"
@@ -2446,12 +2907,20 @@ class Cleanup:
         except AwsError as exc:
             return "no_runner_schedule" if exc.code == "ResourceNotFoundException" else f"disarm_failed: {exc}"
 
-    def update_ledger(self, outcome: str) -> None:
+    def restore_base(self) -> str | None:
+        """After a verified `cleanup`: the base stack's type, if this claim's run switched it and did not restore it
+        (its own cleanup failed, or the process was lost). None: nothing to restore."""
+        claim = json.loads(self.aws.get_param(self.ledger) or "null")
+        if not isinstance(claim, dict) or not claim.get("base_switched"):
+            return None
+        return restore_base(self.aws, self.req)
+
+    def update_ledger(self, outcome: str, **fields: Any) -> None:
         try:
             current = json.loads(self.aws.get_param(self.ledger) or "null")
             if not isinstance(current, dict):
                 return  # never create a claim from the cleanup
-            current.update(cleanup_job=outcome, updated_at=iso(now()))
+            current.update(fields, cleanup_job=outcome, updated_at=iso(now()))
             tmp = self.ev / ".ledger.json"
             tmp.write_text(json.dumps(current, separators=(",", ":")), encoding="utf-8")
             self.aws.put_param(self.ledger, tmp, overwrite=True)
@@ -2548,8 +3017,24 @@ def deploy_base(aws: Aws, req: dict[str, Any], instance_type: str | None = None)
         "--parameter-overrides",
         *overrides,
         timeout=1800,
+        own_session=True,  # out of reach of the terminal's Ctrl-C: an update is never left half-watched
     )
     return "no_changes" if "No changes to deploy" in out_text else "created_or_updated"
+
+
+def restore_base(aws: Aws, req: dict[str, Any]) -> str:
+    """The base stack back at the request's first type, verified (no deployment when it already is)."""
+    first = request_types(req)[0]
+    try:
+        state = base_stack_state(aws, req, instance_type=first)
+        if not (state["ready"] and state.get("instance_type") == first):
+            deploy_base(aws, req, first)
+            state = base_stack_state(aws, req, instance_type=first)
+    except (AwsError, subprocess.TimeoutExpired) as exc:
+        return f"FAILED: {exc}; `setup --apply` restores {first}"
+    if state["ready"] and state.get("instance_type") == first:
+        return f"verified ({first})"
+    return f"FAILED: {base_not_ready(state)}"
 
 
 def setup(aws: Aws, req: dict[str, Any], python: str, out: Path, apply: bool) -> int:
@@ -2654,7 +3139,9 @@ def plan(run: Run) -> int:
                     "quota",
                     "network",
                     "ami",
+                    "purchase_option",
                     "price",
+                    "spot",
                     "parity",
                     "worst_case_instance_usd",
                     "attempts",
@@ -2672,9 +3159,46 @@ def plan(run: Run) -> int:
 # --- CLI -----------------------------------------------------------------------------------------------------------
 
 
+def state_root() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "cce-inference"
+
+
 def state_dir(rid: str) -> Path:
-    base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
-    return base / "cce-inference" / "a09-validation" / rid
+    return state_root() / "a09-validation" / rid
+
+
+class LockBusy(Exception):
+    pass
+
+
+def base_lock_path(account: str, region: str, base_stack: str) -> Path:
+    return state_root() / "locks" / f"{account}-{region}-{base_stack}.lock"
+
+
+def acquire_lock(path: Path, what: str) -> int:
+    """An exclusive lock of this machine, held until the process ends (the kernel releases it, also after a SIGKILL).
+    A process started by the capacity search inherits its descriptor (CCE_LOCK_FDS): it uses the same lock, which
+    stays held while either of them lives. Raises LockBusy, naming the holder."""
+    inherited = json.loads(os.environ.get(LOCK_FDS_ENV, "{}")).get(str(path))
+    if inherited is not None:
+        try:
+            here, there = os.fstat(int(inherited)), path.stat()
+            if (here.st_dev, here.st_ino) == (there.st_dev, there.st_ino):
+                fcntl.flock(int(inherited), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return int(inherited)
+        except OSError:
+            pass  # not this lock after all: taken like anybody else
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        holder = os.read(fd, 400).decode("utf-8", "replace").strip()
+        os.close(fd)
+        raise LockBusy(f"{path.name} is held by another process ({holder or 'unknown'})") from None
+    os.ftruncate(fd, 0)
+    os.pwrite(fd, f"pid {os.getpid()}, {what}, since {iso(now())}\n".encode(), 0)
+    return fd
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2730,6 +3254,15 @@ def main(argv: list[str] | None = None) -> int:
     if inside_checkout(ev):
         print("REFUSED: the evidence directory must be outside the checkout", file=sys.stderr)
         return 2
+    if a.cmd in ("run", "cleanup") or (a.cmd == "setup" and a.apply):  # one writer per base stack at a time
+        try:
+            acquire_lock(
+                base_lock_path(req["aws"]["account_id"], req["aws"]["region"], req["aws"]["base_stack"]),
+                f"{a.cmd} {req['id']}",
+            )
+        except LockBusy as exc:
+            print(f"REFUSED (nothing read or written in AWS): the base stack is in use: {exc}", file=sys.stderr)
+            return 2
     if a.cmd == "setup":
         return setup(aws, req, a.python, ev, a.apply)
     if a.cmd == "cleanup":
@@ -2743,13 +3276,18 @@ def main(argv: list[str] | None = None) -> int:
         save(ev, "identity.json", ident)
         cl = Cleanup(req, ev, aws=aws)
         rc = cl.main()
-        cl.update_ledger("verified" if rc == 0 else "FAILED")
+        restored = cl.restore_base() if rc == 0 else None
+        done = {"base_switched": False} if restored and restored.startswith("verified") else {}
+        cl.update_ledger("verified" if rc == 0 else "FAILED", **done)
         redact(ev, [])
+        if restored:
+            save(ev, "base-stack-restore.json", {"result": restored})
+            print(f"   BASE STACK TYPE: restore {restored}")
         print(
             f"   CLEANUP: {'verified' if rc == 0 else 'FAILED'} ({req['aws']['region']}, {req['stack']['after_run']}); "
             f"evidence: {ev}"
         )
-        return rc
+        return 1 if restored and not restored.startswith("verified") else rc
     workdir = Path(a.workdir).expanduser() if a.workdir else ev.parent / f"{ev.name}-work"
     run = Run(req, ev, workdir, a.python, a.profile)
     run.aws = aws  # the same session (identity and region) the request was validated with

@@ -41,6 +41,19 @@ Parameters:
       Validation target (pending): __INSTANCE_TYPE__ with __MODEL_ID__; the other allowed types are its capacity
       alternatives (manifest.json aws.instance_types: same GPU, model and profile). The whole model must fit in
       VRAM (-ngl all --fit off): if it does not, the server fails explicitly.
+  PurchaseOption:
+    Type: String
+    Default: on-demand
+    AllowedValues: [on-demand, spot]
+    Description: >-
+      spot launches ONE one-time Spot Instance through a launch template (never a persistent request): an interruption
+      terminates it and nothing relaunches it. A one-time Spot Instance cannot be stopped, so its shutdown and its
+      watchdog terminate it; the stop/start cycle of the controller needs on-demand.
+  SpotMaxPrice:
+    Type: String
+    Default: ""
+    AllowedPattern: "^([0-9]{1,3}[.][0-9]{1,6})?$"
+    Description: Only with spot, USD per hour the Spot Instance may cost at most. Empty, the current Spot price.
   ServerProfile:
     Type: String
     Default: reference-8k-1slot
@@ -106,6 +119,8 @@ Conditions:
   HasClientCidr: !Not [!Equals [!Ref ClientCidr, ""]]
   HasHostBoundary: !Not [!Equals [!Ref HostPermissionsBoundaryArn, ""]]
   HasWatchdog: !Not [!Equals [!Ref WatchdogStart, ""]]
+  IsSpot: !Equals [!Ref PurchaseOption, spot]
+  HasSpotMaxPrice: !Not [!Equals [!Ref SpotMaxPrice, ""]]
 
 Resources:
   EndpointSecurityGroup:
@@ -190,13 +205,35 @@ Resources:
       Tags:
         - {Key: Name, Value: !Sub "${AWS::StackName}-weights"}
 
+  SpotLaunchTemplate: # AWS::EC2::Instance has no market options of its own: they come from a launch template
+    Type: AWS::EC2::LaunchTemplate
+    Condition: IsSpot
+    Properties:
+      TagSpecifications:
+        - ResourceType: launch-template
+          Tags:
+            - {Key: Name, Value: !Sub "${AWS::StackName}-spot"}
+            - {Key: cce:role, Value: inference}
+      LaunchTemplateData:
+        InstanceMarketOptions:
+          MarketType: spot
+          SpotOptions:
+            SpotInstanceType: one-time
+            InstanceInterruptionBehavior: terminate
+            MaxPrice: !If [HasSpotMaxPrice, !Ref SpotMaxPrice, !Ref AWS::NoValue]
+
   Host:
     Type: AWS::EC2::Instance
     Properties:
+      LaunchTemplate: !If
+        - IsSpot
+        - LaunchTemplateId: !Ref SpotLaunchTemplate
+          Version: !GetAtt SpotLaunchTemplate.LatestVersionNumber
+        - !Ref AWS::NoValue
       ImageId: !Ref ImageId
       InstanceType: !Ref InstanceType
       IamInstanceProfile: !Ref HostProfile
-      InstanceInitiatedShutdownBehavior: stop
+      InstanceInitiatedShutdownBehavior: !If [IsSpot, terminate, stop]
       MetadataOptions:
         HttpTokens: required
         HttpEndpoint: enabled
@@ -233,7 +270,7 @@ Resources:
     Properties:
       Name: !Sub "${AWS::StackName}-watchdog"
       GroupName: !Ref WatchdogScheduleGroup
-      Description: Stops the validation instance after the job's time limit, independently of the runner
+      Description: Stops (Spot, terminates) the validation instance after the job's time limit, independently of the runner
       ScheduleExpression: rate(10 minutes)
       ScheduleExpressionTimezone: UTC
       StartDate: !Ref WatchdogStart
@@ -241,7 +278,10 @@ Resources:
       FlexibleTimeWindow: {Mode: "OFF"}
       State: ENABLED
       Target:
-        Arn: arn:aws:scheduler:::aws-sdk:ec2:stopInstances
+        Arn: !If
+          - IsSpot
+          - arn:aws:scheduler:::aws-sdk:ec2:terminateInstances
+          - arn:aws:scheduler:::aws-sdk:ec2:stopInstances
         RoleArn: !Ref WatchdogRoleArn
         Input: !Sub '{"InstanceIds": ["${Host}"]}'
         RetryPolicy: {MaximumRetryAttempts: 5, MaximumEventAgeInSeconds: 3600}

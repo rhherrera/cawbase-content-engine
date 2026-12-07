@@ -1765,3 +1765,303 @@ def test_review_checks_quota_after_the_switch_before_the_alternative_launch(cs: 
     switch = calls.index(["cloudformation", "deploy"], first + 1)
     alternative = calls.index(["cloudformation", "create-stack"], first + 1)
     assert ["service-quotas", "get-service-quota"] in calls[switch + 1 : alternative]
+
+
+# --- a deletion CloudFormation started on its own (--on-failure DELETE) is awaited, verified and then released -----------
+
+
+def name_params(doc: dict[str, Any]) -> tuple[str, str]:
+    """The per-name parameters of a request's stack: the API key and the ownership record."""
+    name = doc["stack"]["name"]
+    return f"{ci.API_KEY_PREFIX}{name}/api-key", ci.OWNER_PREFIX + name
+
+
+def keep(name: str) -> dict[str, str]:
+    return {"name": name, "mode": "create", "after_run": "keep-stopped"}
+
+
+@pytest.mark.parametrize("after_run", ["keep-stopped", "delete"])
+def test_both_sizes_rejected_while_cloudformation_is_still_deleting(cs: CiSim, after_run: str):
+    """Regression of the real runs 003 and 004: both sizes rejected for capacity and the second stack still
+    DELETE_IN_PROGRESS for several polls when the cleanup starts. It is awaited by StackId, verified (no instance, no
+    volume), its key and ownership record are released, the claim stays, and only then the base stack is restored."""
+    seq_sim(cs)
+    doc = seq_request(stack={**keep("cce-inference-a09-1-sim-seq"), "after_run": after_run})
+    r = cs.run_ci(cs.write_request(doc), env={"FAKE_AWS_CREATE_FAIL": "1", "FAKE_AWS_DELETE_POLLS": "6"})
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "CLEANUP FAILED" not in r.stdout + r.stderr
+    out, clean = cs.evj("outcome.json"), cs.evj("cleanup-run.json")
+    assert [p["InstanceType"] for p in created_params(cs)] == SEQ
+    assert out["cleanup_in_run"] == "verified" and "not have sufficient g6e.2xlarge" in out["validation"]
+    assert clean["stack_status_before"] == "DELETE_IN_PROGRESS" and clean["stack_status"] == "DELETE_COMPLETE"
+    assert clean["action"] == "remove" and "kept" not in clean
+    assert clean["volumes_left"] == [] and clean["instances_left"] == [] and cs.state()["volumes"] == {}
+    sid = out["attempts"][1]["stack_id"]
+    assert clean["stack_id"] == sid and cs.calls_of("delete-stack") == 0  # awaited, never deleted on top
+    key, owner = name_params(doc)
+    params = cs.state()["params"]
+    assert key not in params and owner not in params and clean["owner_record"] == "deleted"
+    claim = json.loads(params[ci.LEDGER_PREFIX + doc["id"]]["Value"])
+    assert claim["cleanup"] == "verified" and claim["base_switched"] is False  # the audit record stays
+    assert out["base_stack_restore"] == "verified (g6e.xlarge)" and base_type(cs) == "g6e.xlarge"
+    calls = [c["argv"] for c in cs.calls()]
+    restore = max(i for i, a in enumerate(calls) if a[:2] == ["cloudformation", "deploy"])
+    volumes = max(i for i, a in enumerate(calls) if a[:2] == ["ec2", "describe-volumes"])
+    assert volumes < restore  # restored only after the verification
+
+
+def test_an_automatic_deletion_that_fails_is_an_error_and_cleanup_recovers_it(cs: CiSim):
+    """The second size's automatic deletion ends DELETE_FAILED (and the retry too): exit 5, everything needed to
+    recover stays (claim, ownership, key), the base stack is not touched. `cleanup` then finishes: stack deleted,
+    parameters released and the base stack's type restored."""
+    seq_sim(cs)
+    doc = seq_request(stack=keep("cce-inference-a09-1-sim-seq"))
+    req = cs.write_request(doc)
+    env = {
+        "FAKE_AWS_CREATE_FAIL": "1",
+        "FAKE_AWS_DELETE_POLLS": "3",
+        "FAKE_AWS_FAILED_DELETE": "g6e.2xlarge",
+        "FAKE_AWS_DELETE_FAIL": "1",
+    }
+    r = cs.run_ci(req, env=env)
+    assert r.returncode == 5, r.stdout + r.stderr
+    out, clean = cs.evj("outcome.json"), cs.evj("cleanup-run.json")
+    assert out["cleanup_in_run"] == "FAILED" and clean["stack_status"] == "DELETE_FAILED"
+    assert clean["volumes_left"] == ["vol-0simweights"] and "stack_not_deleted: DELETE_FAILED" in clean["errors"]
+    assert out["base_stack_restore"].startswith("skipped") and base_type(cs) == "g6e.2xlarge"
+    key, owner = name_params(doc)
+    assert key in cs.state()["params"] and owner in cs.state()["params"]
+    r = cs.cleanup(req, cs.tmp / "ev-cleanup")
+    assert r.returncode == 0, r.stdout + r.stderr
+    clean = cs.evj("cleanup.json", cs.tmp / "ev-cleanup")
+    assert clean["stack_status_before"] == "DELETE_FAILED" and clean["stack_status"] == "DELETE_COMPLETE"
+    assert "BASE STACK TYPE: restore verified (g6e.xlarge)" in r.stdout and base_type(cs) == "g6e.xlarge"
+    assert key not in cs.state()["params"] and owner not in cs.state()["params"]
+    deploys = cs.calls_of("cloudformation", "deploy")
+    assert cs.cleanup(req, cs.tmp / "ev-again").returncode == 0  # idempotent: nothing left, nothing restored again
+    assert cs.calls_of("cloudformation", "deploy") == deploys
+
+
+def test_an_automatic_deletion_that_does_not_finish_in_time_is_recoverable(cs: CiSim):
+    doc = request(stack=keep("cce-inference-a09-slow"))
+    req = cs.write_request(doc)
+    env = {"FAKE_AWS_CREATE_FAIL": "1", "FAKE_AWS_DELETE_POLLS": "-1", "CCE_DELETE_WAIT_S": "1"}
+    r = cs.run_ci(req, env=env)
+    assert r.returncode == 5 and "CLEANUP FAILED: repeat" in r.stdout, r.stdout + r.stderr
+    clean = cs.evj("cleanup-run.json")
+    assert clean["stack_status"] == "DELETE_IN_PROGRESS" and any("timed out" in e for e in clean["errors"])
+    key, owner = name_params(doc)
+    assert key in cs.state()["params"] and owner in cs.state()["params"]
+    cs.patch_state(lambda s: s["stacks"][doc["stack"]["name"]].update(polls_left=3))  # AWS finishes later
+    r = cs.cleanup(req, cs.tmp / "ev-cleanup")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert cs.evj("cleanup.json", cs.tmp / "ev-cleanup")["stack_status"] == "DELETE_COMPLETE"
+    assert key not in cs.state()["params"] and owner not in cs.state()["params"]
+
+
+@pytest.mark.parametrize("owner", ["mine", "other"])
+def test_a_stack_name_taken_by_another_attempt_is_preserved(cs: CiSim, owner: str):
+    """The owned stack is still being deleted and its NAME already belongs to another attempt's stack: the owned one is
+    awaited by StackId; the other stack, its instance, the key and the ownership record of the name are kept."""
+    doc = request(stack=keep("cce-inference-a09-shared"))
+    name = doc["stack"]["name"]
+    other = seed_foreign_stack(cs, name)
+    old = f"arn:aws:cloudformation:us-east-1:000000000000:stack/{name}/old"
+    claim_and_owner(cs, doc, owner_id=doc["id"] if owner == "mine" else "a09-1-later-002", stack_id=old)
+    key, owner_param = name_params(doc)
+
+    def pre(s: dict[str, Any]) -> None:
+        s["deleted_stacks"] = {old: {"id": old, "status": "DELETE_IN_PROGRESS", "polls_left": 4}}
+        s["params"][key] = {"Value": "the-other-attempts-key", "Type": "SecureString"}
+
+    cs.patch_state(pre)
+    r = cs.cleanup(cs.write_request(doc), cs.tmp / "ev-cleanup")
+    assert r.returncode == 0, r.stdout + r.stderr
+    clean = cs.evj("cleanup.json", cs.tmp / "ev-cleanup")
+    if owner == "mine":
+        assert clean["stack_id"] == old and clean["stack_status"] == "DELETE_COMPLETE"
+        assert clean["owner_record"].startswith("kept") and clean["api_key_parameter_deleted"] is False
+    else:
+        assert clean["ownership"].startswith("not_owned")
+    assert_untouched(cs, name, other)
+    assert key in cs.state()["params"] and owner_param in cs.state()["params"]
+
+
+def test_an_interruption_while_the_stack_is_being_created_cancels_it(cs: CiSim):
+    """Ctrl-C with keep-stopped before the creation finished: there is no whole instance to keep, so the pending
+    creation is cancelled (deleted by StackId) and verified; nothing can launch later."""
+    doc = request(stack=keep("cce-inference-a09-pending"))
+    p = subprocess.Popen(
+        [sys.executable, str(CI_SCRIPT), *cs.run_args(cs.write_request(doc))],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env={**cs.env, "FAKE_AWS_CREATE_DELAY_S": "6"},
+    )
+    wait_until(lambda: doc["stack"]["name"] in cs.state()["stacks"], timeout=120)
+    p.send_signal(signal.SIGINT)
+    out, _ = p.communicate(timeout=300)
+    assert p.returncode == 130, out
+    clean = cs.evj("cleanup-run.json")
+    assert clean["stack_status_before"] == "CREATE_IN_PROGRESS" and clean["stack_status"] == "DELETE_COMPLETE"
+    time.sleep(7)  # the simulated CloudFormation would have finished the creation by now
+    assert cs.state()["instances"] == {} and cs.host_state() == "stopped"
+
+
+# --- Spot (aws.purchase_option) and the launch rejections ---------------------------------------------------------------
+
+
+def spot_request(rid: str = "a09-1-sim-spot", **aws: Any) -> dict[str, Any]:
+    doc = request(rid)
+    doc["aws"] |= {"purchase_option": "spot", **aws}
+    return doc
+
+
+def spot_ready(cs: CiSim) -> None:
+    role = {"Arn": f"arn:aws:iam::{ACCOUNT}:role/{ci.SPOT_ROLE}"}
+    cs.patch_state(lambda s: (s.update(spot_quota=4.0), s["roles"].update({ci.SPOT_ROLE: role})))
+
+
+@pytest.mark.parametrize(
+    ("mutate", "error"),
+    [
+        (lambda d: d["aws"].update(purchase_option="persistent"), "aws.purchase_option: one of"),
+        (lambda d: d["stack"].update(after_run="keep-stopped"), "only with stack.mode create and after_run delete"),
+        (lambda d: d["stack"].update(mode="reuse"), "only with stack.mode create and after_run delete"),
+        (
+            lambda d: (d["aws"].pop("instance_type"), d["aws"].update(instance_types=["g6e.xlarge", "g6e.2xlarge"])),
+            "one aws.instance_type",
+        ),
+    ],
+)
+def test_a_spot_request_cannot_be_kept_reused_or_sequenced(mutate: Any, error: str):
+    doc = spot_request()
+    assert ci.validate_request(doc) == []
+    mutate(doc)
+    assert any(error in e for e in ci.validate_request(doc)), ci.validate_request(doc)
+
+
+@pytest.mark.parametrize(
+    ("case", "code", "expect"),
+    [
+        ("quota", "quota", "0 vCPU of G/VT spot"),
+        ("open-request", "quota", "open request"),
+        ("role", "spot_role", "create-service-linked-role"),
+        ("old-base", "error", "another validation-base.yaml"),
+    ],
+)
+def test_spot_prerequisites_are_refused_before_any_write(cs: CiSim, case: str, code: str, expect: str):
+    spot_ready(cs)
+
+    def patch(s: dict[str, Any]) -> None:
+        if case == "quota":
+            s["spot_quota"] = 0.0
+        elif case == "open-request":
+            s["spot_requests"] = {"sir-0other": {"state": "open", "code": "pending-evaluation", "type": "g6e.xlarge"}}
+        elif case == "role":
+            s["roles"].pop(ci.SPOT_ROLE)
+        else:
+            s["stacks"][BASE]["template"] = "an earlier version"
+
+    cs.patch_state(patch)
+    r = cs.run_ci(cs.write_request(spot_request()))
+    assert r.returncode == 2 and expect in r.stderr, r.stderr
+    assert cs.evj("outcome.json")["refusal"] == code and cs.writes() == []
+
+
+def test_the_two_quotas_count_apart(cs: CiSim):
+    """A running Spot Instance does not use the on-demand quota, nor the other way round."""
+    spot_ready(cs)
+    spot = {"type": "g6e.xlarge", "tags": {}, "spot": True}
+    cs.patch_state(lambda s: s["instances"].update({"i-0spot": spot}))
+    subprocess.run([str(SIM_HOST), str(cs.tmp), "start"], check=True, env=cs.env)
+    r = cs.ci(*cs.run_args(cs.write_request(request("a09-1-sim-od")), cs.tmp / "ev-od", "plan"))
+    assert r.returncode == 0, r.stdout + r.stderr
+    r = cs.ci(*cs.run_args(cs.write_request(spot_request()), cs.tmp / "ev-spot", "plan"))
+    assert r.returncode == 2 and "4 in use" in r.stdout
+
+
+def test_a_spot_run_validates_terminates_and_says_what_it_does_not_cover(cs: CiSim):
+    spot_ready(cs)
+    doc = spot_request()
+    cs.host_reads_key_from_ssm(doc["stack"]["name"])
+    r = cs.run_ci(cs.write_request(doc))
+    assert r.returncode == 0, r.stdout + r.stderr
+    params = created_params(cs)[0]
+    assert params["PurchaseOption"] == "spot" and params["SpotMaxPrice"] == "1.8610"
+    out = cs.evj("outcome.json")
+    assert out["validation"] == "validated" and out["cleanup_in_run"] == "verified" and "interruption" not in out
+    assert out["launch"] | {"accepted_at": ""} == {
+        "instance_id": "i-0sim",
+        "instance_type": "g6e.xlarge",
+        "availability_zone": AZ,
+        "purchase_option": "spot",
+        "lifecycle": "spot",
+        "spot_request_id": "sir-0sim",
+        "accepted_at": "",
+    }
+    assert len(out["gpu_validation"]["not_covered"]) == 3 and "NOT COVERED" in r.stdout
+    assert cs.evj("watchdog.json")["action"] == "terminate"
+    checks = cs.evj("gpu-validation/job-cycle.json")["checks"]
+    assert checks["running_instance_adopted"] and "start_requested_by_demand" not in checks
+    st = cs.state()
+    assert st["instances"]["i-0sim"]["terminated"] and st["spot_requests"]["sir-0sim"]["state"] != "active"
+    assert cs.evj("cleanup-run.json")["spot_requests_left"] == [] and st["volumes"] == {}
+    assert cs.calls_of("ec2", "stop-instances") == 0
+
+
+def test_the_watchdog_terminates_a_spot_instance_whose_process_was_lost(cs: CiSim):
+    spot_ready(cs)
+    doc = spot_request()
+    req = cs.write_request(doc)
+    p = subprocess.Popen(
+        [sys.executable, str(CI_SCRIPT), *cs.run_args(req)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env={**cs.env, "FAKE_AWS_BOOTSTRAP": "hang"},
+    )
+    wait_until(lambda: (cs.cievidence / "bootstrap.log").exists(), timeout=120)
+    p.kill()
+    p.wait()
+    env = {**cs.env, "AWS_REGION": "us-east-1"}
+    subprocess.run([cs.env["CCE_AWS_BIN"], "fake", "fire-schedules"], env=env, check=True)
+    assert cs.state()["instances"]["i-0sim"]["terminated"] and cs.host_state() == "stopped"
+    r = cs.cleanup(req, cs.tmp / "ev-cleanup")
+    assert r.returncode == 0 and cs.evj("cleanup.json", cs.tmp / "ev-cleanup")["stack_deleted"], r.stderr
+
+
+def test_a_rejected_spot_launch_leaves_no_request_that_could_launch_later(cs: CiSim):
+    spot_ready(cs)
+    cs.patch_state(lambda s: s.update(launch_script=["spot-capacity"]))
+    r = cs.run_ci(cs.write_request(spot_request()), env={"FAKE_AWS_SPOT_OPEN": "1"})
+    assert r.returncode == 1, r.stdout + r.stderr
+    out, clean = cs.evj("outcome.json"), cs.evj("cleanup-run.json")
+    assert out["launch_rejection"]["kind"] == "capacity" and out["launch_rejection"]["confirmed"]
+    assert clean["spot_requests_cancelled"] == ["sir-0sim"] and clean["spot_requests_left"] == []
+    assert cs.state()["spot_requests"]["sir-0sim"]["state"] == "cancelled" and clean["outcome"] == "verified"
+
+
+def host_failure(*reasons: str, logical: str = "Host", rtype: str = "AWS::EC2::Instance") -> dict[str, Any]:
+    keys = {"LogicalResourceId": logical, "ResourceType": rtype, "ResourceStatus": "CREATE_FAILED"}
+    return {"failed_events": [keys | {"ResourceStatusReason": r} for r in reasons]}
+
+
+@pytest.mark.parametrize(
+    ("failure", "kind"),
+    [
+        (host_failure("There is no Spot capacity available that matches your request."), "capacity"),
+        (host_failure("We currently do not have sufficient g6e.xlarge capacity in the Availability Zone you requested (us-east-1a)."), "capacity"),
+        (host_failure("SpotMaxPriceTooLow: Your Spot request price of 1 is lower than the minimum"), "spot_price"),
+        (host_failure("Max spot instance count exceeded"), "quota"),
+        (host_failure("You have requested more vCPU capacity than your current vCPU limit of 0 allows"), "quota"),
+        (host_failure("Request limit exceeded."), "throttling"),
+        (host_failure("You are not authorized to perform this operation."), None),
+        (host_failure("Max spot instance count exceeded", "You are not authorized"), None),
+        (host_failure("Request limit exceeded.", logical="HostRole", rtype="AWS::IAM::Role"), None),
+        ({"failed_events": []}, None),
+        (host_failure("Request limit exceeded.") | {"events_error": "x"}, None),
+    ],
+)  # fmt: skip
+def test_only_explicit_answers_of_ec2_about_the_host_are_launch_rejections(failure: dict[str, Any], kind: str | None):
+    got = ci.launch_rejection(failure, "g6e.xlarge", AZ)
+    assert got["kind"] == kind and got["confirmed"] == (kind is not None)

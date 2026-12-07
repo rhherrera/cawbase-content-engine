@@ -1,6 +1,6 @@
 # Validación AWS de A09-1 desde la máquina del operador
 
-> **Estado: IMPLEMENTADA y probada con AWS SIMULADO (macOS); lecturas reales contra AWS (`setup` y `plan`, sin escrituras) el 2026-11-24; ninguna corrida completa: las cuatro corridas reales en `us-east-1` del 2026-11-25 (una por AZ, a–d) fallaron al crear la instancia por falta de capacidad de `g6e.xlarge` y ninguna instancia llegó a arrancar ([§10](#10-pruebas-y-límites)). Desde el 2026-12-01 admite `us-east-1` y `us-west-2`, tomada de la solicitud (D-A09-10, [§1.1](#11-región)); en `us-west-2` las dos corridas del 2026-12-02 (`us-west-2a` y `us-west-2b`) también fallaron por capacidad de `g6e.xlarge`. Desde el 2026-12-02 una solicitud puede declarar la secuencia `g6e.xlarge` → `g6e.2xlarge` y una sola corrida prueba la alternativa tras un rechazo de capacidad confirmado (D-A09-11, [§1.2](#12-alternativa-de-capacidad)); probada solo con AWS simulado.** La validación en GPU se ejecuta **localmente**, con la identidad AWS del operador; el repositorio público no tiene acceso a la cuenta ni datos de ella. La automatización anterior por GitHub Actions (merge de una solicitud versionada, OIDC) se **retiró** el 2026-11-24 por decisión del usuario (D-A09-09, [§11](#11-historial-automatización-por-github-actions-retirada)); la revocación de su confianza en IAM y de la variable del repositorio se **aplicó y verificó el 2026-11-24** con la autorización del usuario ([§5.3](#53-revocación-aplicada-2026-11-24)). Pertenece a A09-1 ([contrato](inference-deployment.md), [especificación](features/A09-1-despliegue-de-inferencia-y-operacion.md), [decisiones](decisions/A09-decisions.md), [informe](a09-1-implementation-report.md)). A09-2 y B01 quedan fuera.
+> **Estado: IMPLEMENTADA y probada con AWS SIMULADO (macOS); lecturas reales contra AWS (`setup` y `plan`, sin escrituras) el 2026-11-24; ninguna corrida completa: las cuatro corridas reales en `us-east-1` del 2026-11-25 (una por AZ, a–d) fallaron al crear la instancia por falta de capacidad de `g6e.xlarge` y ninguna instancia llegó a arrancar ([§10](#10-pruebas-y-límites)). Desde el 2026-12-01 admite `us-east-1` y `us-west-2`, tomada de la solicitud (D-A09-10, [§1.1](#11-región)); en `us-west-2` las dos corridas del 2026-12-02 (`us-west-2a` y `us-west-2b`) también fallaron por capacidad de `g6e.xlarge`. Desde el 2026-12-02 una solicitud puede declarar la secuencia `g6e.xlarge` → `g6e.2xlarge` y una sola corrida prueba la alternativa tras un rechazo de capacidad confirmado (D-A09-11, [§1.2](#12-alternativa-de-capacidad)); probada solo con AWS simulado. Desde el 2026-12-07 hay un buscador de capacidad en primer plano (D-A09-12, [§12](#12-buscador-de-capacidad)) y una solicitud puede pedir Spot ([§1.4](#14-tipo-de-compra)); ambos probados solo con AWS simulado.** La validación en GPU se ejecuta **localmente**, con la identidad AWS del operador; el repositorio público no tiene acceso a la cuenta ni datos de ella. La automatización anterior por GitHub Actions (merge de una solicitud versionada, OIDC) se **retiró** el 2026-11-24 por decisión del usuario (D-A09-09, [§11](#11-historial-automatización-por-github-actions-retirada)); la revocación de su confianza en IAM y de la variable del repositorio se **aplicó y verificó el 2026-11-24** con la autorización del usuario ([§5.3](#53-revocación-aplicada-2026-11-24)). Pertenece a A09-1 ([contrato](inference-deployment.md), [especificación](features/A09-1-despliegue-de-inferencia-y-operacion.md), [decisiones](decisions/A09-decisions.md), [informe](a09-1-implementation-report.md)). A09-2 y B01 quedan fuera.
 
 Automatiza los pasos A (preparación) y B (validación) del [§4 del informe](a09-1-implementation-report.md#4-validación-pendiente-en-gpu-real) con **un comando** que el operador ejecuta en su máquina: no se despliega ni se opera nada a mano. Reutiliza `deploy/inference/aws/cloudformation.yaml` y `deploy/inference/bench/gpu-validation.py` y conserva el objetivo de D-A09-08: `g6e.xlarge` (con `g6e.2xlarge` como alternativa de capacidad si la solicitud la declara, D-A09-11) en la región de la solicitud (`us-east-1` o `us-west-2`, D-A09-10), Qwen3.6-27B Q8_0 con todas las capas en GPU, endpoint de inferencia privado y túnel SSM.
 
@@ -9,6 +9,7 @@ Automatiza los pasos A (preparación) y B (validación) del [§4 del informe](a0
 | Comando (`check`, `plan`, `setup`, `run`, `cleanup`) | [`deploy/inference/bin/a09-aws-validation`](../deploy/inference/bin/a09-aws-validation) (ejecuta el orquestador en el entorno del controlador, con boto3) |
 | Orquestador (Python estándar; AWS por la CLI; sonda de identidad con boto3) | [`deploy/inference/validation/aws_validation.py`](../deploy/inference/validation/aws_validation.py) |
 | IaC del stack base (rol de ejecución, límite del host, watchdog) | [`deploy/inference/aws/validation-base.yaml`](../deploy/inference/aws/validation-base.yaml) |
+| Buscador de capacidad (`check`, `plan`, `run`; §12) | [`deploy/inference/bin/a09-capacity-search`](../deploy/inference/bin/a09-capacity-search), [`capacity_search.py`](../deploy/inference/validation/capacity_search.py) y su ejemplo **ficticio** [`capacity-search.example.json`](../deploy/inference/validation/capacity-search.example.json) |
 | Ejemplo **ficticio** de solicitud | [`deploy/inference/validation/request.example.json`](../deploy/inference/validation/request.example.json) |
 | Solicitud real, evidencia y directorio de trabajo | **fuera del checkout** (§3, §8) |
 
@@ -35,12 +36,12 @@ a09-aws-validation run   --request ~/…/<id>.json [--profile P] [--parity-zip Z
  5. paso B: gpu-validation.py por túnel SSM (ciclo por demanda, evidencia del host, offload, campaña de los perfiles,
     veredictos, restitución del perfil, parada verificada)
  6. SIEMPRE (también tras fallo, Ctrl-C, SIGTERM o SIGHUP; señales ignoradas durante la limpieza): limpieza de lo
-    PROPIO según la solicitud (keep-stopped | delete) y su verificación; redacción; informe con la VALIDACIÓN y la
+    PROPIO según la solicitud (keep-stopped | delete; §1.3) y su verificación; tipo del stack base; redacción; informe con la VALIDACIÓN y la
     LIMPIEZA por separado
 a09-aws-validation cleanup --request …   la misma limpieza, idempotente (tras un proceso perdido o una limpieza fallida)
 ```
 
-**Salidas de `run`**: 0 validada; 1 la validación falló o quedó incompleta (también un aprovisionamiento fallido); 2 rechazada antes de escribir (solicitud, identidad, cuenta o preflight: nada reservado ni creado); 3 id ya reservado (sin gasto nuevo); 130 interrumpida; **5 LIMPIEZA FALLIDA**, que prevalece sobre el resultado de la validación (los recursos no quedaron verificados). `cleanup`: 0 verificada, 5 fallida. `plan`/`setup`: 0 listo o plan escrito; 2 rechazado; 1 `setup --apply` no verificado; `plan` de un id reservado: 3.
+**Salidas de `run`**: 0 validada; 1 la validación falló o quedó incompleta (también un aprovisionamiento fallido); 2 rechazada antes de escribir (solicitud, identidad, cuenta o preflight: nada reservado ni creado); 3 id ya reservado (sin gasto nuevo); 130 interrumpida; **5 LIMPIEZA FALLIDA**, que prevalece sobre el resultado de la validación (los recursos no quedaron verificados). `cleanup`: 0 verificada; 1 verificada, pero el tipo del stack base no se pudo restituir; 5 fallida. `plan`/`setup`: 0 listo o plan escrito; 2 rechazado; 1 `setup --apply` no verificado; `plan` de un id reservado: 3.
 
 **Informe final** (en pantalla y en `outcome.json`/`cleanup-run.json`), siempre con dos líneas separadas:
 
@@ -81,6 +82,37 @@ Una solicitud puede declarar `aws.instance_types: ["g6e.xlarge", "g6e.2xlarge"]`
 
 `after_run` (`keep-stopped` o `delete`) se aplica al stack del intento que llegó a aprovisionarse. Un stack de la alternativa conservado detenido se reutiliza con una solicitud `reuse` de un solo tipo `g6e.2xlarge` (el tipo del stack debe ser el de la solicitud).
 
+### 1.3 Limpieza
+
+La limpieza del `run` y el comando `cleanup` son la misma, idempotente, y solo tocan lo propio (E-A09-55):
+
+| Estado del stack propio | Con `keep-stopped` | Con `delete` |
+|---|---|---|
+| Creación terminada (`CREATE_COMPLETE`, `UPDATE_COMPLETE`) | instancia detenida y verificada; stack, clave y registro de propiedad se conservan | se elimina y se verifica |
+| `DELETE_IN_PROGRESS` (CloudFormation ya lo borra: `--on-failure DELETE`) | **se espera** por `StackId` hasta 40 min, sin pedir otro borrado, y se verifica | igual |
+| Creación en curso o fallida, o `DELETE_FAILED` | no hay una instancia sana que conservar: se borra por `StackId` y se verifica | igual |
+| Ya eliminado | se verifica | igual |
+
+Verificar la eliminación exige `DELETE_COMPLETE` por `StackId` y ninguna instancia (salvo `terminated`) ni volumen con la etiqueta `aws:cloudformation:stack-id` del intento. Recién entonces se retiran la API key de SSM y el registro de propiedad, y solo si el nombre del stack está libre y el registro, releído en ese momento, sigue siendo de esta reserva; si el nombre ya es de otro intento, se conservan. La reserva del id (auditoría) nunca se borra. Con la limpieza verificada se restituye el tipo del stack base, si la corrida lo cambió.
+
+Si vence el plazo o el borrado termina en `DELETE_FAILED` (se reintenta una vez), la salida es 5 y quedan la reserva, la propiedad y la clave: repetir `cleanup` retoma desde el estado real y, una vez verificada, también restituye el tipo del stack base (la reserva registra `base_switched`). Un error transitorio de AWS durante la espera (límite de llamadas, red) se vuelve a consultar dentro del mismo plazo. `CreateStack` lleva un token de idempotencia por intento y no se corta por una señal: Ctrl-C se atiende apenas se conoce el `StackId`.
+
+### 1.4 Tipo de compra
+
+`aws.purchase_option` de la solicitud: `on-demand` (por defecto; el flujo descrito arriba) o `spot`. Spot admite un solo `aws.instance_type`, `stack.mode: create` y `after_run: delete` (E-A09-56):
+
+| Aspecto | Con `spot` |
+|---|---|
+| Lanzamiento | `AWS::EC2::Instance` no tiene opciones de mercado: el stack crea un `AWS::EC2::LaunchTemplate` con `MarketType: spot`, `SpotInstanceType: one-time` e `InstanceInterruptionBehavior: terminate`. Una solicitud `one-time` no se reabre tras una interrupción; las persistentes no se usan, ni `RequestSpotInstances` o Spot Fleet (API heredadas) |
+| Precio máximo | la tarifa bajo demanda verificada, redondeada hacia arriba a 4 decimales: el techo de gasto es el mismo que bajo demanda |
+| Preflight | cuota Spot G/VT propia (`L-3819A6DF`, descontadas las instancias Spot y las solicitudes abiertas) y rol `AWSServiceRoleForEC2Spot`, que se crea **una vez** por cuenta: `aws iam create-service-linked-role --aws-service-name spot.amazonaws.com`. El validador no lo crea |
+| Validación | una instancia Spot `one-time` no se puede detener: la campaña corre sobre la instancia recién creada. **No cubre** el arranque por demanda, el arranque en frío desde `stopped` ni la parada controlada (`not_covered` en `summary.json`); esos puntos necesitan una corrida bajo demanda |
+| Interrupción | se confirma con el motivo que da EC2 y la instancia en terminación: `interruption.json`, resultado `incomplete: Spot interruption (…)`, salida 1. Sin esa confirmación es un fallo común |
+| Limpieza | cancela las solicitudes Spot del intento, termina la instancia (cancelar la solicitud no la termina) y verifica que no quede ninguna de las dos, además de lo de §1.3 |
+| Watchdog | el schedule del stack llama a `TerminateInstances`; el rol solo puede terminar instancias con `cce:purchase-option = spot` |
+
+Fuentes de AWS: [solicitudes Spot](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/spot-requests.html), [interrupciones](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/spot-interruptions.html), [`CancelSpotInstanceRequests`](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_CancelSpotInstanceRequests.html) y [rol vinculado a Spot](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/service-linked-roles-spot-instance-requests.html).
+
 ## 2. Identidad y credenciales
 
 - **Cadena estándar de AWS** (variables `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN`, `AWS_PROFILE`, SSO, credenciales temporales de un rol asumido) o `--profile NOMBRE`. Admite la sesión activa (por ejemplo, tras `aws sso login`). **Nunca** se copian claves al repositorio ni a la solicitud.
@@ -88,7 +120,7 @@ Una solicitud puede declarar `aws.instance_types: ["g6e.xlarge", "g6e.2xlarge"]`
 - **Verificación con STS antes de cualquier escritura**: `sts get-caller-identity` por la CLI y por boto3 (en el intérprete del controlador, como los procesos hijos); deben coincidir la ARN y la cuenta, la región de boto3 debe ser la de la solicitud y la cuenta debe ser `aws.account_id` de la solicitud. Si no, salida 2 y nada escrito (con otra cuenta, ni siquiera se hacen lecturas adicionales). Lo verifican `plan`, `setup`, `run` y `cleanup`.
 - **Sin GitHub ni OIDC**: el flujo no llama a `gh`, no usa variables de GitHub ni `AssumeRoleWithWebIdentity`.
 
-**Permisos de la identidad del operador.** Para `run` y `cleanup`: lo que hacía el antiguo rol de CI, ahora con la identidad del operador: `cloudformation:CreateStack` de `cce-inference-*` con el rol de ejecución (`iam:PassRole` de `cce-a09-cfn-execution` a CloudFormation y de `cce-a09-watchdog` a Scheduler), `DeleteStack`/`Describe*`/`ListStackResources`/`GetTemplate`; `ec2:Describe*`, `Start/StopInstances` de las instancias con `cce:validation-id`; `ssm:SendCommand` (`AWS-RunShellScript`), `ssm:StartSession` (`AWS-StartPortForwardingSession`), `ssm:GetCommandInvocation`, `DescribeInstanceInformation`; `ssm:Get/PutParameter` de `/cce/inference/validation-runs/*`, `ssm:Get/Put/DeleteParameter` de `/cce/inference/validation-stacks/cce-inference-*` y `/cce/inference/validation/cce-inference-*` (SecureString: `kms:Encrypt`/`Decrypt` vía SSM); `ssm:GetParameter` del parámetro público de la DLAMI; `scheduler:Create/Delete/GetSchedule` del grupo `cce-inference-watchdog`; `servicequotas:GetServiceQuota`; `iam:GetRole` (verificación del stack base); `sts:GetCallerIdentity`. Para `setup --apply`, además, crear y actualizar el stack base (`CAPABILITY_NAMED_IAM`: roles, política gestionada y grupo de schedules). Un administrador de la cuenta o un permission set de SSO equivalente alcanza.
+**Permisos de la identidad del operador.** Para `run` y `cleanup`: lo que hacía el antiguo rol de CI, ahora con la identidad del operador: `cloudformation:CreateStack` de `cce-inference-*` con el rol de ejecución (`iam:PassRole` de `cce-a09-cfn-execution` a CloudFormation y de `cce-a09-watchdog` a Scheduler), `DeleteStack`/`Describe*`/`ListStackResources`/`GetTemplate`; `ec2:Describe*`, `Start/StopInstances` de las instancias con `cce:validation-id` (Spot, §1.4: `TerminateInstances` de esas instancias, `CancelSpotInstanceRequests` e `iam:GetRole` de `AWSServiceRoleForEC2Spot`); `ssm:SendCommand` (`AWS-RunShellScript`), `ssm:StartSession` (`AWS-StartPortForwardingSession`), `ssm:GetCommandInvocation`, `DescribeInstanceInformation`; `ssm:Get/PutParameter` de `/cce/inference/validation-runs/*`, `ssm:Get/Put/DeleteParameter` de `/cce/inference/validation-stacks/cce-inference-*` y `/cce/inference/validation/cce-inference-*` (SecureString: `kms:Encrypt`/`Decrypt` vía SSM); `ssm:GetParameter` del parámetro público de la DLAMI; `scheduler:Create/Delete/GetSchedule` del grupo `cce-inference-watchdog`; `servicequotas:GetServiceQuota`; `iam:GetRole` (verificación del stack base); `sts:GetCallerIdentity`. Para `setup --apply`, además, crear y actualizar el stack base (`CAPABILITY_NAMED_IAM`: roles, política gestionada y grupo de schedules). Un administrador de la cuenta o un permission set de SSO equivalente alcanza.
 
 ## 3. La solicitud local
 
@@ -100,7 +132,7 @@ Un archivo JSON **fuera del checkout** (por ejemplo `~/.config/cce-inference/a09
 | `id` | `[a-z0-9-]`, 3–32; un id se ejecuta una sola vez (reserva en SSM) |
 | `purpose` | texto |
 | `authorization` | `spend_approved` y `network_approved` en `true`, `approved_by`, `approved_on` (AAAA-MM-DD), `max_spend_usd` ∈ (0, 100] y ≥ peor caso del límite de tiempo (§9) |
-| `aws` | `account_id` (12 dígitos, como texto: la cuenta esperada, verificada con STS), `region` ∈ {`us-east-1`, `us-west-2`} (§1.1) y **uno** de: `instance_type` (un tipo de `manifest.json aws.instance_types`: `g6e.xlarge`, el primario, o `g6e.2xlarge`) o `instance_types` (= `manifest.json aws.capacity_fallback`: `["g6e.xlarge", "g6e.2xlarge"]`, §1.2); opcional `base_stack` (por defecto `cce-a09-validation-base`). Cada tipo debe tener tarifa en la región |
+| `aws` | `account_id` (12 dígitos, como texto: la cuenta esperada, verificada con STS), `region` ∈ {`us-east-1`, `us-west-2`} (§1.1) y **uno** de: `instance_type` (un tipo de `manifest.json aws.instance_types`: `g6e.xlarge`, el primario, o `g6e.2xlarge`) o `instance_types` (= `manifest.json aws.capacity_fallback`: `["g6e.xlarge", "g6e.2xlarge"]`, §1.2); opcionales `base_stack` (por defecto `cce-a09-validation-base`) y `purchase_option` (`on-demand`, por defecto, o `spot`, §1.4). Cada tipo debe tener tarifa en la región |
 | `model` | = `manifest.json targets.aws` (`qwen3.6-27b-q8_0`) |
 | `network` | `vpc_id`, `subnet_id`, `availability_zone` (una AZ de `aws.region`, p. ej. `us-west-2a`), `assign_public_ip`; opcionales `client_cidr` (privada) y `client_security_group_id`. Debe coincidir con la red del stack base. Sin `client_*`, el puerto 8080 no admite a nadie: el operador llega por túnel SSM |
 | `ami` | `"resolve-latest"` (parámetro público de la DLAMI, resuelto y registrado) o un `ami-…` fijado |
@@ -114,7 +146,7 @@ Ejemplo ficticio: [`request.example.json`](../deploy/inference/validation/reques
 ## 4. Idempotencia, duplicados y serialización
 
 - **Sin repetir el gasto**: el id se reserva con `ssm put-parameter` **sin** `--overwrite` antes de crear nada; la reserva no se borra. Repetir `run` con el mismo id encuentra la reserva: salida 3, sin gasto; `cleanup` vuelve a verificar. Para otra corrida: un id nuevo. Un rechazo del preflight no reserva el id.
-- **Una corrida a la vez**: el preflight exige las vCPU del primer tipo libres en la cuota G/VT (4 para `g6e.xlarge`, 8 para `g6e.2xlarge`; instancias G/VT `pending`/`running`/`stopping` de la cuenta); la alternativa de una secuencia exige sus 8 vCPU justo antes de lanzarla (§1.2).
+- **Una corrida a la vez**: el preflight exige las vCPU del primer tipo libres en la cuota G/VT (4 para `g6e.xlarge`, 8 para `g6e.2xlarge`; instancias G/VT `pending`/`running`/`stopping` de la cuenta); la alternativa de una secuencia exige sus 8 vCPU justo antes de lanzarla (§1.2). Spot usa su propia cuota (§1.4). En la misma máquina, `run`, `cleanup` y `setup --apply` toman además un bloqueo por cuenta, región y stack base: si está ocupado, salida 2 (§12.6).
 - **`plan` nunca reserva ni crea**: solo lecturas en AWS (escribe `plan.json` en el directorio local de evidencia).
 
 ## 5. Stack base (`setup`)
@@ -184,6 +216,9 @@ Con la autorización expresa del usuario, desde `fix/a09-1-local-aws-validation`
 | Ctrl-C, SIGTERM o SIGHUP | limpieza del `run` (señales ignoradas mientras corre) | `VALIDATION: interrupted`, salida 130; `CLEANUP` aparte |
 | Proceso muerto con SIGKILL, máquina apagada o sin red (también apenas aceptado `CreateStack`) | el schedule del stack (creado por CloudFormation con la instancia); luego `cleanup`, que reconoce el stack por la etiqueta de la reserva | la reserva queda sin `cleanup`; `cleanup` la completa |
 | Falta de capacidad u otro fallo de `CreateStack` (`--on-failure DELETE`) | CloudFormation no crea la instancia o la borra con el stack; la limpieza lo verifica | `VALIDATION: failed: stack …: DELETE_COMPLETE; Host CREATE_FAILED: <motivo de AWS>`, salida 1; eventos completos en `stack-events.json`, leídos por `StackId` (por nombre, un stack borrado ya no existe) |
+| El borrado automático sigue en curso cuando empieza la limpieza (corridas reales 003 y 004: ambos tamaños rechazados) | CloudFormation; la limpieza espera por `StackId` y verifica (§1.3) | salida 1 con `CLEANUP: verified` y el tipo del stack base restituido; salida 5 solo si vence el plazo o falla el borrado |
+| Ctrl-C con el stack todavía en creación | la limpieza cancela la creación (borra el stack), también con `keep-stopped` | salida 130; nada puede lanzarse después |
+| Interrupción Spot (§1.4) | EC2 termina la instancia; la limpieza cancela la solicitud y verifica | `VALIDATION: incomplete: Spot interruption (…)`, salida 1; `interruption.json` |
 | Secuencia (§1.2): rechazo de capacidad confirmado del primer tipo, intento limpio, cuota, tiempo y presupuesto alcanzan | — (CloudFormation no creó la instancia) | se lanza la alternativa; `ALTERNATIVE: g6e.2xlarge launched` y el resultado de su validación |
 | Secuencia: fallo que no es de capacidad, diagnóstico ambiguo, cuota, tiempo o presupuesto insuficientes | la limpieza del `run` | `VALIDATION: failed …`, `ALTERNATIVE: … omitted: <motivo>`, salida 1 |
 | Secuencia: la limpieza del primer intento no se verifica (`DELETE_FAILED`, instancia o volumen restante) | schedule del stack mientras exista; limpieza del `run` | parada sin alternativa; salida 5 si la limpieza del `run` tampoco verifica |
@@ -200,9 +235,9 @@ Con la autorización expresa del usuario, desde `fix/a09-1-local-aws-validation`
 | Principal | Puede | No puede |
 |---|---|---|
 | Identidad del operador | §2 | — (es la del usuario; el repositorio no la conoce) |
-| `cce-a09-cfn-execution` (CloudFormation; `-us-west-2` en Oregon, §5) | crear y borrar los recursos de `cloudformation.yaml`: `RunInstances` solo del tipo del parámetro `InstanceType` del stack base (el del intento en curso, §1.2) y solo en la subred autorizada, grupos de seguridad solo en la VPC autorizada, volúmenes cifrados, rol del host `cce-inference-*` **solo con el límite** de su región (`cce-a09-host-boundary[-<región>]`) y solo con `AmazonSSMManagedInstanceCore`, el schedule `cce-inference-*` del grupo y `PassRole` del rol del watchdog a Scheduler | quitar o cambiar el límite de permisos; otros tipos de instancia o subredes |
+| `cce-a09-cfn-execution` (CloudFormation; `-us-west-2` en Oregon, §5) | crear y borrar los recursos de `cloudformation.yaml`: `RunInstances` solo del tipo del parámetro `InstanceType` del stack base (el del intento en curso, §1.2) y solo en la subred autorizada, grupos de seguridad solo en la VPC autorizada, volúmenes cifrados, rol del host `cce-inference-*` **solo con el límite** de su región (`cce-a09-host-boundary[-<región>]`) y solo con `AmazonSSMManagedInstanceCore`, el schedule `cce-inference-*` del grupo y `PassRole` del rol del watchdog a Scheduler; para Spot, crear, usar y borrar launch templates con `cce:role = inference` | quitar o cambiar el límite de permisos; otros tipos de instancia o subredes |
 | Rol del host (por stack) | agente SSM y leer su API key, acotado por el límite | nada fuera de SSM |
-| `cce-a09-watchdog` (Scheduler; `-us-west-2` en Oregon) | `ec2:StopInstances` en instancias `cce:role = inference` con `cce:validation-id` | nada más |
+| `cce-a09-watchdog` (Scheduler; `-us-west-2` en Oregon) | `ec2:StopInstances` en instancias `cce:role = inference` con `cce:validation-id`; `ec2:TerminateInstances` solo si además tienen `cce:purchase-option = spot` | nada más |
 
 ## 8. Evidencia, secretos y paridad
 
@@ -213,6 +248,7 @@ Evidencia y trabajo **fuera del checkout** (el comando lo exige): por defecto `$
 | `request.json`, `plan.json`, `setup.json`, `identity.json` | la solicitud; el plan; el stack base antes y después; la identidad verificada |
 | `preflight.json`, `claim.json` | región, identidad (CLI y boto3), herramientas locales (`aws`, `session-manager-plugin`, Python), cuota y uso, red y ruta de salida, AMI, stack base, hash de la plantilla, tarifa regional (AWS y manifiesto) y peor caso de gasto, paridad; reserva del id (región, operador, commit del checkout, token) |
 | `provision.json`, `watchdog.json` | región, `StackId`, parámetros del stack, salidas, registro de propiedad (sin token), línea de tiempo, primera carga en GPU, fallo del stack con su causa; schedule de parada |
+| `launch.json`, `interruption.json` | el lanzamiento aceptado por EC2 (instancia, tipo, AZ, tipo de compra); la interrupción Spot con el motivo de EC2 |
 | `stack-events.json` | si la creación falla: los eventos del stack, del más antiguo al más reciente, leídos por `StackId` (el del último intento fallido) |
 | `attempts/<n>-<tipo>/` | por intento: `provision.json` (resultado, `StackId`, diagnóstico de capacidad, cota de lo cobrado), `stack-events.json`, `cleanup.json` (limpieza del intento fallido o de la corrida) y `cleanup-run.json` (la de la corrida, si el intento ya tenía la suya), `base-stack.json` (tipo antes y después, cambio verificado) y, para la alternativa, `precheck.json` (cuota, tiempo y presupuesto justo antes de lanzarla) |
 | `attempts.json` | resumen: tipos pedidos, tipo aprovisionado y validado, cada intento y el destino de la alternativa con su motivo (también en `outcome.json`) |
@@ -230,7 +266,9 @@ Peor caso de instancia por solicitud = tarifa Linux bajo demanda del tipo en la 
 
 ## 10. Pruebas y límites
 
-**Probado con AWS simulado** (`deploy/inference/controller/tests/test_aws_validation.py`, 114 pruebas; el `aws` falso de `tests/fake_aws.py` resuelve la identidad como la cadena estándar —claves del entorno, luego `AWS_PROFILE` en el archivo de credenciales— y un STS falso responde a **boto3 real** por `AWS_ENDPOINT_URL_STS`; una trampa `gh` falla si se la llama): corrida completa `delete` y `keep-stopped` con un perfil nombrado (todas las llamadas, también las de los procesos hijos y del host simulado, con la misma clave y `us-east-1`; sin `gh` ni OIDC); credenciales temporales en el entorno sin perfil; cuenta equivocada en `plan`, `setup`, `run` y `cleanup` (una sola llamada, a STS); CLI ≠ boto3; sin credenciales; `--profile` con claves en el entorno; solicitud inválida o dentro del checkout (ninguna llamada a AWS); `plan` sin escrituras y con id reservado; `setup` que crea, es idempotente y **revoca un rol de CI con confianza federada** conservando los demás; `run` rechazado mientras ese rol exista; red inutilizable y `deploy` fallido; reintento sin gasto; `reuse`; quince rechazos del preflight (entre ellos, una AMI sin `ImageOwnerAlias`) sin escribir nada; paridad local (SHA-256, rutas inseguras, estructura, `--parity-zip` en el plan); fallo de validación ≠ fallo de limpieza (salida 5 y dos líneas); offload parcial; SIGTERM y SIGINT durante el bootstrap; proceso muerto con SIGKILL y la parada por el schedule del stack; proceso perdido apenas aceptado `CreateStack`; propiedad (no reservado, recreado, adoptado, reintento antiguo, `reuse` sin registro); redacción. **Regiones** (el `aws` falso separa el estado por región; IAM es global): corrida completa en `us-west-2` con todas las llamadas en esa región salvo la Price List API; coexistencia de los stacks base de ambas regiones; nombre IAM ocupado rechazado antes de desplegar; ocho rechazos de región o tarifa sin escrituras; techo de gasto con la tarifa de la región; y la regresión de `DELETE_COMPLETE []` (fallo de creación diagnosticado por `StackId`), también con el `Host` sin `PhysicalResourceId` (E-A09-40: la corrida termina con la causa, sin agotar el plazo). **Secuencia de capacidad** (§1.2; el `aws` falso rechaza por capacidad los tipos que se le indiquen, simula el rol de ejecución limitado al `InstanceType` del stack base, un borrado `DELETE_FAILED` con su volumen y eventos ilegibles): ambos tamaños parametrizados en el manifiesto, las plantillas y el generador; secuencias inválidas rechazadas sin AWS; solicitudes de un solo tipo con cualquiera de los dos; `plan` con cada intento y la alternativa bloqueada sin cuota; éxito del primario sin segundo lanzamiento; rechazo de capacidad seguido del éxito de la alternativa (`delete` y `keep-stopped`, stack base cambiado, verificado y restituido); alternativa omitida por cuota, presupuesto o tiempo; limpieza fallida del primer intento (con y sin recuperación en la limpieza de la corrida); fallos que no habilitan la alternativa (IAM, otro fallo de creación, capacidad de otra AZ, eventos ilegibles, bootstrap, offload parcial); cada tamaño una sola vez; el rol de ejecución solo lanza el tipo que permite el stack base; la recomprobación de la cuota entre el cambio de tipo y el `CreateStack` de la alternativa; un cambio de tipo fallido no informa la alternativa como lanzada. Contrato estático en `tests/test_a09_aws_validation_local.py` (ningún workflow con `id-token` ni credenciales de AWS; stack base sin confianza federada; nombres IAM de `us-east-1` conservados y los de `us-west-2` sufijados, iguales a los del orquestador; regla de regiones; `AllowedValues` del `InstanceType` del stack base = tipos del manifiesto; ARN regionales acotados a su región; ninguna región fija en el orquestador salvo el endpoint de precios; ningún identificador real de cuenta o red en el árbol versionado).
+**Probado con AWS simulado** (`deploy/inference/controller/tests/test_aws_validation.py`, 144 pruebas; el `aws` falso de `tests/fake_aws.py` resuelve la identidad como la cadena estándar —claves del entorno, luego `AWS_PROFILE` en el archivo de credenciales— y un STS falso responde a **boto3 real** por `AWS_ENDPOINT_URL_STS`; una trampa `gh` falla si se la llama): corrida completa `delete` y `keep-stopped` con un perfil nombrado (todas las llamadas, también las de los procesos hijos y del host simulado, con la misma clave y `us-east-1`; sin `gh` ni OIDC); credenciales temporales en el entorno sin perfil; cuenta equivocada en `plan`, `setup`, `run` y `cleanup` (una sola llamada, a STS); CLI ≠ boto3; sin credenciales; `--profile` con claves en el entorno; solicitud inválida o dentro del checkout (ninguna llamada a AWS); `plan` sin escrituras y con id reservado; `setup` que crea, es idempotente y **revoca un rol de CI con confianza federada** conservando los demás; `run` rechazado mientras ese rol exista; red inutilizable y `deploy` fallido; reintento sin gasto; `reuse`; quince rechazos del preflight (entre ellos, una AMI sin `ImageOwnerAlias`) sin escribir nada; paridad local (SHA-256, rutas inseguras, estructura, `--parity-zip` en el plan); fallo de validación ≠ fallo de limpieza (salida 5 y dos líneas); offload parcial; SIGTERM y SIGINT durante el bootstrap; proceso muerto con SIGKILL y la parada por el schedule del stack; proceso perdido apenas aceptado `CreateStack`; propiedad (no reservado, recreado, adoptado, reintento antiguo, `reuse` sin registro); redacción. **Regiones** (el `aws` falso separa el estado por región; IAM es global): corrida completa en `us-west-2` con todas las llamadas en esa región salvo la Price List API; coexistencia de los stacks base de ambas regiones; nombre IAM ocupado rechazado antes de desplegar; ocho rechazos de región o tarifa sin escrituras; techo de gasto con la tarifa de la región; y la regresión de `DELETE_COMPLETE []` (fallo de creación diagnosticado por `StackId`), también con el `Host` sin `PhysicalResourceId` (E-A09-40: la corrida termina con la causa, sin agotar el plazo). **Secuencia de capacidad** (§1.2; el `aws` falso rechaza por capacidad los tipos que se le indiquen, simula el rol de ejecución limitado al `InstanceType` del stack base, un borrado `DELETE_FAILED` con su volumen y eventos ilegibles): ambos tamaños parametrizados en el manifiesto, las plantillas y el generador; secuencias inválidas rechazadas sin AWS; solicitudes de un solo tipo con cualquiera de los dos; `plan` con cada intento y la alternativa bloqueada sin cuota; éxito del primario sin segundo lanzamiento; rechazo de capacidad seguido del éxito de la alternativa (`delete` y `keep-stopped`, stack base cambiado, verificado y restituido); alternativa omitida por cuota, presupuesto o tiempo; limpieza fallida del primer intento (con y sin recuperación en la limpieza de la corrida); fallos que no habilitan la alternativa (IAM, otro fallo de creación, capacidad de otra AZ, eventos ilegibles, bootstrap, offload parcial); cada tamaño una sola vez; el rol de ejecución solo lanza el tipo que permite el stack base; la recomprobación de la cuota entre el cambio de tipo y el `CreateStack` de la alternativa; un cambio de tipo fallido no informa la alternativa como lanzada. Contrato estático en `tests/test_a09_aws_validation_local.py` (ningún workflow con `id-token` ni credenciales de AWS; stack base sin confianza federada; nombres IAM de `us-east-1` conservados y los de `us-west-2` sufijados, iguales a los del orquestador; regla de regiones; `AllowedValues` del `InstanceType` del stack base = tipos del manifiesto; ARN regionales acotados a su región; ninguna región fija en el orquestador salvo el endpoint de precios; ningún identificador real de cuenta o red en el árbol versionado).
+
+**Buscador, probado con AWS simulado** (`deploy/inference/controller/tests/test_capacity_search.py`, 37 pruebas): secuencia completa con cambios de zona, región y modalidad; intervalo después de la limpieza; presupuesto acumulado; fin con el resultado de la validación; bloqueo entre procesos; Ctrl+C; recuperación; interrupción Spot. Detalle en el [informe §2.14](a09-1-implementation-report.md#214-limpieza-corregida-y-buscador-de-capacidad-encargo-del-usuario-2026-12-07).
 
 **Verificado contra AWS real, solo lecturas (2026-11-24)**: `setup` (plan) y `plan` con la identidad del operador: identidad igual por la CLI y por boto3; el plan del stack anterior muestra exactamente `to_remove: ValidationRole` con su confianza federada, parámetros GitHub descartados y la red sin cambios; `plan` rechaza la corrida mientras ese rol exista; `get-template` devuelve el cuerpo original, comparable con la plantilla del repositorio. Tras la revocación (§5.3): `plan` listo con la identidad del operador (CLI = boto3), cuota de 4 vCPU libre, red con salida por IGW, la DLAMI de Amazon resuelta y el stack base `ready`. La primera lectura real reveló que el preflight leía un campo inexistente (`OwnerAlias` en lugar de `ImageOwnerAlias` de `DescribeImages`) y rechazaba la DLAMI legítima; el simulador repetía el mismo nombre. Corregido, con el simulador en la forma real de la respuesta y una regresión.
 
@@ -242,8 +280,206 @@ Peor caso de instancia por solicitud = tarifa Linux bajo demanda del tipo en la 
 
 **Verificado contra AWS real, solo lecturas (2026-12-02)**: en `us-west-2`, `g6e.xlarge` (4 vCPU, 32 GiB) y `g6e.2xlarge` (8 vCPU, 64 GiB, la misma L40S) ofrecidas en las cuatro AZ; Price List API: 1,861 y 2,24208 USD/h en ambas regiones (vigencia 2026-11-01), iguales al manifiesto; cuota G/VT de 4 vCPU con el aumento a 8 en `CASE_OPENED`; ninguna instancia G; stack base de Oregon `UPDATE_COMPLETE` con `InstanceType` = `g6e.xlarge`. Detalle en el [informe §2.13](a09-1-implementation-report.md#213-alternativa-de-capacidad-g6e2xlarge-decisión-del-usuario-2026-12-02).
 
+**Verificado contra AWS real, solo lecturas (2026-12-07)**: `validate-template` de ambas plantillas con Spot; cuota Spot G/VT **0** en `us-east-1` y `us-west-2` (bajo demanda: 4 y 8 vCPU); el rol `AWSServiceRoleForEC2Spot` no existe en la cuenta; tarifas de `aws.associated_costs`; `plan` del buscador en ambas regiones, con los stacks base reales. Mientras la cuota y el rol falten, el buscador omite Spot.
+
+**No verificado en Spot y en el buscador**: un lanzamiento Spot real, sus permisos IAM efectivos, una interrupción real y los cambios reales de subred del stack base entre intentos.
+
 **No verificado** (requiere la primera corrida autorizada; en `us-west-2`, además, `setup --apply` con la plantilla nueva y, para la alternativa, 8 vCPU de cuota): que las políticas IAM alcancen en una creación real, EventBridge Scheduler y el recurso `AWS::Scheduler::Schedule` reales, la propagación de las etiquetas del stack, el túnel SSM real (`session-manager-plugin` 1.2.896.0 ya está en la máquina del operador), el borrado real del stack, el cambio real del `InstanceType` del stack base durante una corrida (y la propagación de IAM tras él), un lanzamiento real de `g6e.2xlarge` y todo lo que depende de la GPU.
 
 ## 11. Historial: automatización por GitHub Actions (retirada)
 
 Del 2026-11-24 (merge del PR #10) hasta este cambio existió una variante en la que mergear a `main` una solicitud versionada `deploy/inference/validation-requests/<id>.json` ejecutaba la validación en GitHub Actions con un rol OIDC (`cce-a09-github-validation`) del stack de acceso `cce-a09-github-access`, una variable del repositorio `CCE_A09_AWS_ROLE_ARN` y un workflow de diagnóstico del `sub`. Nunca se ejecutó con gasto: el rol no se asumió nunca. Por decisión del usuario (D-A09-09) se retiraron el workflow, el diagnóstico, el directorio vigilado, la operación de habilitación para GitHub (`enable_access.py`) y la plantilla con el rol OIDC; el orquestador, la plantilla del host, la parada en AWS, la propiedad, las garantías de limpieza y las pruebas simuladas se conservan, adaptados a la ejecución local. Elecciones de aquella variante: E-A09-21 a E-A09-30 (las que siguen vigentes, adaptadas, se indican en el registro de decisiones). El historial de Git conserva aquellos archivos y la evidencia de la habilitación aplicada; este cambio no reescribe el historial.
+
+## 12. Buscador de capacidad
+
+`deploy/inference/bin/a09-capacity-search` prueba, de a una, las combinaciones autorizadas (tipo de compra, región, AZ, subred y tamaño) hasta que EC2 acepta un lanzamiento, y ejecuta sobre esa instancia la validación de este documento (D-A09-12). Corre en primer plano: no instala un daemon ni programa nada que lo inicie.
+
+```text
+a09-capacity-search check [--config F]               sin AWS: orden de los intentos, reservas y límites
+a09-capacity-search plan  --config F [--profile P]   solo lecturas: qué combinaciones son elegibles ahora y por qué no las otras
+a09-capacity-search run   --config F [--profile P]   la búsqueda; GASTA cuando EC2 acepta un lanzamiento
+```
+
+### 12.1 Preparación y uso
+
+1. Cada región de la lista necesita su stack base, creado una vez con `a09-aws-validation setup --apply` (§5). El buscador solo lo actualiza.
+2. Para Spot, además: cuota Spot G/VT y el rol vinculado (§1.4). Si faltan, esas combinaciones se informan como no elegibles y la búsqueda sigue con las otras.
+3. Copiar el ejemplo fuera del checkout y completar la cuenta, las redes y la autorización:
+
+```bash
+mkdir -p ~/.config/cce-inference/a09-capacity
+cp deploy/inference/validation/capacity-search.example.json ~/.config/cce-inference/a09-capacity/q8-search-01.json
+deploy/inference/bin/a09-capacity-search check --config ~/.config/cce-inference/a09-capacity/q8-search-01.json
+deploy/inference/bin/a09-capacity-search plan  --config ~/.config/cce-inference/a09-capacity/q8-search-01.json --profile mi-perfil
+caffeinate -i deploy/inference/bin/a09-capacity-search run --config ~/.config/cce-inference/a09-capacity/q8-search-01.json --profile mi-perfil
+```
+
+`caffeinate -i` evita que la Mac entre en reposo por inactividad mientras corre; no impide el reposo al cerrar la tapa.
+
+### 12.2 Configuración
+
+Ejemplo completo, con datos **ficticios** ([`capacity-search.example.json`](../deploy/inference/validation/capacity-search.example.json)):
+
+```json
+{
+  "schema_version": 1,
+  "session_id": "q8-search-01",
+  "purpose": "EJEMPLO FICTICIO: copiarlo FUERA del checkout y completar la cuenta, las redes y la autorización reales. Busca una g6e en las zonas autorizadas y ejecuta la validación de A09-1 (Qwen3.6-27B Q8_0).",
+  "authorization": {
+    "spend_approved": true,
+    "network_approved": true,
+    "base_stack_update_approved": true,
+    "approved_by": "REEMPLAZAR: quien autoriza el gasto, las redes y los cambios del stack base",
+    "approved_on": "2026-01-01",
+    "max_spend_usd_per_run": 10,
+    "max_spend_usd_session": 25
+  },
+  "aws": {
+    "account_id": "123456789012",
+    "base_stack": {
+      "us-east-1": "cce-a09-validation-base-east",
+      "us-west-2": "cce-a09-validation-base"
+    }
+  },
+  "search": {
+    "modes": ["on-demand", "spot"],
+    "interval_minutes": 15
+  },
+  "on_demand": [
+    {
+      "region": "us-west-2",
+      "availability_zone": "us-west-2a",
+      "vpc_id": "vpc-0123456789abcdef0",
+      "subnet_id": "subnet-0123456789abcdef0",
+      "assign_public_ip": true,
+      "instance_types": ["g6e.xlarge", "g6e.2xlarge"]
+    },
+    {
+      "region": "us-west-2",
+      "availability_zone": "us-west-2b",
+      "vpc_id": "vpc-0123456789abcdef0",
+      "subnet_id": "subnet-11111111111111111",
+      "assign_public_ip": true,
+      "instance_types": ["g6e.2xlarge"]
+    }
+  ],
+  "spot": [
+    {
+      "region": "us-east-1",
+      "availability_zone": "us-east-1d",
+      "vpc_id": "vpc-22222222222222222",
+      "subnet_id": "subnet-22222222222222222",
+      "assign_public_ip": true,
+      "instance_types": ["g6e.xlarge"]
+    }
+  ],
+  "run": {
+    "after_run": "delete",
+    "ami": "resolve-latest",
+    "limits": {
+      "max_runtime_minutes": 240,
+      "bootstrap_timeout_minutes": 60
+    },
+    "validation": {
+      "profiles": ["reference-8k-1slot", "candidate-16k-1slot", "candidate-16k-2slot"],
+      "server_profile": "reference-8k-1slot"
+    },
+    "parity": null
+  }
+}
+```
+
+| Campo | Regla |
+|---|---|
+| `session_id` | 1–20 caracteres `[a-z0-9-]`; identifica el estado y el presupuesto acumulado. Una sesión con resultado de validación está terminada: otra búsqueda lleva otro id |
+| `authorization` | como en la solicitud (§3), más `base_stack_update_approved` (el buscador cambia la subred y el tipo del stack base), `max_spend_usd_per_run` (instancia, por corrida) y `max_spend_usd_session` (todo lo contado, hasta 1000) |
+| `aws` | `account_id` y, opcional, `base_stack`: un nombre para todas las regiones o un objeto región → nombre, si difieren (por defecto `cce-a09-validation-base`). `us-east-1` puede conservar el stack adoptado en §5.1 |
+| `search.modes` | qué tipos de compra se prueban y en qué orden: `["on-demand"]`, `["spot"]`, o ambos en cualquier orden |
+| `search.interval_minutes` | 1–1440; se cuenta desde que terminó el intento anterior **y su limpieza** |
+| `on_demand`, `spot` | listas ordenadas e independientes; cada entrada da región, AZ, VPC, subred, `assign_public_ip` e `instance_types` (`g6e.xlarge`, `g6e.2xlarge`, en el orden deseado) |
+| `run` | lo común a todos los intentos: `after_run` (`delete`, el del ejemplo, borra los recursos del intento al terminar; `keep-stopped`, elegido a propósito, conserva la instancia detenida; Spot usa siempre `delete`), `limits`, y opcionales `ami` (`resolve-latest`, o un objeto región → `ami-…`), `validation` y `parity`, con las reglas de §3 |
+
+El orden es el de la configuración. `plan` muestra el precio Spot actual para orientarlo; no se consultan puntajes de capacidad. Solo la respuesta de EC2 al lanzamiento confirma la capacidad.
+
+### 12.3 Qué hace `run`
+
+1. Toma los bloqueos locales (sesión y stack base de cada región). Si otro proceso los tiene, sale con 3.
+2. Resuelve cualquier intento propio sin final verificado, antes de lanzar otro.
+3. Elige la siguiente combinación elegible: identidad, red, oferta, cuota del tipo de compra, tarifa, stack base y presupuesto, leídos en ese momento. Si ninguna lo es, espera el intervalo y vuelve a comprobar.
+4. Apunta el stack base a la subred y al tipo del intento (`setup --apply`, verificado) si hace falta.
+5. Ejecuta `a09-aws-validation run` con una solicitud generada de id único (`<sesión>-<n>-<4 hex>`): su propia reserva, stack y token de idempotencia.
+6. Según el resultado:
+
+| Resultado del intento | Qué sigue |
+|---|---|
+| Rechazo de EC2 por capacidad, precio Spot, cuota o límite de llamadas, confirmado por los eventos del stack; respuesta transitoria explícita de AWS antes de crear nada | con la limpieza verificada, intervalo y combinación siguiente; después de la última, la primera |
+| Lanzamiento aceptado | `CAPACITY FOUND`: la búsqueda se suspende y corre la validación |
+| Validación terminada, aprobada o no | fin con ese resultado, tras verificar la limpieza y restituir los stacks base; si la restitución falla, salida 6 |
+| Interrupción Spot confirmada y limpia | intento `incomplete`; intervalo y combinación siguiente |
+| Otro error (identidad, IAM, plantilla, arranque, validación) | fin con la evidencia |
+| Limpieza sin verificar | fin con salida 5; ningún lanzamiento hasta resolverla |
+
+Al terminar, cada stack base vuelve a los parámetros que tenía al empezar, salvo que quede un intento sin verificar o una instancia conservada, que dependen de los actuales. La plantilla del stack base sí queda en la versión del checkout. Antes de escribir en un stack base se vuelve a verificar la identidad.
+
+La salida 0 exige las tres cosas: validación aprobada, limpieza del intento verificada y stacks base restituidos (los que corresponda según el párrafo anterior). Si la restitución falla, la sesión queda `restore_pending` y sale con 6: `state.json` guarda el resultado de la validación (`validation_result`) y, por región, el stack, los parámetros a restituir y el error (`restore_pending`). Una búsqueda que termina por otro motivo (presupuesto, interrupción, error) conserva su código de salida y también registra `restore_pending`.
+
+Salida ilustrativa, con datos ficticios (las líneas con `|` son del validador):
+
+```text
+[10:00:02] capacity search q8-search-01: 4 combination(s), one attempt at a time, 15 min after each verified cleanup; at most 10 USD of instance per run and 25 USD in the session (0.00 already counted)
+[10:00:09] ATTEMPT 1 (q8-search-01-001-3fa2): ON-DEMAND g6e.xlarge, us-west-2a, subnet-0123456789abcdef0; reserve 8.41 of 25.00 USD left (instance at most 1.8610 USD/h)
+[10:00:12]   | …
+[10:03:40] RESULT of attempt 1: rejected: capacity: EC2 rejected g6e.xlarge in us-west-2a: … Cleanup verified; charged at most 0.01 USD, 24.99 left
+[10:03:40] NEXT ATTEMPT at 2026-01-01 10:18:40 -03 (in 15.0 min): on-demand g6e.2xlarge in us-west-2a (subnet-0123456789abcdef0), if eligible
+```
+
+### 12.4 Presupuesto
+
+Antes de cada lanzamiento, el saldo de la sesión debe cubrir la **reserva** del intento:
+
+- instancia: tarifa bajo demanda (también el precio máximo en Spot) × (`max_runtime_minutes` + 25 min del watchdog);
+- recursos asociados: los dos volúmenes gp3, la IPv4 pública o el tráfico NAT de las descargas, y 0,05 USD para tráfico y llamadas (`manifest.json aws.associated_costs`).
+
+Con el ejemplo: 8,41 USD para `g6e.xlarge` y 10,10 USD para `g6e.2xlarge`. Al terminar el intento, la reserva se reemplaza por una cota de lo usado: el tiempo transcurrido a esa tarifa o, si no hubo instancia, solo los centavos de los recursos asociados. Un intento sin verificar conserva la reserva completa. Si el saldo no alcanza para el intento más barato, la sesión termina con salida 4.
+
+Son cotas calculadas localmente, no la factura de AWS. Quedan fuera los impuestos, las horas de un NAT gateway propio y los volúmenes de una instancia conservada detenida (≈ 14,6 USD/mes). Se mantienen el límite por corrida y el watchdog (§1, §9).
+
+### 12.5 Ctrl+C, estado y recuperación
+
+Ctrl+C (también SIGTERM y SIGHUP) impide nuevos lanzamientos. Durante la espera, la búsqueda termina enseguida. Con un intento activo, se cancela y se espera su limpieza acotada, que puede tardar hasta 40 min si CloudFormation está borrando el stack. Sale con 130 si todo quedó verificado y con 5 si no.
+
+El estado vive en `${XDG_STATE_HOME:-~/.local/state}/cce-inference/a09-capacity/<session_id>/`:
+
+| Archivo | Contenido |
+|---|---|
+| `state.json` | estado, próxima combinación y hora, y por intento: id, stack, `StackId`, instancia, resultado y gasto contado. Se escribe antes de cada acción que describe |
+| `session.log`, `config.json`, `plan-*.json` | todo lo mostrado en consola; la configuración usada; cada `plan` |
+| `requests/<id>.json`, `attempts/<id>/` | la solicitud generada y la evidencia del validador (§8) |
+
+Para recuperar una sesión interrumpida, se repite el mismo `run`: primero resuelve lo pendiente (lee el resultado si el validador terminó solo, o ejecuta `cleanup`), conserva el gasto contado y sigue desde la próxima combinación. También se puede limpiar a mano con `a09-aws-validation cleanup --request <requests/id.json>`.
+
+Si la validación ya había terminado, el mismo `run` **no lanza ni valida nada**: resuelve la limpieza si falta, reintenta solo la restitución pendiente y, una vez verificada, sale con el resultado original (0 aprobada, 1 no aprobada). El validador guarda su resultado en `attempts/<id>/run/validation.json` antes de limpiar, así que también se conserva si el proceso se corta durante el borrado. Una sesión ya cerrada sale con 2.
+
+**Guardar el log y la evidencia en `~/pruebas_aws`.** Todo lo de la sesión se escribe bajo `XDG_STATE_HOME`; no hace falta redirigir la consola:
+
+```bash
+XDG_STATE_HOME="$HOME/pruebas_aws" caffeinate -i deploy/inference/bin/a09-capacity-search run --config ~/.config/cce-inference/a09-capacity/q8-search-01.json --profile mi-perfil
+```
+
+| Qué | Dónde, con `session_id` `q8-search-01` |
+|---|---|
+| Log de la sesión | `~/pruebas_aws/cce-inference/a09-capacity/q8-search-01/session.log` |
+| Estado y resultado | `…/q8-search-01/state.json` |
+| Evidencia de cada intento | `…/q8-search-01/attempts/<id>/` (`run/`, `run.log` y, si hubo, `setup/` y `cleanup-<UTC>/`) |
+
+Para recuperar la sesión, repetir ese comando con **el mismo `XDG_STATE_HOME` y el mismo `session_id`**: con otra ruta, el buscador no ve el estado y empezaría una sesión nueva, que podría lanzar otra GPU. Los bloqueos locales (§12.6) también viven bajo `XDG_STATE_HOME`: mientras la sesión exista, usar la misma variable en `a09-capacity-search plan` y en cualquier `a09-aws-validation` ejecutado a mano.
+
+Si un intento falló después de arrancar y `after_run` es `keep-stopped`, la instancia queda detenida para el diagnóstico y bloquea una búsqueda nueva de la misma sesión; el mensaje indica cómo borrarla.
+
+**Salidas de `run`**: 0 validada; 1 la validación falló o un error inesperado detuvo la búsqueda; 2 rechazada (configuración, identidad, red, stack base, sesión terminada); 3 otro proceso tiene la sesión o un stack base; 4 presupuesto agotado; 5 limpieza sin verificar; 6 hay resultado de validación pero un stack base sin restituir (repetir `run`: solo restituye); 130 interrumpida, con la limpieza verificada. `check` y `plan`: 0, o 2 si hay algo que corregir.
+
+### 12.6 Límites
+
+- El bloqueo entre procesos es **de esta máquina** (`flock` por cuenta, región y stack base). `a09-aws-validation run`, `cleanup` y `setup --apply` usan el mismo y salen con 2 si está ocupado. No evita que otra máquina use el mismo stack base.
+- Si la Mac se apaga o pierde la red durante un intento, el watchdog de AWS detiene (o termina, en Spot) la instancia; el resto se resuelve al repetir `run`.
+- Probado solo con AWS simulado (§10).

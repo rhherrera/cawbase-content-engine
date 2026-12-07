@@ -27,6 +27,11 @@ from the operator machine (standard library only). Reproducible sequence:
   stop); stop the instance if it is not stopped, verify `stopped` and write `final-state.json`, which records apart
   whether the profile was restored and whether EC2 is stopped.
 
+With `--purchase-option spot` the instance is a one-time Spot Instance, which cannot be stopped: the preflight needs it
+`running`, the controller adopts it instead of starting it by demand, there is no controller stop, and the cleanup
+TERMINATES it and verifies `terminated` (where this text says stopped). What that leaves out is listed in `not_covered`
+(summary.json): the demand start, the cold start from `stopped` and the controlled stop need an on-demand run.
+
 Exit status: 0 validated (every profile passed, profile restored, instance verified stopped); 1 validation failed or
 incomplete, or the profile was not restored (instance verified stopped); 2 refused by the preflight (nothing
 touched); 130 interrupted (instance verified stopped); 4 CLEANUP FAILED: the instance is NOT verified stopped
@@ -67,6 +72,11 @@ PROFILES_DIR = DEPLOY / "server" / "profiles"
 MANIFEST = DEPLOY / "manifest.json"
 DEFAULT_PROFILES = "reference-8k-1slot candidate-16k-1slot candidate-16k-2slot"
 SERVER_LOG_CMD = "journalctl -u cce-inference -b --no-pager -o short-iso"
+SPOT_NOT_COVERED = [
+    "EC2 start requested by demand (the Spot Instance was already running)",
+    "cold start from a stopped instance (boot and model load from the persistent volume)",
+    "controlled stop by the controller (a one-time Spot Instance can only be terminated)",
+]
 OFFLOAD = re.compile(r"offloaded (\d+)/(\d+) layers to GPU")  # llama.cpp load_tensors, one line per model load
 
 
@@ -148,6 +158,9 @@ class Validation:
         self.measure_script = os.environ.get("CCE_MEASURE_SCRIPT", str(MEASURE))
         self.bg: dict[str, subprocess.Popen[bytes]] = {}
         self.summary: dict[str, Any] = {"instance_id": a.instance_id, "steps": {}, "verdicts": {}}
+        self.spot: bool = a.purchase_option == "spot"
+        self.initial, self.final = ("running", "terminated") if self.spot else ("stopped", "stopped")
+        self.summary |= {"purchase_option": a.purchase_option, "not_covered": SPOT_NOT_COVERED if self.spot else []}
         self.profiles = a.profiles.split()
         self.model_id, self.model = aws_target_model()
         self.alias: str = self.model["alias"]
@@ -275,8 +288,10 @@ class Validation:
         if not Path(self.a.key_file).is_file():
             raise Refused("missing --key-file")
         state = self.ec2_state()
-        if state != "stopped":
-            raise Refused(f"the instance must be stopped before the validation (found {state}); nothing was changed")
+        if state != self.initial:
+            raise Refused(
+                f"the instance must be {self.initial} before the validation (found {state}); nothing was changed"
+            )
         st = json.loads(self.cli("status", "--json").stdout)
         fresh = (
             st["phase"] == "stopped"
@@ -370,8 +385,13 @@ class Validation:
         demand = [e for e in events if e["kind"] == "start_requested" and e["ts"] >= t_submit - 1]
         ready = [e for e in events if e["kind"] == "ready"]
         result = json.loads(record["result"]) if isinstance(record.get("result"), str) else record.get("result")
+        start = (
+            {"running_instance_adopted": any(e["kind"] == "adopted_running_instance" for e in events)}
+            if self.spot
+            else {"start_requested_by_demand": bool(demand) and demand[0].get("reason") == "demand"}
+        )
         checks = {
-            "start_requested_by_demand": bool(demand) and demand[0].get("reason") == "demand",
+            **start,
             "no_manual_start": not any(e["kind"] == "manual_start" for e in events),
             "ec2_started": "ec2_running_observed" in marks,
             "verified_ready": bool(ready) and ready[0].get("code") in ("canary_ok", "models_ok"),
@@ -569,7 +589,7 @@ class Validation:
             raise ValidationFailed(f"controller stop --wait: {r.stdout.strip()} {r.stderr.strip()}")
 
     def cleanup(self) -> bool:
-        """Always runs. Returns True only when the instance is verified `stopped`."""
+        """Always runs. Returns True only when the instance is verified `stopped` (Spot: `terminated`)."""
         errors: list[str] = []
         self.stop_bg()
         if "campaign" not in self.summary["steps"].get("gpu_offload", {}) and self.ec2_state() == "running":
@@ -590,24 +610,26 @@ class Validation:
                 errors.append(f"profile_restore_skipped: instance {state}, Run Command needs it running")
         state = self.ec2_state()
         fallback = False
-        if state in ("pending", "running", "stopping"):
-            if state != "stopping":
+        verb = "terminate" if self.spot else "stop"
+        if state in ("pending", "running", "stopping", "shutting-down"):
+            if state in ("pending", "running"):
                 fallback = True
                 r = self.run(
-                    [self.aws_bin, "ec2", "stop-instances", "--instance-ids", self.a.instance_id],
+                    [self.aws_bin, "ec2", f"{verb}-instances", "--instance-ids", self.a.instance_id],
                     timeout=120,
                     check=False,
                 )
                 if r.returncode != 0:
-                    errors.append(f"stop_instances_failed: {r.stderr.strip()[-300:]}")
+                    errors.append(f"{verb}_instances_failed: {r.stderr.strip()[-300:]}")
             deadline = time.monotonic() + self.a.stop_timeout
-            while time.monotonic() < deadline and (state := self.ec2_state()) != "stopped":
+            while time.monotonic() < deadline and (state := self.ec2_state()) != self.final:
                 time.sleep(self.poll)
         final = self.ec2_state()
         record = {
             "instance_id": self.a.instance_id,
             "state": final,
-            "instance_stopped": final == "stopped",
+            "expected_state": self.final,
+            "instance_stopped": final == self.final,
             "fallback_stop": fallback,
             "profile": self.profile,
             "errors": errors,
@@ -619,7 +641,7 @@ class Validation:
             errors.append(f"evidence_write_failed: {exc}")
         for e in errors:
             print(f"WARNING cleanup: {e}", file=sys.stderr)
-        return final == "stopped"
+        return final == self.final
 
     def main(self) -> int:
         try:
@@ -636,7 +658,8 @@ class Validation:
             self.campaign()
             self.server_log("campaign", strict=True)
             self.restore_profile()
-            self.final_stop()
+            if not self.spot:  # the cleanup terminates a Spot Instance
+                self.final_stop()
         except (KeyboardInterrupt, Interrupted) as exc:
             self.summary["outcome"] = f"interrupted: {exc or 'SIGINT'}"
             code = 130
@@ -649,7 +672,7 @@ class Validation:
         finally:
             for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                 signal.signal(sig, signal.SIG_IGN)  # never abort the cleanup half-way
-            self.log("cleanup: stopping background processes and verifying the instance is stopped")
+            self.log("cleanup: stopping background processes and verifying the instance is " + self.final)
             stopped = self.cleanup()
             if code == 0 and self.profile["status"] not in ("restored", "not_changed"):
                 self.summary["outcome"] = "failed: original profile not restored"  # never declared validated
@@ -661,9 +684,10 @@ class Validation:
             except OSError:
                 pass
             if not stopped:
+                verb = "terminate" if self.spot else "stop"
                 print(
-                    f"CLEANUP FAILED: instance {self.a.instance_id} is {self.summary['final']['state']}, NOT stopped. "
-                    f"Stop it by hand: aws ec2 stop-instances --instance-ids {self.a.instance_id}",
+                    f"CLEANUP FAILED: instance {self.a.instance_id} is {self.summary['final']['state']}, "
+                    f"NOT {self.final}. By hand: aws ec2 {verb}-instances --instance-ids {self.a.instance_id}",
                     file=sys.stderr,
                 )
         self.log(
@@ -679,6 +703,7 @@ def main() -> int:
     ap.add_argument("--instance-id", required=True)
     ap.add_argument("--key-file", required=True)
     ap.add_argument("--evidence", required=True, help="output directory, outside the repository")
+    ap.add_argument("--purchase-option", choices=("on-demand", "spot"), default="on-demand")
     ap.add_argument("--base-url", default="http://127.0.0.1:18080")
     ap.add_argument("--tunnel-port", type=int, default=18080)
     ap.add_argument("--no-tunnel", action="store_true", help="the operator reaches the endpoint directly (VPC)")

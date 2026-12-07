@@ -152,6 +152,27 @@
       "g6e.2xlarge"
     ],
     "price_source": "AWS Price List API (GetProducts: regionCode, Linux, Shared tenancy, no pre-installed software, capacitystatus Used), Linux on-demand per instance type and region (docs/inference-deployment.md §4.2). The supported regions of the local validation are the keys of `instance_types.<aws.instance_type>.on_demand_usd_per_hour.regions` (every type has the same ones); deploy/inference/validation uses the request's region for the spend ceiling and checks it against the Price List API before any write",
+    "associated_costs": {
+      "source": "AWS Price List API (AmazonEC2 gp3 and NAT Gateway, AmazonVPC public IPv4), read 2026-12-07; used by deploy/inference/validation/capacity_search.py to bound each attempt besides the instance",
+      "regions": {
+        "us-east-1": {
+          "gp3_usd_per_gib_month": 0.08,
+          "gp3_usd_per_mibps_month": 0.04,
+          "public_ipv4_usd_per_hour": 0.005,
+          "nat_usd_per_gb": 0.045
+        },
+        "us-west-2": {
+          "gp3_usd_per_gib_month": 0.08,
+          "gp3_usd_per_mibps_month": 0.04,
+          "public_ipv4_usd_per_hour": 0.005,
+          "nat_usd_per_gb": 0.045
+        }
+      },
+      "bootstrap_download_gb": 40,
+      "bootstrap_download_note": "allowance: the model (28.6 GB), the runtime (0.6 GB), packages and SSM; only a subnet that goes out through a NAT gateway pays for it (inbound internet traffic is free)",
+      "other_usd_per_attempt": 0.05,
+      "other_note": "allowance for the small outbound traffic and the API calls of an attempt that reached the instance"
+    },
     "gpu": "NVIDIA L40S, 48 GB, one per instance in g6e.xlarge and g6e.2xlarge (exact MiB recorded by host-facts.sh at validation)",
     "model": "qwen3.6-27b-q8_0",
     "status": "target PENDING real validation (user decision 2026-11-20)",
