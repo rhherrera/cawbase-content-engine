@@ -34,11 +34,12 @@ Exit status of `run`: 0 validated; 1 validation failed or incomplete (also a fai
 write (invalid request, identity, account, preflight: nothing claimed, nothing created); 3 request id already claimed
 (no new spend); 130 interrupted; 5 CLEANUP FAILED (whatever the validation said: resources not verified). The
 validation result and the cleanup result are printed and recorded apart (`outcome.json`, `cleanup-run.json`).
-`cleanup`: 0 cleanup verified; 5 CLEANUP FAILED. `plan`/`setup`: 0 ready (or plan written); 2 refused; 1 setup not
-verified.
+`cleanup`: 0 cleanup verified; 1 verified, but the base stack's type was not restored; 5 CLEANUP FAILED.
+`plan`/`setup`: 0 ready (or plan written); 2 refused; 1 setup not verified.
 
 Tool overrides (tests only): CCE_AWS_BIN, CCE_POLL_S, CCE_CI_CONTROLLER_TEMPLATE, CCE_CI_HOST_<NAME>_CMD,
-CCE_SERVER_LOG_CMD, CCE_MANIFEST. Needs Python >= 3.11; the wrapper runs it in the controller environment (boto3).
+CCE_SERVER_LOG_CMD, CCE_MANIFEST, CCE_DELETE_WAIT_S, CCE_IAM_SETTLE_S. Needs Python >= 3.11; the wrapper runs it in the
+controller environment (boto3).
 """
 
 from __future__ import annotations
@@ -59,6 +60,8 @@ import sys
 import time
 import urllib.parse
 import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -97,6 +100,9 @@ WATCHDOG_RATE_MIN = 10
 WATCHDOG_WINDOW_H = 3
 CLEANUP_RESERVE_S = 25 * 60  # kept out of the gpu-validation budget for the in-run cleanup
 MIN_VALIDATION_S = 600  # gpu-validation.py needs at least this long (see Run.gpu_validation)
+DELETE_WAIT_S = 2400  # bound of each wait for a stack deletion (ours or the one CloudFormation started)
+# a stack the cleanup may KEEP (after_run keep-stopped): its creation finished, so its instance is whole
+KEEPABLE = ("CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE")
 BOOT_DONE = "units installed; server started"
 DEFAULT_PROFILES = ["reference-8k-1slot", "candidate-16k-1slot", "candidate-16k-2slot"]
 CREDENTIAL_ENV = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
@@ -159,6 +165,38 @@ class AwsError(Exception):
         self.code = m.group(1) if m else ""
         self.rc = rc
         super().__init__(f"aws {' '.join(argv[:2])}: exit {rc}: {stderr.strip()[-400:]}")
+
+
+# explicit transient answers of AWS (throttling, service unavailable) or no answer at all (the operator's network)
+TRANSIENT_RE = re.compile(
+    r"Throttl|RequestLimitExceeded|Rate exceeded|TooManyRequests|ServiceUnavailable|Service Unavailable"
+    r"|Could not connect to the endpoint|Connection was closed before|(Read|Connect) timeout on endpoint"
+)
+
+
+def transient(exc: BaseException | None) -> bool:
+    """An AWS call (or a refusal caused by one) that failed for an explicitly transient reason."""
+    while exc is not None:
+        if isinstance(exc, subprocess.TimeoutExpired) or (isinstance(exc, AwsError) and TRANSIENT_RE.search(str(exc))):
+            return True
+        exc = exc.__cause__
+    return False
+
+
+@contextmanager
+def signals_deferred() -> Iterator[None]:
+    """SIGINT, SIGTERM and SIGHUP wait until the block ends: CreateStack (run in its own session, out of reach of the
+    terminal's Ctrl-C) is never cut between AWS accepting it and this process learning the StackId."""
+    pending: list[int] = []
+    sigs = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    old = {s: signal.signal(s, lambda n, _f: pending.append(n)) for s in sigs}
+    try:
+        yield
+    finally:
+        for s in sigs:
+            signal.signal(s, old[s])
+        if pending:
+            signal.raise_signal(pending[0])
 
 
 def _raise_interrupted(signum: int, _frame: Any) -> None:
@@ -526,15 +564,23 @@ class Aws:
         self.region = region
         self.env = aws_env(self.profile, region)
 
-    def raw(self, *args: str, timeout: float = 120) -> str:
+    def raw(self, *args: str, timeout: float = 120, own_session: bool = False) -> str:
         argv = [self.bin, *args]
-        r = subprocess.run(argv, capture_output=True, text=True, env=self.env, timeout=timeout, check=False)
+        r = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            env=self.env,
+            timeout=timeout,
+            check=False,
+            start_new_session=own_session,
+        )
         if r.returncode != 0:
             raise AwsError(list(args), r.returncode, r.stderr)
         return r.stdout
 
-    def json(self, *args: str, timeout: float = 120) -> Any:
-        out = self.raw(*args, "--output", "json", timeout=timeout).strip()
+    def json(self, *args: str, timeout: float = 120, own_session: bool = False) -> Any:
+        out = self.raw(*args, "--output", "json", timeout=timeout, own_session=own_session).strip()
         return json.loads(out) if out else {}
 
     # --- helpers used by run and cleanup ---
@@ -567,15 +613,19 @@ class Aws:
     def outputs(stack: dict[str, Any]) -> dict[str, str]:
         return {o["OutputKey"]: o["OutputValue"] for o in stack.get("Outputs", [])}
 
-    def instance_state(self, iid: str) -> str:
+    def instance(self, iid: str) -> dict[str, Any] | None:
         try:
             res = self.json("ec2", "describe-instances", "--instance-ids", iid)
         except AwsError as exc:
             if exc.code.startswith("InvalidInstanceID"):
-                return "absent"
+                return None
             raise
-        insts = [i for r in res.get("Reservations", []) for i in r.get("Instances", [])]
-        return str(insts[0]["State"]["Name"]) if insts else "absent"
+        insts: list[dict[str, Any]] = [i for r in res.get("Reservations", []) for i in r.get("Instances", [])]
+        return insts[0] if insts else None
+
+    def instance_state(self, iid: str) -> str:
+        inst = self.instance(iid)
+        return str(inst["State"]["Name"]) if inst else "absent"
 
     def get_param(self, name: str, decrypt: bool = False) -> str | None:
         try:
@@ -1460,30 +1510,34 @@ class Run:
         # before CreateStack: a lost process leaves a record to clean by. A later attempt resets the ids of the
         # previous (deleted) stack, so a lost process finds the new stack by its claim-token tag
         self.write_owner(created_by=self.id, stack_id=None, instance_id=None, instance_type=self.itype)
-        out = self.aws.json(
-            "cloudformation",
-            "create-stack",
-            "--stack-name",
-            self.stack_name,
-            "--template-body",
-            f"file://{TEMPLATE}",
-            "--capabilities",
-            "CAPABILITY_IAM",
-            "--role-arn",
-            self.access["CfnExecutionRoleArn"],
-            "--on-failure",
-            "DELETE",
-            "--parameters",
-            json.dumps([{"ParameterKey": k, "ParameterValue": v} for k, v in params.items()]),
-            "--tags",
-            json.dumps([{"Key": k, "Value": v} for k, v in tags.items()]),
-        )
-        self.record["timeline"]["create_stack"] = now()
-        self.stack_id = str(out.get("StackId") or "") or None
-        self.record["stack_id"] = self.stack_id
-        if self.stack_id and self.alternative and self.attempt["order"] > 1:
-            self.alternative["status"] = "launched"
-        self.write_owner(stack_id=self.stack_id)
+        with signals_deferred():
+            out = self.aws.json(
+                "cloudformation",
+                "create-stack",
+                "--stack-name",
+                self.stack_name,
+                "--template-body",
+                f"file://{TEMPLATE}",
+                "--capabilities",
+                "CAPABILITY_IAM",
+                "--role-arn",
+                self.access["CfnExecutionRoleArn"],
+                "--on-failure",
+                "DELETE",
+                "--client-request-token",  # a repeated request of this attempt never creates a second stack
+                f"{self.token}-{self.attempt.get('order', 1)}",
+                "--parameters",
+                json.dumps([{"ParameterKey": k, "ParameterValue": v} for k, v in params.items()]),
+                "--tags",
+                json.dumps([{"Key": k, "Value": v} for k, v in tags.items()]),
+                own_session=True,
+            )
+            self.record["timeline"]["create_stack"] = now()
+            self.stack_id = str(out.get("StackId") or "") or None
+            self.record["stack_id"] = self.stack_id
+            if self.stack_id and self.alternative and self.attempt["order"] > 1:
+                self.alternative["status"] = "launched"
+            self.write_owner(stack_id=self.stack_id)
         if self.stack_id and arn_region(self.stack_id) != self.region:
             raise ValidationFailed(f"stack {self.stack_id} was created outside {self.region}")
         log(f"stack {self.stack_name} requested ({self.stack_id})")
@@ -1900,13 +1954,14 @@ class Run:
             rec["change"] = "none"
             save(self.attempt_dir, "base-stack.json", rec)
             return
+        self.base_switched = True  # before the change: a lost process leaves it in the claim, `cleanup` restores it
+        self.ledger_update(base_switched=True)
         try:
             rec["deploy"] = deploy_base(self.aws, self.req, itype)
         except AwsError as exc:
             rec["change"] = f"FAILED: {exc}"
             save(self.attempt_dir, "base-stack.json", rec)
             raise ValidationFailed(f"base stack switch to {itype} failed: {exc}") from exc
-        self.base_switched = True
         after = base_stack_state(self.aws, self.req, instance_type=itype)
         rec["after"] = {k: after.get(k) for k in ("status", "ready", "instance_type", "parameters_changed")}
         rec["change"] = "verified" if after["ready"] and after.get("instance_type") == itype else "NOT VERIFIED"
@@ -1920,18 +1975,13 @@ class Run:
 
     def restore_base_type(self, cleanup_ok: bool) -> str:
         """After the run: back to the request's first type (the state `setup --apply` leaves), only once the cleanup
-        was verified."""
-        first = self.types[0]
+        was verified; otherwise the claim keeps `base_switched` and a verified `cleanup` restores it."""
         if not cleanup_ok:
-            return f"skipped: cleanup not verified; `setup --apply` restores {first} after a verified `cleanup`"
-        try:
-            deploy_base(self.aws, self.req, first)
-            after = base_stack_state(self.aws, self.req, instance_type=first)
-        except AwsError as exc:
-            return f"FAILED: {exc}; `setup --apply` restores {first}"
-        if after["ready"] and after.get("instance_type") == first:
-            return f"verified ({first})"
-        return f"FAILED: {base_not_ready(after)}"
+            return f"skipped: cleanup not verified; a verified `cleanup` restores {self.types[0]}"
+        result = restore_base(self.aws, self.req)
+        if result.startswith("verified"):
+            self.ledger_update(base_switched=False)
+        return result
 
     def attempts_outcome(self, validation: Any) -> dict[str, Any]:
         """The summary of the attempts: the type provisioned (and validated), each attempt apart, and for a capacity
@@ -2220,10 +2270,11 @@ def tags_of(obj: dict[str, Any]) -> dict[str, str]:
 
 
 class Cleanup:
-    """Stops and, if the request says delete, deletes ONLY what this request owns: the request must be claimed, the
-    stack's ownership record must name this claim (id and token: it created the stack or adopted it with reuse), the
-    stack must be that one (StackId, or the claim token tag if the process was lost before learning the id), and only
-    the concrete instance of that stack is touched. Anything else is preserved and reported."""
+    """Stops or removes ONLY what this request owns: the request must be claimed, the stack's ownership record must name
+    this claim (id and token: it created the stack or adopted it with reuse), the stack must be that one (StackId, or
+    the claim token tag if the process was lost before learning the id), and only the concrete instance of that stack
+    is touched. Anything else is preserved and reported. keep-stopped keeps a whole stack with its instance stopped;
+    with `delete`, or when the creation failed or never finished, the stack is removed and the removal verified."""
 
     def __init__(self, req: dict[str, Any], ev: Path, aws: Aws | None = None) -> None:
         self.req = req
@@ -2293,17 +2344,21 @@ class Cleanup:
                 iid = None
         return str(iid) if iid else None
 
+    def owned_state(self, iid: str, stack_id: str, rec: dict[str, Any]) -> str | None:
+        """The state of the recorded instance if it is the owned stack's (`absent` once EC2 forgot it); None when it
+        belongs to another stack: preserved, neither stopped nor counted as left over."""
+        inst = self.aws.instance(iid)
+        state = str(inst["State"]["Name"]) if inst else "absent"
+        rec["instance"] = {"id": iid, "state": state}
+        if inst and tags_of(inst).get("aws:cloudformation:stack-id") not in (None, stack_id):
+            rec["instance"]["preserved"] = "belongs to another stack"
+            return None
+        return state
+
     def stop_owned(self, iid: str, stack_id: str, rec: dict[str, Any], errors: list[str]) -> bool:
-        res = self.aws.json("ec2", "describe-instances", "--instance-ids", iid) if iid else {}
-        insts = [i for r in res.get("Reservations", []) for i in r.get("Instances", [])]
-        if not insts:
-            rec["instance"] = {"id": iid, "state": "absent"}
+        state = self.owned_state(iid, stack_id, rec)
+        if state is None or state == "absent":
             return True
-        inst = insts[0]
-        if tags_of(inst).get("aws:cloudformation:stack-id") not in (None, stack_id):
-            rec["instance"] = {"id": iid, "state": inst["State"]["Name"], "preserved": "belongs to another stack"}
-            return True  # not ours: neither stopped nor counted as left over
-        state = inst["State"]["Name"]
         if state in ("pending", "running"):
             try:
                 self.aws.raw("ec2", "stop-instances", "--instance-ids", iid)
@@ -2336,15 +2391,23 @@ class Cleanup:
                     return False
 
             def gone() -> str | bool:
-                s = self.aws.stack(stack_id)
+                try:
+                    s = self.aws.stack(stack_id)
+                except (AwsError, subprocess.TimeoutExpired) as exc:
+                    if transient(exc):
+                        return False  # asked again at the next poll, within the same bound
+                    raise
                 if s is None:
                     return "deleted"
                 return "failed" if str(s.get("StackStatus")) == "DELETE_FAILED" else False
 
             try:
-                result = wait_for("stack deleted", gone, 2400)
+                result = wait_for(
+                    f"the deletion of {stack_id}", gone, float(os.environ.get("CCE_DELETE_WAIT_S", DELETE_WAIT_S))
+                )
             except ValidationFailed as exc:
                 errors.append(str(exc))
+                rec["stack_status"] = str((self.aws.stack(stack_id) or {}).get("StackStatus", "DELETE_COMPLETE"))
                 return False
             if result == "deleted":
                 break
@@ -2361,6 +2424,63 @@ class Cleanup:
             "ec2", "describe-volumes", "--filters", f"Name=tag:aws:cloudformation:stack-id,Values={stack_id}"
         )
         return [v["VolumeId"] for v in res.get("Volumes", [])]
+
+    def instances_left(self, stack_id: str) -> list[dict[str, str]]:
+        """Instances of the stack (by its StackId tag) in any state but terminated."""
+        tag = f"Name=tag:aws:cloudformation:stack-id,Values={stack_id}"
+        res = self.aws.json("ec2", "describe-instances", "--filters", tag)
+        insts = [i for r in res.get("Reservations", []) for i in r.get("Instances", [])]
+        return [
+            {"id": i["InstanceId"], "state": i["State"]["Name"]} for i in insts if i["State"]["Name"] != "terminated"
+        ]
+
+    def remove(
+        self,
+        owner: dict[str, Any],
+        stack: dict[str, Any] | None,
+        iid: str | None,
+        rec: dict[str, Any],
+        errors: list[str],
+    ) -> bool:
+        """Remove the owned stack and verify it: deleted by StackId (a deletion CloudFormation already started is
+        awaited, with a bound, never repeated on top), no instance or volume of it left, and only then the API key and
+        the ownership record of the name are released. The claim (audit record) always stays. False with the reason
+        in `errors` when the bound expires or the deletion fails: `cleanup` can be repeated."""
+        stack_id = str(owner["stack_id"] or "")
+        deleting = stack is not None and str(stack.get("StackStatus")) == "DELETE_IN_PROGRESS"
+        # an instance of a stack being deleted is already being terminated by CloudFormation: nothing to stop
+        if iid and deleting:
+            self.owned_state(iid, stack_id, rec)
+        stopped = self.stop_owned(iid, stack_id, rec, errors) if iid and not deleting else True
+        deleted = self.delete_stack(stack_id, rec, errors) if (stack is not None and stack_id) else True
+        if not deleted and deleting and iid:  # the awaited deletion did not finish: at least nothing keeps running
+            stopped = self.stop_owned(iid, stack_id, rec, errors)
+        rec["instances_stopped"], rec["stack_deleted"] = stopped, deleted
+        rec.setdefault("stack_status", "absent")
+        vols = self.volumes_left(stack_id) if stack_id else []
+        left = self.instances_left(stack_id) if stack_id else []
+        ours = bool(iid) and "preserved" not in rec.get("instance", {})
+        final = self.aws.instance_state(str(iid)) if ours else "absent"
+        rec["volumes_left"], rec["instances_left"], rec["instance_final"] = vols, left, final
+        if vols or left or final not in ("terminated", "absent"):
+            errors.append(f"resources_left: instance {iid} {final}, instances {left}, volumes {vols}")
+        ok = stopped and deleted and not vols and not left and final in ("terminated", "absent")
+        if ok:
+            self.release(owner, rec)
+        return ok
+
+    def release(self, owner: dict[str, Any], rec: dict[str, Any]) -> None:
+        """The parameters are per stack NAME: released only if the name is free and the ownership record is still
+        this claim's (read again now: the removal may have taken long)."""
+        current = owner_record(self.aws, self.stack_name)
+        mine = bool(current) and all((current or {}).get(k) == owner.get(k) for k in ("owner_id", "token"))
+        if self.aws.stack(self.stack_name) is not None or not mine:
+            rec["api_key_parameter_deleted"] = False
+            rec["owner_record"] = "kept: the stack name belongs to another attempt"
+            return
+        rec["api_key_parameter_deleted"] = self.aws.delete_param(self.key_param)
+        self.aws.delete_param(OWNER_PREFIX + self.stack_name)  # nothing left to own
+        rec["owner_record"] = "deleted"
 
     def main(self, name: str = "cleanup.json") -> int:
         self.ev.mkdir(parents=True, exist_ok=True)
@@ -2383,36 +2503,27 @@ class Cleanup:
                 return 0
             stack_id = str(owner["stack_id"] or "")
             rec["stack_id"] = stack_id
-            rec["stack_status_before"] = stack.get("StackStatus") if stack else "absent"
+            before = str(stack.get("StackStatus")) if stack else "absent"
+            rec["stack_status_before"] = before
             iid = self.instance_of(owner, stack)
-            stopped = self.stop_owned(iid, stack_id, rec, errors) if iid else True
-            rec["instances_stopped"] = stopped
-            if self.after == "delete":
-                deleted = self.delete_stack(stack_id, rec, errors) if (stack is not None and stack_id) else True
-                rec["stack_deleted"] = deleted
-                vols = self.volumes_left(stack_id) if stack_id else []
-                ours = bool(iid) and "preserved" not in rec.get("instance", {})
-                final = self.aws.instance_state(str(iid)) if ours else "absent"
-                rec["volumes_left"], rec["instance_final"] = vols, final
-                if vols or final not in ("terminated", "absent"):
-                    errors.append(f"resources_left: instance {iid} {final}, volumes {vols}")
-                ok = stopped and deleted and not vols and final in ("terminated", "absent")
-                if ok and self.aws.stack(self.stack_name) is None:  # parameters are per NAME: only if it is free
-                    rec["api_key_parameter_deleted"] = self.aws.delete_param(self.key_param)
-                    self.aws.delete_param(OWNER_PREFIX + self.stack_name)  # nothing left to own
-                    rec["owner_record"] = "deleted"
-                elif ok:
-                    rec["api_key_parameter_deleted"] = False  # the name now belongs to another stack: kept
-            else:
-                after = self.aws.stack(stack_id) if stack_id else None
+            # keep-stopped keeps a whole stack (its creation finished). A failed creation (CloudFormation is deleting
+            # it: --on-failure DELETE), one interrupted half-way or a stack already gone leaves nothing to keep: it
+            # is removed and its removal verified, as with `delete`
+            keep = self.after == "keep-stopped" and before in KEEPABLE
+            rec["action"] = "keep" if keep else "remove"
+            if keep:
+                assert stack is not None
+                ok = rec["instances_stopped"] = self.stop_owned(iid, stack_id, rec, errors) if iid else True
+                after = self.aws.stack(stack_id)
                 rec["stack_status"] = after.get("StackStatus") if after else "absent"
-                in_progress = after is not None and str(after.get("StackStatus")).endswith("_IN_PROGRESS")
-                if in_progress:
-                    errors.append(f"stack_in_progress: {rec['stack_status']}")
-                rec["kept"] = bool(after) and stopped
-                ok = stopped and not in_progress
+                if rec["stack_status"] not in KEEPABLE:  # it changed while we stopped the instance
+                    errors.append(f"stack_not_kept: {before} became {rec['stack_status']}")
+                    ok = False
+                rec["kept"] = ok
                 if after:
                     rec["residual"] = "EBS of the stopped stack (root + weights) until it is deleted"
+            else:
+                ok = self.remove(owner, stack, iid, rec, errors)
             # runner watchdog (reused stacks) removed only once the instance is verified stopped; the in-stack one
             # goes with the stack (delete) or ends at its EndDate (keep-stopped)
             rec["watchdog"] = self.disarm() if ok else "kept_armed"
@@ -2446,12 +2557,20 @@ class Cleanup:
         except AwsError as exc:
             return "no_runner_schedule" if exc.code == "ResourceNotFoundException" else f"disarm_failed: {exc}"
 
-    def update_ledger(self, outcome: str) -> None:
+    def restore_base(self) -> str | None:
+        """After a verified `cleanup`: the base stack's type, if this claim's run switched it and did not restore it
+        (its own cleanup failed, or the process was lost). None: nothing to restore."""
+        claim = json.loads(self.aws.get_param(self.ledger) or "null")
+        if not isinstance(claim, dict) or not claim.get("base_switched"):
+            return None
+        return restore_base(self.aws, self.req)
+
+    def update_ledger(self, outcome: str, **fields: Any) -> None:
         try:
             current = json.loads(self.aws.get_param(self.ledger) or "null")
             if not isinstance(current, dict):
                 return  # never create a claim from the cleanup
-            current.update(cleanup_job=outcome, updated_at=iso(now()))
+            current.update(fields, cleanup_job=outcome, updated_at=iso(now()))
             tmp = self.ev / ".ledger.json"
             tmp.write_text(json.dumps(current, separators=(",", ":")), encoding="utf-8")
             self.aws.put_param(self.ledger, tmp, overwrite=True)
@@ -2550,6 +2669,21 @@ def deploy_base(aws: Aws, req: dict[str, Any], instance_type: str | None = None)
         timeout=1800,
     )
     return "no_changes" if "No changes to deploy" in out_text else "created_or_updated"
+
+
+def restore_base(aws: Aws, req: dict[str, Any]) -> str:
+    """The base stack back at the request's first type, verified (no deployment when it already is)."""
+    first = request_types(req)[0]
+    try:
+        state = base_stack_state(aws, req, instance_type=first)
+        if not (state["ready"] and state.get("instance_type") == first):
+            deploy_base(aws, req, first)
+            state = base_stack_state(aws, req, instance_type=first)
+    except (AwsError, subprocess.TimeoutExpired) as exc:
+        return f"FAILED: {exc}; `setup --apply` restores {first}"
+    if state["ready"] and state.get("instance_type") == first:
+        return f"verified ({first})"
+    return f"FAILED: {base_not_ready(state)}"
 
 
 def setup(aws: Aws, req: dict[str, Any], python: str, out: Path, apply: bool) -> int:
@@ -2743,13 +2877,18 @@ def main(argv: list[str] | None = None) -> int:
         save(ev, "identity.json", ident)
         cl = Cleanup(req, ev, aws=aws)
         rc = cl.main()
-        cl.update_ledger("verified" if rc == 0 else "FAILED")
+        restored = cl.restore_base() if rc == 0 else None
+        done = {"base_switched": False} if restored and restored.startswith("verified") else {}
+        cl.update_ledger("verified" if rc == 0 else "FAILED", **done)
         redact(ev, [])
+        if restored:
+            save(ev, "base-stack-restore.json", {"result": restored})
+            print(f"   BASE STACK TYPE: restore {restored}")
         print(
             f"   CLEANUP: {'verified' if rc == 0 else 'FAILED'} ({req['aws']['region']}, {req['stack']['after_run']}); "
             f"evidence: {ev}"
         )
-        return rc
+        return 1 if restored and not restored.startswith("verified") else rc
     workdir = Path(a.workdir).expanduser() if a.workdir else ev.parent / f"{ev.name}-work"
     run = Run(req, ev, workdir, a.python, a.profile)
     run.aws = aws  # the same session (identity and region) the request was validated with

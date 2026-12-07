@@ -35,12 +35,12 @@ a09-aws-validation run   --request ~/…/<id>.json [--profile P] [--parity-zip Z
  5. paso B: gpu-validation.py por túnel SSM (ciclo por demanda, evidencia del host, offload, campaña de los perfiles,
     veredictos, restitución del perfil, parada verificada)
  6. SIEMPRE (también tras fallo, Ctrl-C, SIGTERM o SIGHUP; señales ignoradas durante la limpieza): limpieza de lo
-    PROPIO según la solicitud (keep-stopped | delete) y su verificación; redacción; informe con la VALIDACIÓN y la
+    PROPIO según la solicitud (keep-stopped | delete; §1.3) y su verificación; tipo del stack base; redacción; informe con la VALIDACIÓN y la
     LIMPIEZA por separado
 a09-aws-validation cleanup --request …   la misma limpieza, idempotente (tras un proceso perdido o una limpieza fallida)
 ```
 
-**Salidas de `run`**: 0 validada; 1 la validación falló o quedó incompleta (también un aprovisionamiento fallido); 2 rechazada antes de escribir (solicitud, identidad, cuenta o preflight: nada reservado ni creado); 3 id ya reservado (sin gasto nuevo); 130 interrumpida; **5 LIMPIEZA FALLIDA**, que prevalece sobre el resultado de la validación (los recursos no quedaron verificados). `cleanup`: 0 verificada, 5 fallida. `plan`/`setup`: 0 listo o plan escrito; 2 rechazado; 1 `setup --apply` no verificado; `plan` de un id reservado: 3.
+**Salidas de `run`**: 0 validada; 1 la validación falló o quedó incompleta (también un aprovisionamiento fallido); 2 rechazada antes de escribir (solicitud, identidad, cuenta o preflight: nada reservado ni creado); 3 id ya reservado (sin gasto nuevo); 130 interrumpida; **5 LIMPIEZA FALLIDA**, que prevalece sobre el resultado de la validación (los recursos no quedaron verificados). `cleanup`: 0 verificada; 1 verificada, pero el tipo del stack base no se pudo restituir; 5 fallida. `plan`/`setup`: 0 listo o plan escrito; 2 rechazado; 1 `setup --apply` no verificado; `plan` de un id reservado: 3.
 
 **Informe final** (en pantalla y en `outcome.json`/`cleanup-run.json`), siempre con dos líneas separadas:
 
@@ -80,6 +80,21 @@ Una solicitud puede declarar `aws.instance_types: ["g6e.xlarge", "g6e.2xlarge"]`
 | Intento 2 (`g6e.2xlarge`) | el paso A normal con el mismo nombre de stack (ya libre), luego el paso B | cualquier fallo, también otro rechazo de capacidad: parada (cada tamaño, una vez) |
 
 `after_run` (`keep-stopped` o `delete`) se aplica al stack del intento que llegó a aprovisionarse. Un stack de la alternativa conservado detenido se reutiliza con una solicitud `reuse` de un solo tipo `g6e.2xlarge` (el tipo del stack debe ser el de la solicitud).
+
+### 1.3 Limpieza
+
+La limpieza del `run` y el comando `cleanup` son la misma, idempotente, y solo tocan lo propio (E-A09-55):
+
+| Estado del stack propio | Con `keep-stopped` | Con `delete` |
+|---|---|---|
+| Creación terminada (`CREATE_COMPLETE`, `UPDATE_COMPLETE`) | instancia detenida y verificada; stack, clave y registro de propiedad se conservan | se elimina y se verifica |
+| `DELETE_IN_PROGRESS` (CloudFormation ya lo borra: `--on-failure DELETE`) | **se espera** por `StackId` hasta 40 min, sin pedir otro borrado, y se verifica | igual |
+| Creación en curso o fallida, o `DELETE_FAILED` | no hay una instancia sana que conservar: se borra por `StackId` y se verifica | igual |
+| Ya eliminado | se verifica | igual |
+
+Verificar la eliminación exige `DELETE_COMPLETE` por `StackId` y ninguna instancia (salvo `terminated`) ni volumen con la etiqueta `aws:cloudformation:stack-id` del intento. Recién entonces se retiran la API key de SSM y el registro de propiedad, y solo si el nombre del stack está libre y el registro, releído en ese momento, sigue siendo de esta reserva; si el nombre ya es de otro intento, se conservan. La reserva del id (auditoría) nunca se borra. Con la limpieza verificada se restituye el tipo del stack base, si la corrida lo cambió.
+
+Si vence el plazo o el borrado termina en `DELETE_FAILED` (se reintenta una vez), la salida es 5 y quedan la reserva, la propiedad y la clave: repetir `cleanup` retoma desde el estado real y, una vez verificada, también restituye el tipo del stack base (la reserva registra `base_switched`). Un error transitorio de AWS durante la espera (límite de llamadas, red) se vuelve a consultar dentro del mismo plazo. `CreateStack` lleva un token de idempotencia por intento y no se corta por una señal: Ctrl-C se atiende apenas se conoce el `StackId`.
 
 ## 2. Identidad y credenciales
 
@@ -184,6 +199,8 @@ Con la autorización expresa del usuario, desde `fix/a09-1-local-aws-validation`
 | Ctrl-C, SIGTERM o SIGHUP | limpieza del `run` (señales ignoradas mientras corre) | `VALIDATION: interrupted`, salida 130; `CLEANUP` aparte |
 | Proceso muerto con SIGKILL, máquina apagada o sin red (también apenas aceptado `CreateStack`) | el schedule del stack (creado por CloudFormation con la instancia); luego `cleanup`, que reconoce el stack por la etiqueta de la reserva | la reserva queda sin `cleanup`; `cleanup` la completa |
 | Falta de capacidad u otro fallo de `CreateStack` (`--on-failure DELETE`) | CloudFormation no crea la instancia o la borra con el stack; la limpieza lo verifica | `VALIDATION: failed: stack …: DELETE_COMPLETE; Host CREATE_FAILED: <motivo de AWS>`, salida 1; eventos completos en `stack-events.json`, leídos por `StackId` (por nombre, un stack borrado ya no existe) |
+| El borrado automático sigue en curso cuando empieza la limpieza (corridas reales 003 y 004: ambos tamaños rechazados) | CloudFormation; la limpieza espera por `StackId` y verifica (§1.3) | salida 1 con `CLEANUP: verified` y el tipo del stack base restituido; salida 5 solo si vence el plazo o falla el borrado |
+| Ctrl-C con el stack todavía en creación | la limpieza cancela la creación (borra el stack), también con `keep-stopped` | salida 130; nada puede lanzarse después |
 | Secuencia (§1.2): rechazo de capacidad confirmado del primer tipo, intento limpio, cuota, tiempo y presupuesto alcanzan | — (CloudFormation no creó la instancia) | se lanza la alternativa; `ALTERNATIVE: g6e.2xlarge launched` y el resultado de su validación |
 | Secuencia: fallo que no es de capacidad, diagnóstico ambiguo, cuota, tiempo o presupuesto insuficientes | la limpieza del `run` | `VALIDATION: failed …`, `ALTERNATIVE: … omitted: <motivo>`, salida 1 |
 | Secuencia: la limpieza del primer intento no se verifica (`DELETE_FAILED`, instancia o volumen restante) | schedule del stack mientras exista; limpieza del `run` | parada sin alternativa; salida 5 si la limpieza del `run` tampoco verifica |

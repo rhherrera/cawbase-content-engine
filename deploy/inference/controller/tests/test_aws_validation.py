@@ -1765,3 +1765,144 @@ def test_review_checks_quota_after_the_switch_before_the_alternative_launch(cs: 
     switch = calls.index(["cloudformation", "deploy"], first + 1)
     alternative = calls.index(["cloudformation", "create-stack"], first + 1)
     assert ["service-quotas", "get-service-quota"] in calls[switch + 1 : alternative]
+
+
+# --- a deletion CloudFormation started on its own (--on-failure DELETE) is awaited, verified and then released -----------
+
+
+def name_params(doc: dict[str, Any]) -> tuple[str, str]:
+    """The per-name parameters of a request's stack: the API key and the ownership record."""
+    name = doc["stack"]["name"]
+    return f"{ci.API_KEY_PREFIX}{name}/api-key", ci.OWNER_PREFIX + name
+
+
+def keep(name: str) -> dict[str, str]:
+    return {"name": name, "mode": "create", "after_run": "keep-stopped"}
+
+
+@pytest.mark.parametrize("after_run", ["keep-stopped", "delete"])
+def test_both_sizes_rejected_while_cloudformation_is_still_deleting(cs: CiSim, after_run: str):
+    """Regression of the real runs 003 and 004: both sizes rejected for capacity and the second stack still
+    DELETE_IN_PROGRESS for several polls when the cleanup starts. It is awaited by StackId, verified (no instance, no
+    volume), its key and ownership record are released, the claim stays, and only then the base stack is restored."""
+    seq_sim(cs)
+    doc = seq_request(stack={**keep("cce-inference-a09-1-sim-seq"), "after_run": after_run})
+    r = cs.run_ci(cs.write_request(doc), env={"FAKE_AWS_CREATE_FAIL": "1", "FAKE_AWS_DELETE_POLLS": "6"})
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "CLEANUP FAILED" not in r.stdout + r.stderr
+    out, clean = cs.evj("outcome.json"), cs.evj("cleanup-run.json")
+    assert [p["InstanceType"] for p in created_params(cs)] == SEQ
+    assert out["cleanup_in_run"] == "verified" and "not have sufficient g6e.2xlarge" in out["validation"]
+    assert clean["stack_status_before"] == "DELETE_IN_PROGRESS" and clean["stack_status"] == "DELETE_COMPLETE"
+    assert clean["action"] == "remove" and "kept" not in clean
+    assert clean["volumes_left"] == [] and clean["instances_left"] == [] and cs.state()["volumes"] == {}
+    sid = out["attempts"][1]["stack_id"]
+    assert clean["stack_id"] == sid and cs.calls_of("delete-stack") == 0  # awaited, never deleted on top
+    key, owner = name_params(doc)
+    params = cs.state()["params"]
+    assert key not in params and owner not in params and clean["owner_record"] == "deleted"
+    claim = json.loads(params[ci.LEDGER_PREFIX + doc["id"]]["Value"])
+    assert claim["cleanup"] == "verified" and claim["base_switched"] is False  # the audit record stays
+    assert out["base_stack_restore"] == "verified (g6e.xlarge)" and base_type(cs) == "g6e.xlarge"
+    calls = [c["argv"] for c in cs.calls()]
+    restore = max(i for i, a in enumerate(calls) if a[:2] == ["cloudformation", "deploy"])
+    volumes = max(i for i, a in enumerate(calls) if a[:2] == ["ec2", "describe-volumes"])
+    assert volumes < restore  # restored only after the verification
+
+
+def test_an_automatic_deletion_that_fails_is_an_error_and_cleanup_recovers_it(cs: CiSim):
+    """The second size's automatic deletion ends DELETE_FAILED (and the retry too): exit 5, everything needed to
+    recover stays (claim, ownership, key), the base stack is not touched. `cleanup` then finishes: stack deleted,
+    parameters released and the base stack's type restored."""
+    seq_sim(cs)
+    doc = seq_request(stack=keep("cce-inference-a09-1-sim-seq"))
+    req = cs.write_request(doc)
+    env = {
+        "FAKE_AWS_CREATE_FAIL": "1",
+        "FAKE_AWS_DELETE_POLLS": "3",
+        "FAKE_AWS_FAILED_DELETE": "g6e.2xlarge",
+        "FAKE_AWS_DELETE_FAIL": "1",
+    }
+    r = cs.run_ci(req, env=env)
+    assert r.returncode == 5, r.stdout + r.stderr
+    out, clean = cs.evj("outcome.json"), cs.evj("cleanup-run.json")
+    assert out["cleanup_in_run"] == "FAILED" and clean["stack_status"] == "DELETE_FAILED"
+    assert clean["volumes_left"] == ["vol-0simweights"] and "stack_not_deleted: DELETE_FAILED" in clean["errors"]
+    assert out["base_stack_restore"].startswith("skipped") and base_type(cs) == "g6e.2xlarge"
+    key, owner = name_params(doc)
+    assert key in cs.state()["params"] and owner in cs.state()["params"]
+    r = cs.cleanup(req, cs.tmp / "ev-cleanup")
+    assert r.returncode == 0, r.stdout + r.stderr
+    clean = cs.evj("cleanup.json", cs.tmp / "ev-cleanup")
+    assert clean["stack_status_before"] == "DELETE_FAILED" and clean["stack_status"] == "DELETE_COMPLETE"
+    assert "BASE STACK TYPE: restore verified (g6e.xlarge)" in r.stdout and base_type(cs) == "g6e.xlarge"
+    assert key not in cs.state()["params"] and owner not in cs.state()["params"]
+    deploys = cs.calls_of("cloudformation", "deploy")
+    assert cs.cleanup(req, cs.tmp / "ev-again").returncode == 0  # idempotent: nothing left, nothing restored again
+    assert cs.calls_of("cloudformation", "deploy") == deploys
+
+
+def test_an_automatic_deletion_that_does_not_finish_in_time_is_recoverable(cs: CiSim):
+    doc = request(stack=keep("cce-inference-a09-slow"))
+    req = cs.write_request(doc)
+    env = {"FAKE_AWS_CREATE_FAIL": "1", "FAKE_AWS_DELETE_POLLS": "-1", "CCE_DELETE_WAIT_S": "1"}
+    r = cs.run_ci(req, env=env)
+    assert r.returncode == 5 and "CLEANUP FAILED: repeat" in r.stdout, r.stdout + r.stderr
+    clean = cs.evj("cleanup-run.json")
+    assert clean["stack_status"] == "DELETE_IN_PROGRESS" and any("timed out" in e for e in clean["errors"])
+    key, owner = name_params(doc)
+    assert key in cs.state()["params"] and owner in cs.state()["params"]
+    cs.patch_state(lambda s: s["stacks"][doc["stack"]["name"]].update(polls_left=3))  # AWS finishes later
+    r = cs.cleanup(req, cs.tmp / "ev-cleanup")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert cs.evj("cleanup.json", cs.tmp / "ev-cleanup")["stack_status"] == "DELETE_COMPLETE"
+    assert key not in cs.state()["params"] and owner not in cs.state()["params"]
+
+
+@pytest.mark.parametrize("owner", ["mine", "other"])
+def test_a_stack_name_taken_by_another_attempt_is_preserved(cs: CiSim, owner: str):
+    """The owned stack is still being deleted and its NAME already belongs to another attempt's stack: the owned one is
+    awaited by StackId; the other stack, its instance, the key and the ownership record of the name are kept."""
+    doc = request(stack=keep("cce-inference-a09-shared"))
+    name = doc["stack"]["name"]
+    other = seed_foreign_stack(cs, name)
+    old = f"arn:aws:cloudformation:us-east-1:000000000000:stack/{name}/old"
+    claim_and_owner(cs, doc, owner_id=doc["id"] if owner == "mine" else "a09-1-later-002", stack_id=old)
+    key, owner_param = name_params(doc)
+
+    def pre(s: dict[str, Any]) -> None:
+        s["deleted_stacks"] = {old: {"id": old, "status": "DELETE_IN_PROGRESS", "polls_left": 4}}
+        s["params"][key] = {"Value": "the-other-attempts-key", "Type": "SecureString"}
+
+    cs.patch_state(pre)
+    r = cs.cleanup(cs.write_request(doc), cs.tmp / "ev-cleanup")
+    assert r.returncode == 0, r.stdout + r.stderr
+    clean = cs.evj("cleanup.json", cs.tmp / "ev-cleanup")
+    if owner == "mine":
+        assert clean["stack_id"] == old and clean["stack_status"] == "DELETE_COMPLETE"
+        assert clean["owner_record"].startswith("kept") and clean["api_key_parameter_deleted"] is False
+    else:
+        assert clean["ownership"].startswith("not_owned")
+    assert_untouched(cs, name, other)
+    assert key in cs.state()["params"] and owner_param in cs.state()["params"]
+
+
+def test_an_interruption_while_the_stack_is_being_created_cancels_it(cs: CiSim):
+    """Ctrl-C with keep-stopped before the creation finished: there is no whole instance to keep, so the pending
+    creation is cancelled (deleted by StackId) and verified; nothing can launch later."""
+    doc = request(stack=keep("cce-inference-a09-pending"))
+    p = subprocess.Popen(
+        [sys.executable, str(CI_SCRIPT), *cs.run_args(cs.write_request(doc))],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env={**cs.env, "FAKE_AWS_CREATE_DELAY_S": "6"},
+    )
+    wait_until(lambda: doc["stack"]["name"] in cs.state()["stacks"], timeout=120)
+    p.send_signal(signal.SIGINT)
+    out, _ = p.communicate(timeout=300)
+    assert p.returncode == 130, out
+    clean = cs.evj("cleanup-run.json")
+    assert clean["stack_status_before"] == "CREATE_IN_PROGRESS" and clean["stack_status"] == "DELETE_COMPLETE"
+    time.sleep(7)  # the simulated CloudFormation would have finished the creation by now
+    assert cs.state()["instances"] == {} and cs.host_state() == "stopped"

@@ -32,7 +32,9 @@ regionCode, or `<type>@<region>`; defaults: the manifest's prices of each type) 
 Instance types (the capacity sequence g6e.xlarge -> g6e.2xlarge): FAKE_AWS_CREATE_FAIL=1 fails every creation,
 FAKE_AWS_CREATE_FAIL=TYPE[,TYPE] only those of these types; FAKE_AWS_CREATE_FAIL_KIND=capacity (default: EC2 has no
 capacity of the type in the AZ) | iam | other (Internal Failure) | other-az (a capacity message naming another AZ);
-FAKE_AWS_FAILED_DELETE=1 (the failed stack ends DELETE_FAILED with its volume); FAKE_AWS_EVENTS_FAIL=1
+FAKE_AWS_FAILED_DELETE=1|TYPE (the failed stack ends DELETE_FAILED with its volume); FAKE_AWS_DELETE_POLLS=N (the
+deletion of a stack, the automatic one included, stays DELETE_IN_PROGRESS for N describes and its volume is there
+until it ends; a negative N never ends); FAKE_AWS_EVENTS_FAIL=1
 (describe-stack-events fails). As the base stack's execution role allows RunInstances only of its InstanceType
 parameter, a creation through that role of another type fails with an IAM error event. `offered_types` (default both)
 and `offered_azs` drive describe-instance-type-offerings; vCPU per type as in EC2 (xlarge 4, 2xlarge 8).
@@ -256,6 +258,23 @@ def creation_fault(st: dict[str, Any], stack: dict[str, Any]) -> str | None:
     return None
 
 
+def delete_polls() -> int:
+    return int(os.environ.get("FAKE_AWS_DELETE_POLLS", "0"))
+
+
+def advance_deletion(st: dict[str, Any], stack: dict[str, Any]) -> None:
+    """One describe of a stack in DELETE_IN_PROGRESS: it ends after `polls_left` describes (at once without them)."""
+    if stack.get("polls_left"):
+        stack["polls_left"] -= 1
+        if stack["polls_left"] != 0:
+            return
+    stack["status"] = stack.pop("ends", "DELETE_COMPLETE")
+    stack["events"] = stack.pop("final_events", stack.get("events", []))
+    vols = regional(st).get("volumes", {})
+    if stack["status"] == "DELETE_COMPLETE" and vols.get(VOL, {}).get("stack_id") == stack.get("id"):
+        vols.pop(VOL)
+
+
 def complete_creation(st: dict[str, Any], name: str) -> None:
     """What CloudFormation does after accepting CreateStack: the instance, the volume, the in-stack watchdog."""
     sim_dir = Path(os.environ["FAKE_AWS_SIM_DIR"])
@@ -267,13 +286,16 @@ def complete_creation(st: dict[str, Any], name: str) -> None:
     if fault:
         az, itype = stack["params"].get("AvailabilityZone", ""), stack["params"].get("InstanceType", "")
         stack["status"] = "DELETE_IN_PROGRESS"
-        if os.environ.get("FAKE_AWS_FAILED_DELETE") == "1":  # the deletion fails: the volume stays
-            stack["delete_failed"] = True
-            stack["status"] = "DELETE_FAILED"
+        failed = os.environ.get("FAKE_AWS_FAILED_DELETE", "") in ("1", itype)  # the deletion fails: the volume stays
+        polls = delete_polls()
+        if failed or polls:
             rg.setdefault("volumes", {})[VOL] = {"stack": name, "stack_id": stack["id"]}
-            stack["events"] = failure_events(name, az, itype, fault, deleted=False)
-        else:
-            stack["events"] = failure_events(name, az, itype, fault)
+        stack["events"] = failure_events(name, az, itype, fault, deleted=not failed)
+        if polls:  # CloudFormation is still deleting: the final event and the final status come later
+            stack |= {"polls_left": polls, "ends": "DELETE_FAILED" if failed else "DELETE_COMPLETE"}
+            stack["final_events"], stack["events"] = stack["events"], stack["events"][2 if failed else 1 :]
+        elif failed:
+            stack["status"] = "DELETE_FAILED"
         return
     params, tags, sid = stack["params"], stack["tags"], stack["id"]
     cfn = {"aws:cloudformation:stack-name": name, "aws:cloudformation:stack-id": sid}
@@ -469,8 +491,8 @@ def cloudformation(op: str, o: dict[str, str]) -> int:
         name, stack = find_stack(st, ref)
         by_id = ref.startswith("arn:")
         if op == "describe-stacks":
-            if stack and stack["status"] == "DELETE_IN_PROGRESS" and not stack.get("delete_failed"):
-                stack["status"] = "DELETE_COMPLETE"  # the deletion completes between two describes
+            if stack and stack["status"] == "DELETE_IN_PROGRESS":
+                advance_deletion(st, stack)
             if not stack or (stack["status"] == "DELETE_COMPLETE" and not by_id):
                 return fail("ValidationError", f"Stack with id {o.get('stack-name')} does not exist", "DescribeStacks")
             out = {
@@ -577,13 +599,12 @@ def cloudformation(op: str, o: dict[str, str]) -> int:
                 return 0
             if os.environ.get("FAKE_AWS_DELETE_FAIL") == "1":
                 stack["status"] = "DELETE_FAILED"
-                stack["delete_failed"] = True
                 if IID in regional(st).get("instances", {}):
                     sim("stop")
                     regional(st)["instances"][IID]["terminated"] = True  # the instance went; the volume did not
                 return 0
             stack["status"] = "DELETE_IN_PROGRESS"
-            stack.pop("delete_failed", None)  # a retried deletion that succeeds
+            stack |= {"polls_left": delete_polls(), "ends": "DELETE_COMPLETE"}
             rg = regional(st)
             inst = rg.get("instances", {}).get(IID)
             if inst and inst["tags"].get("aws:cloudformation:stack-id") == stack.get("id"):

@@ -141,10 +141,10 @@ gastar: releé la cuota G/VT de la región elegida (`g6e.2xlarge` necesita 8 vCP
 con autorización (`setup --apply`) y ejecutá `run` solo con autorización expresa del gasto.
 
 Estado al 2026-12-03: en Oregon la cuota es de 8 vCPU y el stack base está desplegado; la única corrida con ambos
-tamaños (`us-west-2c`) falló por falta de capacidad, sin lanzar GPU. **Limitación conocida del validador:** puede
-informar `CLEANUP FAILED` mientras el stack de la corrida sigue en `DELETE_IN_PROGRESS`. En ese caso no des la limpieza
-por fallida ni por hecha: confirmá `DELETE_COMPLETE`, que no queden instancias ni volúmenes de la corrida y que su
-clave en SSM se haya borrado. La corrección es trabajo aparte de A09-1.
+tamaños (`us-west-2c`) falló por falta de capacidad, sin lanzar GPU. El validador espera el borrado que CloudFormation
+inicia tras ese rechazo y verifica que no quede nada ([limpieza](a09-1-aws-validation-automation.md#13-limpieza)). Una
+salida 5 (`CLEANUP FAILED`) significa que el plazo venció o que el borrado falló: repetí `cleanup` con la misma
+solicitud hasta que quede verificada.
 
 ## 6. Inferencia on-premise (sin AWS)
 
