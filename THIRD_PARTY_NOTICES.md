@@ -13,6 +13,9 @@ Se distinguen tres vías. Solo la primera la redistribuye este proyecto.
 |---|---|---|---|
 | Subconjunto de **Noto Sans Condensed** (`cce-candidate.ttf`) | SIL Open Font License 1.1 | `src/cawbase_content_engine/documents/data/` | Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic). Texto de la licencia en `documents/data/OFL.txt` y en `.dist-info/licenses/` de la wheel. No se vende por separado. |
 
+Los PDF sintéticos de prueba del sdist (`tests/fixtures/a08/`) llevan incrustados subconjuntos de Noto Sans y Noto Serif
+(SIL OFL 1.1), como cualquier documento que usa esas fuentes; el sdist no incluye los archivos de esas fuentes.
+
 El paquete de despliegue (`cawbase-content-engine-deploy-<versión>.tar.gz`) contiene solo archivos de este
 repositorio (scripts, plantillas, documentación) bajo Apache-2.0, más `LICENSE`, `NOTICE` y este archivo. **No**
 contiene binarios, pesos, imágenes de contenedor ni dependencias.

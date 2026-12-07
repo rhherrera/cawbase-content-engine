@@ -5,14 +5,18 @@ viven en `docs/` (informes de implementación y registros de decisiones); este a
 
 ## Sin publicar
 
-Solo la referencia de despliegue (`deploy/inference/`); el paquete Python no cambia. No forma parte de los artefactos
-ya construidos de `0.8.0rc1`.
+Referencia de despliegue (`deploy/inference/`) y documentación; el código del paquete Python no cambia. No forma parte
+de los artefactos ya construidos de `0.8.0rc1`.
 
 ### Añadido
 - `deploy/inference/bin/a09-capacity-search`: busca capacidad On-Demand y Spot en las zonas autorizadas y ejecuta la
   validación de A09-1 cuando EC2 acepta un lanzamiento. Sale con 0 solo si además los stacks base quedaron
   restituidos. Probado con AWS simulado.
 - `PurchaseOption` y `SpotMaxPrice` en la plantilla del host (por defecto, `on-demand`).
+
+### Cambiado
+- `README.md` reescrito en inglés como portada del proyecto: instalación como librería, servicio HTTP, uso con Claude
+  Code, alcance y límites. El historial por feature queda enlazado desde ahí.
 
 ### Corregido
 - La limpieza de `a09-aws-validation` espera el borrado que CloudFormation ya inició, en lugar de informar

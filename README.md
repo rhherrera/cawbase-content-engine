@@ -1,154 +1,370 @@
-# cawbase-content-engine
+# Content Engine
 
-> ## Estado: A01–A08 cerradas por decisión del usuario, con sus alcances documentados · **A09-1 y A09-2 mergeadas, pendientes de validación con GPU real y de aceptación** · **A10: candidata `0.8.0rc1` preparada y lista para revisión (no aceptada ni publicada)**
->
-> | Feature | Estado |
-> |---|---|
-> | **A01** — base del producto (`0.1.0`) | Implementada, **cerrada y aceptada por el usuario**. Commit aceptado: `1b5ffab`. GitHub Actions aprobado en `main` y `feature/a01-product-foundation`, según confirmación explícita del usuario |
-> | **A02** — perfiles, categorías y tipos sensibles (`0.2.0`) | Implementada, **cerrada y aceptada por el usuario**. Commit aceptado: `f4ad3e7`. GitHub Actions pasó sobre ese commit, según confirmación explícita del usuario. El merge `e149146` (PR #1) en `main` es posterior y no es el commit aceptado. Evidencia histórica y límites en el [informe de A02](docs/a02-implementation-report.md) |
-> | **A04** — viabilidad y contrato de documentos | **Documentada y experimentada** (mergeada en `main` mediante el merge `58001e0` del PR #3 (verificado en el historial; el merge es posterior y distinto de los commits de código experimental `b7608e7`, del informe `0342cb4` y del cierre `ec4d951`)): contrato, matrices, experimentos EXP-01 a 10 y controles CN-01 a 07 ejecutados en macOS y Linux local (Docker) sobre documentos **sintéticos**, con el [informe de viabilidad](docs/a04-feasibility-report.md). Viabilidad demostrada **solo en el subconjunto probado y con restricciones**; **cerrada y aceptada por el usuario** como investigación acotada (evidencia sobre `b7608e7`, informe `0342cb4`); Los experimentos no se ejecutaron en GitHub Actions (histórico); el estado de cualquier ejecución de Actions sobre el merge no se verificó con la evidencia disponible y no se infiere del merge; **ningún soporte PDF/DOCX en `0.3.0`**. Condición para A08 (D-A04-04): comprobación representativa con PDF de herramientas habituales antes de implementar su pipeline |
-> | **A03** — contrato de inferencia y análisis con mock (`0.3.0`) | Implementada, **cerrada y aceptada por el usuario**, según su declaración explícita: commit de implementación y regresiones `20d9211`; `e3ca6da` contiene la documentación y evidencia posterior; mergeada en `main` (merge `ae19ef3`, PR #2). Probada en macOS y en Linux local (Docker) según el [informe de A03](docs/a03-implementation-report.md); resultado de GitHub Actions no verificado con la evidencia disponible. Solo ingeniería del contrato con un mock: **no** acredita calidad de inferencia (A09) |
-> | **A05** — trabajos, archivos y ciclo de vida (`0.4.0`) | **Implementada y aceptada por el usuario (con 22 criterios parciales), mergeada en `main` (merge `f21baaf`, PR #4)** (rama `feature/a05-jobs-files-lifecycle`). Probada en macOS y en Linux local (Docker) según el [informe de A05](docs/a05-implementation-report.md), que describe el estado previo al merge (no se ejecutó Actions durante la entrega local; la primera ejecución de Actions del check de distribución falló por el tiempo de importación y pasó al reejecutarla con el límite original de D-33, según informó el usuario; no verificado por el agente). Solo ingeniería: **no** acredita calidad de detección (A09) ni protección (A06–A08); soporte documental limitado a la matriz conservadora del contrato |
-> | **A06** — protección y restauración de texto (`0.5.0`) | Implementada y **cerrada por decisión del usuario** (merge `5bcf4b6`, PR #5). API **solo Python** (sin HTTP ni cola), migración `0004`, extra `protection`. Probada en macOS y en Linux local (Docker) según el [informe de A06](docs/a06-implementation-report.md); **no** ejecutada en GitHub Actions. Solo ingeniería: **no** acredita calidad de detección (A09) |
-> | **A07** — protección y restauración DOCX (`0.6.0`) | Implementada y **cerrada por decisión del usuario** (merge `c6590ec`, PR #6). Contrato: [protección y restauración DOCX](docs/docx-protection.md); alcance y matriz: [especificación de A07](docs/features/A07-proteccion-y-restauracion-docx.md); decisiones: [A07-decisions](docs/decisions/A07-decisions.md); evidencia: [informe de A07](docs/a07-implementation-report.md). Probada en macOS y en Linux local (Docker); no ejecutada en GitHub Actions |
-> | **A08** — protección y restauración PDF (`0.7.0`) | **Implementada en `0.7.0` (migración `0006`, `schema_level` 6, permisos 29); cerrada por el usuario y mergeada en `55fc607` (PR #7).** La etapa 3 fue autorizada por el usuario con un alcance PDF acotado: texto digital, selecciones de una línea, TB/`Z1`/`Z2`/RZ, `/ActualText` acotado y criterio visual. Contrato: [protección y restauración PDF](docs/pdf-protection.md); evidencia: [informe de A08](docs/a08-implementation-report.md); [decisiones](docs/decisions/A08-decisions.md). Las etapas 2 (0/20) y 2B (2/10) se conservan como evidencia histórica. Probada en macOS y en Linux local (Docker); no ejecutada en GitHub Actions. Hallazgos del mock: **no** acredita calidad de detección (A09) |
-> | **A09-1** — despliegue de inferencia y operación | **Implementada en `deploy/inference/` (fuera del paquete, que sigue en `0.7.0`); validación en GPU real y aceptación pendientes.** Qwen3.6-27B + llama.cpp `b12329` fijados por SHA-256 (AWS: `g6e.xlarge` con Q8_0, D-A09-08, y `g6e.2xlarge` como alternativa de capacidad de la validación, D-A09-11; on-premise: Q4_K_M); plantilla AWS (endpoint privado, pesos en EBS), instalación on-premise, controlador externo con autoarranque, readiness real, despacho coordinado, autoapagado a los 60 min y comandos `start`/`stop`/`status`. Simulación probada en macOS y Linux local; **sin GPU real** todavía; la validación AWS se ejecuta con un comando local, con la identidad AWS del operador ([validación AWS](docs/a09-1-aws-validation-automation.md), probada con AWS simulado; sin acceso de GitHub a AWS). Contrato: [despliegue de inferencia](docs/inference-deployment.md); evidencia: [informe de A09-1](docs/a09-1-implementation-report.md) |
-> | **A09-2** — adaptador de inferencia real y evaluación | **Implementada en el paquete (`0.7.0`, sin cambio de versión, esquema, permisos ni dependencias); evaluación formal contra Qwen3.6-27B Q8_0 pendiente de una GPU operativa; aceptación pendiente.** `LlamaServerAdapter` para el endpoint `llama-server` de A09-1, compuesto por el host con `InferenceSetup` (URL, alias y clave del host): prompt `cce-prompt-1` y esquema estricto versionados, documento como dato no confiable, presupuesto de tokens, segmentación y reconciliación con offsets exactos, errores tipados, timeout y cancelación; sin AWS ni fallback. Probada con un endpoint **simulado** (macOS; SQLite y PostgreSQL); no ejecutada en Linux local ni en GitHub Actions. Contrato: [adaptador de inferencia](docs/inference-adapter.md); evaluación: [plan](docs/a09-2-evaluation-plan.md); evidencia: [informe de A09-2](docs/a09-2-implementation-report.md). **No** acredita calidad del modelo |
-> | **A10** — distribución y despliegue independiente (`0.8.0rc1`) | **Implementada; candidata preparada y lista para revisión; no aceptada ni publicada.** Licencia Apache-2.0; wheel, sdist y paquete de despliegue construidos desde un `git archive` del commit, con manifiesto y `SHA256SUMS`; servicio HTTP con `llama_server`; imagen y Compose de referencia; worker de ejemplo; recorrido de la API (texto, DOCX, PDF) con el mock. Sin cambios de esquema (`0006`) ni permisos (29). Verificada en macOS, Linux local (Docker) y Compose local con endpoint **simulado**; no ejecutada en GitHub Actions. La aceptación requiere el cierre de A09 y el acta del usuario. Especificación: [A10](docs/features/A10-distribucion-y-despliegue-independiente.md); evidencia: [informe de A10](docs/a10-implementation-report.md); operación: [guía del operador](docs/operator-guide.md) |
->
-> El paquete **no está publicado** (no se afirma disponibilidad del nombre en PyPI). Licencia: **Apache-2.0** ([LICENSE](LICENSE), [NOTICE](NOTICE), [avisos de terceros](THIRD_PARTY_NOTICES.md)). Fuera de lo implementado: calidad de detección medida con el modelo real (A09), rutas HTTP y cola para protección/restauración, e integración con CAWbase (B01).
+[![CI](https://github.com/rhherrera/cawbase-content-engine/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/rhherrera/cawbase-content-engine/actions/workflows/ci.yml)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+![Python 3.13+](https://img.shields.io/badge/python-3.13%2B-blue.svg)
 
-Motor independiente de clasificación, detección y transformación de contenido, preparado para distribuirse como paquete Python y, más adelante, abrirse como código abierto. CAWbase será un consumidor del paquete; el motor no depende de CAWbase.
+`cawbase-content-engine` is a self-hosted Python engine that finds sensitive data in text, DOCX and PDF files, replaces it before the content reaches a language model, and restores the original values afterwards for callers who are allowed to see them.
 
-- Distribución: `cawbase-content-engine` · Import Python: `cawbase_content_engine` · Python 3.13 · PostgreSQL y SQLite.
-- API pública asíncrona; núcleo liviano con extras opcionales; adaptador HTTP opcional con API keys.
+Use it as a library inside your own application or run it as a standalone HTTP service. It stores its state in PostgreSQL or SQLite. CAWbase is one consumer of this package: the engine runs without the CAWbase platform and knows nothing about its organizations, projects or users.
 
-## A01 — Base del producto e instalación independiente (cerrada)
+> **Status: release candidate `0.8.0rc1`, not published to PyPI.** The code paths below are implemented and tested with **simulated** detection. Validation with a real model on a GPU is still pending, so there are no detection-quality results yet. See [Status and limits](#status-and-limits) before using it with real data.
 
-La primera feature define la base instalable: empaquetado, configuración e inicialización explícitas, persistencia y migraciones propias, contexto autorizado y aislamiento por alcance, adaptador HTTP con API keys, diagnóstico y readiness, errores, observabilidad y límites. Excluye clasificación, inferencia, documentos y todo lo propio de CAWbase.
+**Contents:** [What it does](#what-it-does) · [Quickstart](#quickstart) · [Use it as a library](#use-it-as-a-library) · [Run it as a service](#run-it-as-a-service) · [Use it with Claude Code](#use-it-with-claude-code) · [Status and limits](#status-and-limits) · [Documentation](#documentation) · [Contributing, security and license](#contributing-security-and-license)
 
-Estado de A01: **implementada, cerrada y aceptada** (commit `1b5ffab`).
+## What it does
 
-## A02 — Perfiles, categorías y tipos sensibles (cerrada y aceptada)
+- **Analysis.** Classifies content into categories you define and locates sensitive data with exact character offsets. Categories and sensitive types live in versioned profiles.
+- **Redaction.** Replaces a value with `[REDACTED]`. The engine keeps no copy in the protection context, so it cannot be restored.
+- **Reversible pseudonymization.** Replaces a value with a marker such as `[[CCE1:WTV2KYNJDBPZMJCA]]`. The original is stored encrypted (AES-256-GCM) with keys that your application supplies.
+- **Restoration.** Puts the original values back into a model's reply, under a separate permission. It accepts only markers that you actually delivered to the model, and it checks the reply for new sensitive data first.
 
-> **Implementada en `0.2.0`; cerrada y aceptada (commit `f4ad3e7`).** Sin inferencia, sin clasificación efectiva y sin mock: solo configura, versiona y resuelve la configuración de análisis. Ejemplo ejecutable: `uv run python examples/profiles_host.py`.
-
-Contrato: perfiles que pertenecen a un scope, con categorías y tipos sensibles propios; configuración editable separada de **versiones publicadas inmutables**; perfil predeterminado opcional por scope; catálogo inicial versionado de tipos sensibles copiado al crear el perfil; configuración de ranking/resolución; permisos `profiles:read|write` (2 nuevos sobre los 8 de A01). Entrada: [especificación de A02](docs/features/A02-perfiles-categorias-y-tipos-sensibles.md).
-
-## A03 — Contrato de inferencia y análisis con mock (cerrada y aceptada)
-
-> **Implementada en `0.3.0`; cerrada y aceptada.** Una operación de análisis de texto (`ScopedOperations.analyze_text` y `POST /v1/scopes/{scope_id}/analyze-text`, mismo núcleo, resultado en la misma llamada, sin persistencia ni trabajos) sobre versiones publicadas de A02, con el permiso nuevo `analysis:execute`, una interfaz de adaptador de inferencia, validación estricta de su salida y un **mock determinista** sobre fixtures sintéticos. No elige modelo, no incluye inferencia real y **no acredita calidad de detección** (A09). Ejemplo ejecutable: `uv run python examples/analysis_host.py`. Contrato: [inferencia y análisis](docs/inference-and-analysis.md); entrada: [especificación de A03](docs/features/A03-contrato-de-inferencia-y-analisis-con-mock.md).
-
-## A04 — Viabilidad y contrato de documentos (cerrada y aceptada como investigación acotada)
-
-> **Documentada y experimentada (documentos sintéticos; sin soporte en el motor).** Define seis capas (inventario, extracción, mapeo, cobertura de extracción, cobertura de inferencia, transformación/verificación), matrices de soporte y rechazo de DOCX y PDF, bibliotecas candidatas y licencias (D-A04-01), y una batería de experimentos con fixtures sintéticos y controles negativos. Los experimentos (`experiments/a04/`, entorno independiente, fuera de la wheel y del sdist) comprueban la viabilidad dentro del subconjunto probado; no hay código en `src`, dependencias del paquete, API ni soporte documental. Contrato: [procesamiento de documentos](docs/document-processing.md); entrada: [especificación de A04](docs/features/A04-viabilidad-y-contrato-de-documentos.md).
-
-## A05 — Trabajos, archivos y ciclo de vida (implementada en `0.4.0`; aceptado y mergeado)
-
-> **Implementada, aceptada por el usuario (22 criterios parciales) y mergeada en `main` (merge `f21baaf`, PR #4).** Archivos administrados y referencias externas, trabajos durables (`document_analysis`, `text_analysis`) con lease y *fencing* sobre la base del motor, validación y extracción aisladas del subconjunto A04, resultados por unidad con A03, idempotencia, cuotas, retención aprobada (D-A05-01) y limpieza explícita. Contrato: [trabajos, archivos y ciclo de vida](docs/jobs-files-and-lifecycle.md); entrada: [especificación de A05](docs/features/A05-trabajos-archivos-y-ciclo-de-vida.md); evidencia: [informe de A05](docs/a05-implementation-report.md). Extra nuevo: `documents` (`lxml`, `pikepdf`).
-
-## A06 — Protección y restauración de texto (implementada en `0.5.0`; cerrada por decisión del usuario)
-
-API **Python** (sin HTTP ni cola) para proteger texto —redacción irreversible o seudonimización reversible con marcadores `[[CCE1:…]]`— y restaurarlo con un permiso distinto: contextos persistentes `conversation`/`job` de vigencia fija (7 días por defecto), correspondencias cifradas (AES-256-GCM) con claves versionadas que suministra el host, política estricta ante detecciones inconclusas, marcadores no autorizados y datos sensibles nuevos. El análisis se vincula **al texto exacto** (análisis inline o resultado de A05). Requiere el extra `protection` (`cryptography`), que **no** se importa con el paquete. Migración `0004`; 4 permisos nuevos (21 en total); restricción de despliegue: no emitir claves con ellos hasta actualizar todos los runtimes.
-
-```bash
-uv run --extra protection python examples/protection_host.py   # protege, restaura una respuesta y borra el contexto (SQLite)
+```text
+your text ──► analyze ──► protect ──► "Contact [[CCE1:…]]. The password is [REDACTED]." ──► model
+                                                                                              │
+your user ◄── "I will write to Jane Sample today." ◄── restore ◄── "I will write to [[CCE1:…]] today."
 ```
 
-Contrato: [protección y restauración de texto](docs/text-protection.md); alcance y matriz: [especificación de A06](docs/features/A06-proteccion-y-restauracion-de-texto.md); decisiones: [A06-decisions](docs/decisions/A06-decisions.md); evidencia y límites: [informe de A06](docs/a06-implementation-report.md). La detección de la que dependen es la de A03 (mock en las pruebas): **la calidad de detección es de A09**.
+Every record belongs to a *scope*, the isolation boundary between tenants, teams or applications. Your application authorizes its callers and tells the engine which scope and permissions apply.
 
-## A07–A09
+### Supported content
 
-A07 (DOCX, `0.6.0`) y A08 (PDF, `0.7.0`) están implementadas y cerradas por decisión del usuario, con sus alcances documentados. A09-1 (despliegue de inferencia en `deploy/inference/`) y A09-2 (adaptador `llama-server` en el paquete) están mergeadas y **pendientes de la validación con GPU real y de la aceptación**: un smoke simulado o el 43/50 histórico de Q4_K_M no acreditan Q8_0. Ver la tabla de estado y el [plan de A09](docs/a09-plan.md).
+| Content | What is supported | What is not |
+|---|---|---|
+| **Text** | Analysis, redaction, pseudonymization and restoration. Up to 8,192 characters per call by default. | Longer text is refused unless you raise that limit. |
+| **DOCX** | Body text, tables, headers, footers, notes and visible link text. Comments and descriptive properties are removed from the protected file. | Tracked changes, text boxes, macros, embedded objects, signatures, encryption and multi-section documents are rejected. Text inside images is not read. |
+| **PDF** | Digital, horizontal, left-to-right text. Each value must fit on one line. | No OCR. Scanned pages, forms, layers, attachments, signatures and encryption are rejected. Files with images or drawings other than simple table rules and backgrounds can be analyzed but not protected. |
 
-## A10 — Distribución y despliegue independiente (candidata `0.8.0rc1`)
+A document is protected completely or the job fails; partially protected files are never published. DOCX and PDF restoration works only on the exact protected file that the engine produced, not on an edited copy. The full matrices are in the [DOCX](docs/docx-protection.md#42-matriz) and [PDF](docs/pdf-protection.md#5-matriz-pdf-de-la-etapa-3-d3-c6) contracts.
 
-> **Preparada y lista para revisión; no aceptada ni publicada.** Se instala desde los artefactos de una entrega verificada por SHA-256 (canal privado para B01, D-A10-03).
+## Quickstart
 
-```bash
-cd RELEASE_DIR && shasum -a 256 -c SHA256SUMS
-pip install "cawbase-content-engine[postgres] @ file://$PWD/artifacts/cawbase_content_engine-0.8.0rc1-py3-none-any.whl"                         # API/Lambda
-pip install "cawbase-content-engine[postgres,documents,protection] @ file://$PWD/artifacts/cawbase_content_engine-0.8.0rc1-py3-none-any.whl"   # worker
-pip install "cawbase-content-engine[postgres,migrations] @ file://$PWD/artifacts/cawbase_content_engine-0.8.0rc1-py3-none-any.whl"             # tarea que migra
-```
-
-Construir una entrega desde el repositorio: `uv run python scripts/build_release.py` (salida en `dist/release/<versión>/`). Servicio HTTP de referencia (imagen y Compose): [`deploy/service/README.md`](deploy/service/README.md). Worker genérico: [`examples/worker_host.py`](examples/worker_host.py). Operación completa (AWS y on-premise): [guía del operador](docs/operator-guide.md). Seguridad: [SECURITY.md](SECURITY.md); contribuir: [CONTRIBUTING.md](CONTRIBUTING.md); cambios: [CHANGELOG.md](CHANGELOG.md).
-
-## Probar rápidamente
+You need Linux or macOS, Git and [uv](https://docs.astral.sh/uv/getting-started/installation/). uv downloads Python 3.13 if you do not have it. Everything here uses a temporary SQLite database and synthetic data: no model, GPU or account.
 
 ```bash
-uv sync --group dev
-uv run python examples/analysis_host.py        # A03: análisis de texto con el mock determinista (SQLite)
-uv run --extra protection python examples/protection_host.py  # A06: protege un texto, restaura una respuesta y borra el contexto (SQLite)
-uv run python examples/profiles_host.py        # A02: perfil, categorías, publicación, predeterminado y resolución (SQLite)
-uv run python examples/python_host.py          # host Python: migra, crea alcances, aislamiento, transacción del host (SQLite)
-bash examples/standalone_service.sh            # servicio HTTP real: migra, bootstrap, escucha (SQLite)
-uv run pytest -q                               # SQLite; con CCE_TEST_POSTGRES_URL también PostgreSQL (ver docs/development.md)
-bash scripts/linux_docker_validate.sh /tmp/ev  # validación en Linux (Docker): Python 3.13 + PostgreSQL 15-18
-uv run python scripts/make_walkthrough_fixtures.py /tmp/fx && uv run python scripts/release_walkthrough.py /tmp/walk.db /tmp/fx /tmp/work   # A10: recorrido completo de la API (mock)
+git clone https://github.com/rhherrera/cawbase-content-engine.git
+cd cawbase-content-engine
+uv sync --python 3.13
+uv run python examples/protection_host.py
 ```
 
-## Documentación
+The example protects a Spanish sentence, restores a reply and then deletes the context. Expect this output, with different markers and date:
 
-| Documento | Contenido |
+```text
+context: active | kind: conversation | lives until 2026-12-14
+protected: Contactar a [[CCE1:WTV2KYNJDBPZMJCA]] ([[CCE1:5N4W2FSMA855T94A]]). Mi contraseña es [REDACTED].
+analysis: mock simulated = True
+restored: Entendido: escribiré a Ana Ejemplo hoy. | restored
+forged marker: marker_not_authorized
+after delete: context_unavailable
+```
+
+The last two lines are expected refusals: a marker that was never issued, and a context that no longer exists.
+
+More examples:
+
+```bash
+uv run python examples/analysis_host.py   # categories, ranking and findings with offsets
+uv run python examples/profiles_host.py   # profiles, versions and the starter catalog
+uv run python examples/python_host.py     # scopes, isolation and host transactions
+```
+
+To run text, DOCX and PDF end to end (the JSON summary ends with `"passed": true`):
+
+```bash
+DEMO="$(mktemp -d)"
+uv run python scripts/make_walkthrough_fixtures.py "$DEMO/fixtures"
+uv run python scripts/release_walkthrough.py "$DEMO/engine.db" "$DEMO/fixtures" "$DEMO/work"
+```
+
+### Simulated and real detection
+
+The engine does not bundle a model. It calls an *inference adapter* that you configure:
+
+| | Simulated (`simulated = True`) | Real |
+|---|---|---|
+| What it is | `MockInferenceAdapter` and the small stand-ins used in the examples | `LlamaServerAdapter`, which calls a [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server` that you operate, or your own `InferenceAdapter` |
+| What it detects | Nothing by itself: it returns prepared findings for known synthetic text | Whatever the model finds |
+| What it is for | Learning, development and tests | Your data, once you have evaluated the model |
+
+There is no automatic fallback between them. If the real endpoint fails, the analysis fails.
+
+## Use it as a library
+
+The distribution is called `cawbase-content-engine`; the import is `cawbase_content_engine`.
+
+uv and pip are *installers*. PyPI is the *registry* where they look up packages by name. This package is not on PyPI yet, so for now you point either installer at a wheel or at a Git commit.
+
+### Choose the extras
+
+The base install is small. Add only what you use:
+
+| Extra | Adds | When you need it |
+|---|---|---|
+| `sqlite` | aiosqlite | SQLite database (single node) |
+| `postgres` | asyncpg | PostgreSQL database |
+| `migrations` | Alembic | Creating or upgrading the schema |
+| `protection` | cryptography | Protecting and restoring content |
+| `documents` | lxml, pikepdf, pypdf | DOCX and PDF |
+| `http` | FastAPI, Uvicorn, Alembic | The HTTP service |
+
+The `llama-server` adapter needs no extra. The commands below use `sqlite,migrations,protection`, which is enough for the example that follows.
+
+If you do not have a project yet, create one that uses Python 3.13, the version the project is tested with:
+
+```bash
+uv init --python 3.13 my-app
+cd my-app
+```
+
+### Install from Git
+
+Pin a full commit. There are no release tags yet; when there are, you can use a tag in the same position.
+
+```bash
+# uv, inside your project
+uv add "cawbase-content-engine[sqlite,migrations,protection] @ git+https://github.com/rhherrera/cawbase-content-engine@88233aef47207a0446671ede0228d7cd94af55c7"
+```
+
+```bash
+# pip, inside a Python 3.13 virtual environment
+python -m pip install "cawbase-content-engine[sqlite,migrations,protection] @ git+https://github.com/rhherrera/cawbase-content-engine@88233aef47207a0446671ede0228d7cd94af55c7"
+```
+
+### Install from a wheel
+
+Build the wheel from a clone. The script packages the current commit and writes checksums next to the artifacts:
+
+```bash
+uv run python scripts/build_release.py
+(cd dist/release/0.8.0rc1 && shasum -a 256 -c SHA256SUMS)
+export WHEEL="$PWD/dist/release/0.8.0rc1/artifacts/cawbase_content_engine-0.8.0rc1-py3-none-any.whl"
+```
+
+Then, in the same terminal, go to your own project and install it:
+
+```bash
+# uv
+uv add "cawbase-content-engine[sqlite,migrations,protection] @ file://$WHEEL"
+```
+
+```bash
+# pip
+python -m pip install "cawbase-content-engine[sqlite,migrations,protection] @ file://$WHEEL"
+```
+
+### Install by name (future)
+
+`uv add cawbase-content-engine` and `pip install cawbase-content-engine` **do not work today**. They will once an official release is published to PyPI.
+
+### A small example
+
+Save this as `quickstart.py` in your project. Detection is simulated and the data is synthetic.
+
+```python
+import asyncio
+import os
+import tempfile
+
+from cawbase_content_engine import (
+    AdapterDescriptor, AdapterState, AdminPermission, ContentEngine, EngineConfig, InferenceSetup,
+    InlineAnalysis, KeyRing, ProtectionPolicy, ProtectionSetup, ScopePermission,
+)
+from cawbase_content_engine.inference import full_coverage, locate
+from cawbase_content_engine.migrations import upgrade
+
+TEXT = "Contact Jane Sample. The password is NotReal-123."
+FAKE_FINDINGS = {"Jane Sample": "personal_data", "NotReal-123": "password"}
+
+
+class SimulatedDetector:
+    """Stands in for a model: it only reports the fixed synthetic values above."""
+
+    descriptor = AdapterDescriptor(kind="mock", adapter_id="demo", adapter_version="1", configuration_id="demo-1")
+
+    async def probe(self):
+        return AdapterState.READY
+
+    async def infer(self, request):
+        types = [t.element_id for t in request.sensitive_types]
+        findings = [{"type_id": t, **locate(request.text, v)} for v, t in FAKE_FINDINGS.items() if v in request.text]
+        coverage = full_coverage(types, request.text)
+        detection = {"status": "completed", "reason": None, "coverage": coverage, "findings": findings}
+        return {"contract_version": 1, "detection": detection}
+
+
+async def main():
+    config = EngineConfig(database_url=f"sqlite+aiosqlite:///{tempfile.mkdtemp()}/engine.db")
+    await upgrade(config)  # migrations are always an explicit step
+
+    # Demo key only. A real application loads its keys from a secret store and keeps them:
+    # without the key, pseudonymized values cannot be restored.
+    keys = KeyRing(active="v1", keys={"v1": os.urandom(32)})
+
+    async with ContentEngine(
+        config,
+        inference=InferenceSetup(SimulatedDetector(), timeout_s=10),
+        protection=ProtectionSetup(keys=keys),
+    ) as engine:
+        # One-time setup: a scope and a published profile with the starter sensitive types.
+        await engine.admin(engine.trusted_admin_context(list(AdminPermission))).create_scope("demo", "Demo")
+        ops = engine.scoped(engine.trusted_scope_context("demo", list(ScopePermission)))
+        profile = (await ops.create_profile("demo", "general", "General", language="en")).value
+        await ops.publish_profile("demo", "general", expected_draft_revision=profile.draft_revision)
+
+        # Protect: redact passwords for good, turn everything else into reversible markers.
+        context = await ops.create_context("demo", kind="conversation")
+        target = {
+            "context_id": context.context_id,
+            "kind": "conversation",
+            "analysis": InlineAnalysis(profile_id="general"),
+        }
+        policy = ProtectionPolicy("pseudonymize", {"password": "redact"})
+        protected = await ops.protect_text("demo", text=TEXT, policy=policy, **target)
+        print("send to the model:", protected.text)
+
+        # Restore: only markers present in the material you delivered are accepted.
+        reply = f"I will write to {protected.markers[0]} today."
+        restored = await ops.restore_text("demo", text=reply, delivered_material=[protected.text], **target)
+        print("show to the user: ", restored.text)
+
+
+asyncio.run(main())
+```
+
+Run it with `uv run python quickstart.py` (or `python quickstart.py` in a pip environment):
+
+```text
+send to the model: Contact [[CCE1:DDPWJB4PGFBNG5F7]]. The password is [REDACTED].
+show to the user:  I will write to Jane Sample today.
+```
+
+In a real application, grant each caller only the permissions it needs instead of the full list, and replace `SimulatedDetector` with `LlamaServerAdapter` ([configuration](docs/inference-adapter.md#2-composición-y-configuración)) or your own adapter. The complete API is in [Public API](docs/public-api.md) and [Text protection](docs/text-protection.md).
+
+## Run it as a service
+
+### Start it locally
+
+From the clone, with SQLite. The service listens on `127.0.0.1:8080` by default, and the demo files stay outside the repository:
+
+```bash
+export CCE_DEMO="$HOME/cce-demo"
+mkdir -p "$CCE_DEMO"
+export CAWBASE_CONTENT_ENGINE_DATABASE_URL="sqlite+aiosqlite:///$CCE_DEMO/engine.db"
+uv run cawbase-content-engine migrate
+uv run cawbase-content-engine bootstrap-admin --secret-file "$CCE_DEMO/admin.key"
+uv run cawbase-content-engine serve
+```
+
+`bootstrap-admin` works once per database and writes the administrator key to a file that only you can read. In a second terminal, check readiness and make an authenticated request:
+
+```bash
+export CCE_DEMO="$HOME/cce-demo"
+curl -s http://127.0.0.1:8080/readyz
+```
+
+```json
+{"status":"ready"}
+```
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/v1/admin/scopes \
+  -H "Authorization: Bearer $(cat "$CCE_DEMO/admin.key")" \
+  -H "Content-Type: application/json" \
+  -d '{"scope_id":"demo","display_name":"Demo"}'
+```
+
+The response describes the new scope, with `"status":"active"`. The same request without the `Authorization` header returns `401`. Stop the service with Ctrl+C and delete `~/cce-demo` when you finish.
+
+`/readyz` covers the database and its schema, not the model. Until you configure an inference adapter, analysis requests return `503 inference_not_configured`.
+
+### What is available over HTTP
+
+| Operation | HTTP | Python |
+|---|---|---|
+| Scopes, clients, API keys and diagnostics | Yes | Yes |
+| Profiles, categories and sensitive types | Yes | Yes |
+| Text analysis (`POST /v1/scopes/{scope_id}/analyze-text`) | Yes | Yes |
+| File upload and download; text and document analysis jobs | Yes, with storage and a worker configured | Yes |
+| **Text protection and restoration** | **No** | Yes |
+| **DOCX and PDF protection and restoration** | **No** | Yes, with a worker |
+
+To protect content from an application that is not written in Python, you need a small Python host of your own. Routes, headers and errors are described in [Public API](docs/public-api.md) and [Jobs and files](docs/jobs-files-and-lifecycle.md#15-http).
+
+### Beyond a local run
+
+- **Docker Compose and PostgreSQL:** [`deploy/service/`](deploy/service/README.md) has a reference image, built from a verified wheel, and a Compose file with PostgreSQL. It is a starting point without TLS, replicas or backups. The test matrix covers PostgreSQL 15 to 18.
+- **Workers:** documents are processed by a separate worker. `cawbase-content-engine worker` runs analysis jobs; [`examples/worker_host.py`](examples/worker_host.py) also runs DOCX and PDF protection jobs.
+- **llama-server:** set `CAWBASE_CONTENT_ENGINE_INFERENCE_ADAPTER=llama_server` and the endpoint variables listed in [Installation and operations](docs/installation-and-operations.md#19-a09-2--configuración-del-adaptador-llama-server-implementado). [Inference deployment](docs/inference-deployment.md) covers hosting the model on AWS or on your own hardware.
+- **Operations:** migrations, upgrades, backups and recovery are in the [operator guide](docs/operator-guide.md).
+
+## Use it with Claude Code
+
+You can ask [Claude Code](https://code.claude.com/docs) to run and explain the local example. Start it in the clone, where it also reads this repository's [CLAUDE.md](CLAUDE.md), and paste:
+
+```text
+Run the local demo of this repository and explain it to me. Use only synthetic data and do not
+change any tracked file.
+
+1. Run `uv sync --python 3.13` and `uv run python examples/protection_host.py`.
+2. Show me the output and explain each line: what was redacted, what was pseudonymized, what was
+   restored, and why the last two operations were refused.
+3. Point me to the lines in examples/protection_host.py where the text is protected, where it would
+   be sent to a model, and where the reply is restored.
+4. Tell me which part is simulated and what I would need to use a real model.
+```
+
+That is the whole integration today: Claude Code working on the source code. This repository has no plugin, MCP server or hook, and **it does not intercept what Claude Code reads or sends**. Anything you paste into a session, and any file Claude opens, reaches the model unprotected.
+
+Protection happens only where your code applies it. Call `protect_text` first, send only the protected text to Claude or any other model, and call `restore_text` on the reply.
+
+## Status and limits
+
+- **Tested:** the engine has automated tests on SQLite and PostgreSQL, run by [CI](https://github.com/rhherrera/cawbase-content-engine/actions/workflows/ci.yml). They use simulated detection.
+- **Pending:** the formal GPU validation of the reference model (Qwen3.6-27B on `llama-server`) and the evaluation of its detection quality. The [A09 plan](docs/a09-plan.md) lists what is missing.
+- **DOCX and PDF protection accepts only simulated analyses in this version.** With a real model those jobs fail with `analysis_provenance_unsupported`. Text protection does not have this restriction.
+- **Protection is only as complete as detection.** "No findings" does not mean "no sensitive data". This is not anonymization and does not by itself make you compliant with any regulation.
+- **The API may still change** before a stable release. Migrations only go forward, so back up the database before upgrading.
+
+## Documentation
+
+This README is in English. **The detailed documentation is in Spanish**; identifiers, commands and code are in English.
+
+| Topic | Documents |
 |---|---|
-| [Especificación de A01](docs/features/A01-base-del-producto-instalacion-independiente.md) | Alcance, matriz de aceptación y evidencia requerida |
-| [Arquitectura](docs/architecture.md) | Componentes, dependencias, estructura propuesta |
-| [API pública](docs/public-api.md) | API Python, transacciones, idempotencia, errores, contrato HTTP |
-| [Persistencia y migraciones](docs/persistence-and-migrations.md) | Modelo, namespaces, migraciones, PostgreSQL vs. SQLite |
-| [Seguridad y aislamiento](docs/security-and-isolation.md) | Alcances, permisos, API keys, bootstrap, retención |
-| [Instalación y operación](docs/installation-and-operations.md) | Extras, configuración, readiness, observabilidad, límites |
-| [Desarrollo](docs/development.md) | Proceso, entorno y verificaciones planificadas |
-| [Decisiones de A01](docs/decisions/A01-decisions.md) | Decisiones aprobadas, propuestas pendientes y diferencias con el playbook |
-| [Informe de implementación](docs/a01-implementation-report.md) | Qué se implementó, checks ejecutados, matriz AC trazable, mediciones y límites |
-| [Especificación de A02](docs/features/A02-perfiles-categorias-y-tipos-sensibles.md) | Alcance, decisiones y matriz de aceptación de A02 |
-| [Perfiles y catálogo](docs/profiles-and-catalog.md) | Modelo, estados, revisiones, versiones, ranking/resolución y catálogo inicial |
-| [Decisiones de A02](docs/decisions/A02-decisions.md) | Decisiones aprobadas, elecciones técnicas derivadas, diferencias con el playbook y backlog |
-| [Informe de implementación de A02](docs/a02-implementation-report.md) | Qué se implementó, correspondencia con la matriz, comandos y resultados reales, límites y restricción de despliegue de permisos |
-| [Especificación de A03](docs/features/A03-contrato-de-inferencia-y-analisis-con-mock.md) | Alcance, decisiones y matriz de aceptación de A03 (solo especificada) |
-| [Inferencia y análisis](docs/inference-and-analysis.md) | Contrato completo de A03: fronteras, entrada, adaptador, validación, resultado, mock, errores y HTTP |
-| [Decisiones de A03](docs/decisions/A03-decisions.md) | Decisiones aprobadas, elecciones técnicas derivadas, diferencias con el playbook y backlog |
-| [Informe de implementación de A03](docs/a03-implementation-report.md) | Qué se implementó, matriz AC-A03 trazable a pruebas, comandos y resultados reales por ambiente, límites |
-| [Especificación de A04](docs/features/A04-viabilidad-y-contrato-de-documentos.md) | Alcance, experimentos EXP-01 a 10, controles negativos y matriz de aceptación de A04 (con resultados observados) |
-| [Procesamiento de documentos](docs/document-processing.md) | Contrato conceptual de A04: capas, identidad, mapeo, cobertura, matrices DOCX/PDF, bibliotecas y licencias (no implementado) |
-| [Informe de viabilidad de A04](docs/a04-feasibility-report.md) | Resultados de los experimentos por ambiente, hashes, renders, conclusiones DOCX/PDF × eliminación/sustitución/restitución y consecuencias para A05/A07/A08 |
-| [Decisiones de A04](docs/decisions/A04-decisions.md) | D-A04-01 a 03 aprobadas, elecciones técnicas, diferencias con el playbook y backlog |
-| [Especificación de A05](docs/features/A05-trabajos-archivos-y-ciclo-de-vida.md) | Alcance y matriz de aceptación AC-A05 (implementada en `0.4.0`) |
-| [Trabajos, archivos y ciclo de vida](docs/jobs-files-and-lifecycle.md) | Contrato de A05: storage, consistencia, estados, lease, reintentos, idempotencia, aislamiento, extracción, límites, retención, API, permisos y persistencia (implementado) |
-| [Informe de implementación de A05](docs/a05-implementation-report.md) | Qué se implementó, trazabilidad AC-A05 → pruebas, comandos y resultados por ambiente, criterios sin evidencia y límites |
-| [Decisiones de A05](docs/decisions/A05-decisions.md) | D-A05-01 y 02 aprobadas, elecciones técnicas, diferencias con el playbook y backlog |
-| [Especificación de A06](docs/features/A06-proteccion-y-restauracion-de-texto.md) | Alcance y matriz de aceptación AC-A06 (implementada en `0.5.0`) |
-| [Protección y restauración de texto](docs/text-protection.md) | Contrato de A06 (implementado): contextos, marcadores, restauración, cifrado y claves, persistencia, concurrencia, permisos y límites |
-| [Informe de implementación de A06](docs/a06-implementation-report.md) | Qué se implementó, trazabilidad AC-A06 → pruebas → ambiente → resultado, comandos, mediciones D-33, limitaciones y estado de Git |
-| [Decisiones de A06](docs/decisions/A06-decisions.md) | D-A06-01 a 04 (1A–4A) y propuestas P-A06-01 a 06 aprobadas, elecciones técnicas, diferencias con el playbook y backlog |
-| [Especificación de A07](docs/features/A07-proteccion-y-restauracion-docx.md) | Alcance y matriz de aceptación AC-A07 (implementada en `0.6.0`) |
-| [Protección y restauración DOCX](docs/docx-protection.md) | Contrato de A07 (implementado): fuente de hallazgos, matriz de transformación, limpieza, verificación, restauración del derivado exacto, permisos, bloqueos y persistencia |
-| [Decisiones de A07](docs/decisions/A07-decisions.md) | D-A07-01 a 05 y P-A07-01 a 07 aprobadas, elecciones técnicas, backlog y tensiones |
-| [Informe de implementación de A07](docs/a07-implementation-report.md) | Qué se implementó, trazabilidad AC-A07 → pruebas → ambiente → resultado, renders de LibreOffice, mediciones D-33, limitaciones y estado de Git |
-| [Plan de A09](docs/a09-plan.md) | A09-1 despliegue y operación; A09-2 integración real y evaluación |
-| [Especificación de A09-1](docs/features/A09-1-despliegue-de-inferencia-y-operacion.md) | Alcance y matriz AC-A09-1 con niveles de evidencia |
-| [Despliegue de inferencia y operación](docs/inference-deployment.md) | Contrato de A09-1: servicio, readiness, límites, controlador, comandos, AWS, on-premise, permisos y costos |
-| [Decisiones de A09](docs/decisions/A09-decisions.md) | Requisitos del usuario D-A09-01 a 09, elecciones técnicas, propuestas y bloqueos |
-| [Validación AWS de A09-1](docs/a09-1-aws-validation-automation.md) | Comando local (`plan`, `setup`, `run`, `cleanup`) con la identidad del operador: solicitud fuera del checkout, stack base, limpieza y watchdog, evidencia (probado con AWS simulado); historial de la automatización por GitHub retirada |
-| [Informe de implementación de A09-1](docs/a09-1-implementation-report.md) | Evidencia por nivel (simulación, artefactos reales, GPU), trazabilidad y receta de la validación pendiente |
-| [Especificación de A08](docs/features/A08-proteccion-y-restauracion-pdf.md) | Alcance, etapas y matriz AC-A08 (implementada en `0.7.0`) |
-| [Protección y restauración PDF](docs/pdf-protection.md) | Contrato de A08 (implementado): extractor v2, matriz PDF exacta, zonas TB/`Z1`/`Z2`, transformación, verificador independiente, restauración del derivado exacto, permisos y persistencia |
-| [Informe de implementación de A08](docs/a08-implementation-report.md) | Qué se implementó, trazabilidad AC-A08 → pruebas → ambiente, renders con PDFium y Poppler, limitaciones y estado de Git |
-| [Protocolo y corpus de D-A04-04](docs/a08-pdf-corpus-protocol.md) | Corpus de 20 PDF nativos de cinco familias, controles, oráculo, zonas, máscaras, verificaciones y criterio de avance, fijados antes de medir |
-| [Informe D-A04-04 de A08](docs/a08-feasibility-report.md) | Medición del corpus PDF nativo y de los controles, causas, hipótesis y opciones |
-| [Decisiones de A08](docs/decisions/A08-decisions.md) | D-A08-01 a 06 aprobadas, elecciones técnicas, propuestas pendientes y cuestiones materiales |
-| [Especificación de A09-2](docs/features/A09-2-adaptador-de-inferencia-y-evaluacion.md) | Alcance y matriz AC-A09-2 |
-| [Adaptador de inferencia](docs/inference-adapter.md) | Contrato del adaptador `llama-server` |
-| [Plan de evaluación de A09-2](docs/a09-2-evaluation-plan.md) | Corpus, métricas, umbrales propuestos y procedimiento |
-| [Informe de implementación de A09-2](docs/a09-2-implementation-report.md) | Evidencia simulada y pendientes de la evaluación formal |
-| [Especificación de A10](docs/features/A10-distribucion-y-despliegue-independiente.md) | Alcance, perfiles, matriz AC-A10, dependencia de A09 e hitos |
-| [Decisiones de A10](docs/decisions/A10-decisions.md) | D-A10-01 a 05, elecciones técnicas y cuestiones abiertas |
-| [Informe de implementación de A10](docs/a10-implementation-report.md) | Candidata, artefactos, evidencia por criterio y ambiente, auditoría y pendientes |
-| [Guía del operador](docs/operator-guide.md) | Artefactos, perfiles, migraciones, worker, HTTP, AWS y on-premise |
-| [Reglas para agentes](CLAUDE.md) | Instrucciones de trabajo del repositorio |
+| Design | [Architecture](docs/architecture.md) · [Public API](docs/public-api.md) · [Security and isolation](docs/security-and-isolation.md) · [Persistence and migrations](docs/persistence-and-migrations.md) |
+| Operation | [Installation and operations](docs/installation-and-operations.md) · [Operator guide](docs/operator-guide.md) · [HTTP service reference](deploy/service/README.md) |
+| Analysis | [Profiles and catalog](docs/profiles-and-catalog.md) · [Inference and analysis](docs/inference-and-analysis.md) · [llama-server adapter](docs/inference-adapter.md) |
+| Protection | [Text](docs/text-protection.md) · [DOCX](docs/docx-protection.md) · [PDF](docs/pdf-protection.md) |
+| Documents and jobs | [Document processing](docs/document-processing.md) · [Jobs, files and lifecycle](docs/jobs-files-and-lifecycle.md) |
+| Model hosting | [Inference deployment](docs/inference-deployment.md) · [AWS validation](docs/a09-1-aws-validation-automation.md) · [Evaluation plan](docs/a09-2-evaluation-plan.md) |
+| Development | [Development guide](docs/development.md) · [Changelog](CHANGELOG.md) |
 
-`docs/STAGE_3_PLAYBOOK.md` puede existir en el árbol de trabajo como **copia local de referencia** del playbook (revisión 6, 11 de noviembre de 2026), pero está en `.gitignore`: **no forma parte del repositorio**, un checkout limpio no la contiene y nada (tests, enlaces, wheel, sdist) la necesita. La fuente canónica está fuera de este repositorio.
+<details>
+<summary><b>Project history: specification, decisions and evidence for each feature</b></summary>
 
-## Convención de estado
+The reports record what was tested, where, and what was left out when each feature was delivered.
 
-Los comandos de este README existen y se ejecutaron (A01). Los ejemplos en los documentos permanentes son ilustrativos; la versión ejecutable y verificada está en `examples/` y `tests/`. «Implementado» no significa aceptado.
+| Feature | Version | Records |
+|---|---|---|
+| A01 Product foundation | `0.1.0` | [Specification](docs/features/A01-base-del-producto-instalacion-independiente.md) · [Decisions](docs/decisions/A01-decisions.md) · [Report](docs/a01-implementation-report.md) |
+| A02 Profiles, categories and sensitive types | `0.2.0` | [Specification](docs/features/A02-perfiles-categorias-y-tipos-sensibles.md) · [Decisions](docs/decisions/A02-decisions.md) · [Report](docs/a02-implementation-report.md) |
+| A03 Inference contract and simulated analysis | `0.3.0` | [Specification](docs/features/A03-contrato-de-inferencia-y-analisis-con-mock.md) · [Decisions](docs/decisions/A03-decisions.md) · [Report](docs/a03-implementation-report.md) |
+| A04 Document feasibility study | — | [Specification](docs/features/A04-viabilidad-y-contrato-de-documentos.md) · [Decisions](docs/decisions/A04-decisions.md) · [Report](docs/a04-feasibility-report.md) |
+| A05 Jobs, files and lifecycle | `0.4.0` | [Specification](docs/features/A05-trabajos-archivos-y-ciclo-de-vida.md) · [Decisions](docs/decisions/A05-decisions.md) · [Report](docs/a05-implementation-report.md) |
+| A06 Text protection and restoration | `0.5.0` | [Specification](docs/features/A06-proteccion-y-restauracion-de-texto.md) · [Decisions](docs/decisions/A06-decisions.md) · [Report](docs/a06-implementation-report.md) |
+| A07 DOCX protection and restoration | `0.6.0` | [Specification](docs/features/A07-proteccion-y-restauracion-docx.md) · [Decisions](docs/decisions/A07-decisions.md) · [Report](docs/a07-implementation-report.md) |
+| A08 PDF protection and restoration | `0.7.0` | [Specification](docs/features/A08-proteccion-y-restauracion-pdf.md) · [Decisions](docs/decisions/A08-decisions.md) · [Report](docs/a08-implementation-report.md) · [Corpus protocol](docs/a08-pdf-corpus-protocol.md) · [Feasibility](docs/a08-feasibility-report.md) · [Stage 2B protocol](docs/a08-stage2b-protocol.md) · [Stage 2B report](docs/a08-stage2b-report.md) |
+| A09-1 Inference deployment (GPU validation pending) | — | [Specification](docs/features/A09-1-despliegue-de-inferencia-y-operacion.md) · [Decisions](docs/decisions/A09-decisions.md) · [Report](docs/a09-1-implementation-report.md) |
+| A09-2 Real inference adapter (evaluation pending) | — | [Specification](docs/features/A09-2-adaptador-de-inferencia-y-evaluacion.md) · [Decisions](docs/decisions/A09-decisions.md) · [Report](docs/a09-2-implementation-report.md) |
+| A10 Independent distribution (candidate) | `0.8.0rc1` | [Specification](docs/features/A10-distribucion-y-despliegue-independiente.md) · [Decisions](docs/decisions/A10-decisions.md) · [Report](docs/a10-implementation-report.md) |
+
+</details>
+
+## Contributing, security and license
+
+**Contributing.** Read [CONTRIBUTING.md](CONTRIBUTING.md) for the process, the checks to run and the project rules. New features start with a reviewed contract before any code.
+
+**Vulnerabilities.** Follow [SECURITY.md](SECURITY.md) and never publish exploitable details in an issue or pull request. GitHub private vulnerability reporting is not enabled on this repository yet. Until it is, open an issue *without details* asking for a private channel.
+
+**License.** The code is licensed under the [Apache License 2.0](LICENSE). The package also includes a subset of the Noto Sans Condensed font under the [SIL Open Font License 1.1](src/cawbase_content_engine/documents/data/OFL.txt), so its license expression is `Apache-2.0 AND OFL-1.1`. Keep [NOTICE](NOTICE) when you redistribute it. Dependencies, llama.cpp and model weights have their own licenses: see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
