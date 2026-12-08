@@ -230,6 +230,57 @@ def test_the_job_needs_a_whole_answer_of_its_schema(output: Any, complete: bool,
     assert got == {"complete": complete, "at_schema_limit": at_limit}
 
 
+FAKE_EVALUATE = """#!{python}
+import json, sys, time
+from pathlib import Path
+a = sys.argv[2:]
+opt = lambda n: a[a.index(n) + 1]
+split, out = opt("--split"), Path(opt("--out"))
+out.mkdir()
+(out / "argv.json").write_text(json.dumps(a))
+validity, sleep_s = {behaviour}[split]
+time.sleep(sleep_s)
+(out / "summary.json").write_text(json.dumps(dict(
+    metrics={{"1": {{"es": {{"validez": validity}}}}}}, verdict="fail", repetitions=[], scoring={{"formal": True}})))
+sys.exit(1)
+"""
+
+
+@pytest.mark.parametrize(
+    ("behaviour", "deadline", "calibration", "reserved"),
+    [
+        ({"calibracion": (1.0, 0), "evaluacion": (1.0, 0)}, "600", "finished", "finished"),
+        ({"calibracion": (0.5, 0), "evaluacion": (1.0, 0)}, "600", "finished", "not_run"),
+        ({"calibracion": (1.0, 600), "evaluacion": (1.0, 0)}, "45", "cut", "not_run"),
+    ],
+    ids=["finished", "calibration-gate", "deadline"],
+)
+def test_the_a09_2_evaluation_runs_on_the_same_instance_and_is_judged_apart(
+    sim: Sim, behaviour: dict[str, tuple[float, int]], deadline: str, calibration: str, reserved: str
+):
+    """After the reference profile passes: calibration first, the reserved split only behind the validity gate, never
+    beyond the deadline. Its verdict (here `fail`) and a failed parity.sh are recorded and do not change this one."""
+    fake = sim.tmp / "eval-python"
+    fake.write_text(FAKE_EVALUATE.format(python=sys.executable, behaviour=behaviour))
+    fake.chmod(0o755)
+    extra = ["--parity-pkg", str(sim.tmp / "no-package"), "--eval-thresholds", str(sim.tmp / "thresholds.json")]
+    extra += ["--eval-python", str(fake), "--eval-deadline", deadline, "--eval-reps", "3", "--eval-long", "2"]
+    r = sim.run("--profiles", "reference-8k-1slot", *extra)
+    assert r.returncode == 0, r.stdout + r.stderr
+    steps = sim.evidence("summary.json")["steps"]
+    assert steps["parity"]["exit"] != 0 and steps["parity"]["error"]
+    assert steps["evaluation"]["calibracion"]["status"] == calibration
+    assert steps["evaluation"]["evaluacion"]["status"] == reserved
+    assert (sim.ev / "evaluation-evaluacion").exists() is (reserved == "finished")
+    if reserved == "finished":
+        done = steps["evaluation"]["evaluacion"]
+        assert done["verdict"] == "fail" and done["formal"] is True
+        argv = sim.evidence("evaluation-evaluacion/argv.json")
+        assert argv[argv.index("--reps") + 1] == "3" and argv[argv.index("--long") + 1] == "2" and "--protect" in argv
+        assert argv[argv.index("--model") + 1] == Q8 and "mem-sample.sh" in argv[argv.index("--memory-stop-cmd") + 1]
+    assert sim.host_state() == "stopped"
+
+
 def test_memory_without_samples_does_not_pass_the_profile(sim: Sim):
     r = sim.run("--profiles", "reference-8k-1slot candidate-16k-1slot", env={"CCE_NVIDIA_SMI": "/nonexistent"})
     assert r.returncode == 1, r.stdout + r.stderr

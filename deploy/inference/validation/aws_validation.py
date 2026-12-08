@@ -82,6 +82,7 @@ TEMPLATE = DEPLOY / "aws" / "cloudformation.yaml"
 BASE_TEMPLATE = DEPLOY / "aws" / "validation-base.yaml"
 BUILD_TEMPLATE = DEPLOY / "aws" / "build_template.py"
 GPU_VALIDATION = DEPLOY / "bench" / "gpu-validation.py"
+EVALUATE = DEPLOY / "eval" / "evaluate.py"
 SSM_RUN = DEPLOY / "bench" / "ssm-run.sh"
 HOST_SRC = os.environ.get("CCE_HOST_SRC", "/opt/cce-inference/src")  # this checkout's host files; override: tests
 CONTROLLER_EXAMPLE = DEPLOY / "controller" / "controller.aws.example.toml"
@@ -121,6 +122,7 @@ WATCHDOG_GRACE_MIN = 15  # the watchdog starts this long after the run's time li
 WATCHDOG_RATE_MIN = 10
 WATCHDOG_WINDOW_H = 3
 CLEANUP_RESERVE_S = 25 * 60  # kept out of the gpu-validation budget for the in-run cleanup
+EVAL_MARGIN_S = 10 * 60  # the A09-2 evaluation is cut this long before that budget ends: the validation still closes
 SPOT_INTERRUPTION_WAIT_S = 300  # bound of the wait for an announced interruption to happen (the notice is 2 minutes)
 LAUNCH_ACCEPTED = "EC2 accepted the launch"  # log line; the capacity search suspends the search on it
 MIN_VALIDATION_S = 600  # gpu-validation.py needs at least this long (see Run.gpu_validation)
@@ -393,7 +395,7 @@ def validate_request(doc: Any) -> list[str]:
         doc,
         "request",
         {"schema_version", "id", "purpose", "authorization", "aws", "model", "network", "ami", "stack", "limits"},
-        {"validation", "parity"},
+        {"validation", "parity", "evaluation"},
         e,
     )
     if not top:
@@ -550,6 +552,18 @@ def validate_request(doc: Any) -> list[str]:
             sha = par.get("sha256")
             if sha is not None and (not isinstance(sha, str) or not SHA_RE.match(sha)):
                 e.append("parity.sha256: 64 lowercase hex characters (optional)")
+    if top.get("evaluation") is not None:
+        ev = _keys(top["evaluation"], "evaluation", {"thresholds_path", "thresholds_sha256"}, {"reps", "long"}, e)
+        if ev:
+            tp, sha = ev.get("thresholds_path"), ev.get("thresholds_sha256")
+            if not isinstance(tp, str) or not Path(tp).expanduser().is_absolute():
+                e.append("evaluation.thresholds_path: absolute local path of the A09-2 thresholds (outside Git)")
+            if not isinstance(sha, str) or not SHA_RE.match(sha):
+                e.append("evaluation.thresholds_sha256: 64 lowercase hex characters")
+            _int(ev, "reps", 1, 5, "evaluation", e)
+            _int(ev, "long", 0, 10, "evaluation", e)
+        if not top.get("parity"):
+            e.append("evaluation: needs parity.zip_path (the benchmark is in the same ZIP)")
     if not e and auth and limits and sequence_ok:
         first = request_types(top)[0]
         cost = worst_case_usd(top, instance_type=first)
@@ -589,6 +603,7 @@ def load_request(path: Path, *, local: bool = True) -> dict[str, Any]:
     req["network"].setdefault("client_cidr", "")
     req["network"].setdefault("client_security_group_id", "")
     req.setdefault("parity", None)
+    req.setdefault("evaluation", None)
     return req
 
 
@@ -1287,6 +1302,23 @@ def check_parity_zip(par: dict[str, Any]) -> dict[str, Any]:
     raise Refused("parity ZIP: no directory with CAWbase_benchmark_v1.1/ and corrida_nocturna/")
 
 
+def check_thresholds(ev: dict[str, Any]) -> dict[str, Any]:
+    """Read-only: the A09-2 thresholds are the pinned file, outside the checkout, and who approved them is explicit."""
+    path = Path(ev["thresholds_path"]).expanduser()
+    if not path.is_file():
+        raise Refused(f"evaluation thresholds not found: {path}")
+    if inside_checkout(path):
+        raise Refused("evaluation thresholds inside the checkout: copy them outside Git")
+    got = sha256_file(path)
+    if got != ev["thresholds_sha256"]:
+        raise Refused(f"evaluation thresholds sha256 {got} does not match the request")
+    try:
+        approved = json.loads(path.read_text(encoding="utf-8")).get("approved_by_user") is True
+    except (ValueError, AttributeError) as exc:
+        raise Refused(f"evaluation thresholds are not a JSON object: {exc}") from exc
+    return {"file": path.name, "sha256": got, "approved_by_user": approved}
+
+
 def local_tools(aws: Aws, python: str) -> dict[str, str]:
     def version(argv: list[str]) -> str:
         try:
@@ -1364,6 +1396,7 @@ class Run:
             "attempts": self.attempts,
         }
         self.parity_pkg: Path | None = None
+        self.eval_python = os.environ.get("CCE_EVAL_PYTHON", str(REPO / ".venv" / "bin" / "python"))
         self.token = secrets.token_hex(16)
 
     # --- small utilities ---
@@ -1525,6 +1558,8 @@ class Run:
             pre["parity"] = {"status": "configured", **check_parity_zip(req["parity"])}
         else:
             pre["parity"] = {"status": "pending", "reason": "no parity ZIP given (parity.zip_path or --parity-zip)"}
+        if req.get("evaluation"):
+            pre["evaluation"] = {"status": "configured", **check_thresholds(req["evaluation"])}
         return pre
 
     def plan_attempts(self, pre: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1575,6 +1610,15 @@ class Run:
         with zipfile.ZipFile(zpath) as zf:
             zf.extractall(out)  # noqa: S202 - every member path was checked by check_parity_zip
         pkg = out / info["package_dir"] if info["package_dir"] else out
+        if self.req.get("evaluation"):  # the interpreter has the engine and the benchmark is the pinned one
+            argv = [self.eval_python, "-c", "import cawbase_content_engine.protection.types, aiosqlite"]
+            for cmd in (argv, [self.eval_python, str(EVALUATE), "inventory", "--bench", str(pkg)]):
+                try:
+                    r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
+                except OSError as exc:
+                    raise Refused(f"evaluation: no interpreter with the engine ({exc}); run `uv sync` first") from exc
+                if r.returncode != 0:
+                    raise Refused(f"evaluation: {r.stderr.strip()[-300:]}")
         return pkg
 
     # --- claim ---
@@ -2360,6 +2404,11 @@ class Run:
         budget = self.deadline - now() - CLEANUP_RESERVE_S
         if budget < 600:
             raise ValidationFailed(f"no time left for the validation ({budget:.0f}s within max_runtime_minutes)")
+        if self.req.get("evaluation"):
+            ev = self.req["evaluation"]
+            argv += ["--eval-thresholds", str(Path(ev["thresholds_path"]).expanduser())]
+            argv += ["--eval-python", self.eval_python, "--eval-deadline", str(int(budget - EVAL_MARGIN_S))]
+            argv += ["--eval-reps", str(ev.get("reps", 3)), "--eval-long", str(ev.get("long", 3))]
         env = {**self.aws.env, "CCE_PYTHON": self.python, "CCE_AWS_BIN": self.aws.bin}
         log(f"step B: gpu-validation.py (budget {budget / 60:.0f} min)")
         with open(self.ev / "gpu-validation.log", "wb") as fh:
@@ -2424,6 +2473,12 @@ class Run:
             d.name: json.loads((d / "summary.json").read_text()) for d in dirs if (d / "summary.json").exists()
         }
         return {"status": "ran" if summaries else "not_run", "summaries": summaries}
+
+    def evaluation_status(self, steps: dict[str, Any]) -> dict[str, Any]:
+        if not self.req.get("evaluation"):
+            return {"status": "not_configured"}
+        done = steps.get("evaluation") or {}
+        return {"status": (done.get("evaluacion") or {}).get("status", "not_run"), **done}
 
     # --- the whole run ---
 
@@ -2527,6 +2582,7 @@ class Run:
             outcome |= self.attempts_outcome(outcome.get("validation"))
             save(self.ev, "attempts.json", {k: outcome.get(k) for k in ATTEMPT_KEYS})
             outcome["parity"] = self.parity_status()
+            outcome["evaluation"] = self.evaluation_status({})
             summary = self.ev / "gpu-validation" / "summary.json"
             if summary.exists():
                 gv = json.loads(summary.read_text())
@@ -2535,6 +2591,7 @@ class Run:
                     for k in ("outcome", "exit", "verdicts", "escalation", "profile", "final", "not_covered")
                 }
                 outcome["gpu_offload"] = gv.get("steps", {}).get("gpu_offload")
+                outcome["evaluation"] = self.evaluation_status(gv.get("steps", {}))
             outcome["exit"] = code
             if code != 3:
                 self.ledger_update(status=str(outcome.get("validation"))[:200], cleanup=outcome.get("cleanup_in_run"))
@@ -2569,6 +2626,10 @@ def report(ev: Path, outcome: dict[str, Any]) -> None:
         f"   PARITY:             {(outcome.get('parity') or {}).get('status', 'pending')}",
         f"   PURCHASE OPTION:    {outcome.get('purchase_option')}",
     ]
+    quality = outcome.get("evaluation") or {}
+    if quality.get("status", "not_configured") != "not_configured":
+        verdict = (quality.get("evaluacion") or {}).get("verdict", "no verdict")
+        lines.insert(4, f"   A09-2 EVALUATION:   {quality['status']}: {verdict}")
     for item in (outcome.get("gpu_validation") or {}).get("not_covered") or []:
         lines.append(f"   NOT COVERED:        {item}")
     if (outcome.get("launch_rejection") or {}).get("confirmed"):

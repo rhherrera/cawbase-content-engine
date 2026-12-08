@@ -426,6 +426,11 @@ def test_the_example_request_is_valid_fictitious_and_within_its_spend_ceiling():
         (lambda d: d.update(id="Bad_Id"), "id:"),
         (lambda d: d.update(parity={"s3_uri": "s3://b/k.zip", "sha256": "0" * 64}), "parity: missing ['zip_path']"),
         (lambda d: d.update(parity={"zip_path": "relative/results.zip"}), "parity.zip_path"),
+        (
+            lambda d: d.update(evaluation={"thresholds_path": "/x/t.json", "thresholds_sha256": "0" * 64}),
+            "evaluation: needs parity.zip_path",
+        ),
+        (lambda d: d.update(evaluation={"thresholds_path": "t.json"}), "evaluation: missing ['thresholds_sha256']"),
     ],
 )
 def test_invalid_requests_are_refused_offline(mutate: Any, error: str):
@@ -700,6 +705,34 @@ def test_parity_zip_is_read_from_a_local_path_verified_and_its_corpus_outputs_ke
     assert [m["file"] for m in moved] == ["gpu-validation/parity-reference-8k-1slot/evaluacion-r1-i1.jsonl"]
     assert not (par / "evaluacion-r1-i1.jsonl").exists() and (par / "summary.json").exists()
     assert json.loads((cs.cievidence / "withheld.json").read_text())["files"][0]["sha256"]
+
+
+def test_the_evaluation_is_checked_before_anything_is_created(cs: CiSim, tmp_path: Path, monkeypatch):
+    """A09-2 on the validation's instance: pinned thresholds outside the checkout, whoever approved them explicit, and
+    an interpreter with the engine that accepts the benchmark; otherwise the run is refused before the claim."""
+    thresholds = tmp_path / "thresholds.json"
+    thresholds.write_text('{"approved_by_user": true, "metrics": {}}')
+    pin = {"thresholds_path": str(thresholds), "thresholds_sha256": hashlib.sha256(thresholds.read_bytes()).hexdigest()}
+    assert ci.check_thresholds(pin)["approved_by_user"] is True
+    with pytest.raises(ci.Refused, match="does not match"):
+        ci.check_thresholds(pin | {"thresholds_sha256": "0" * 64})
+    with pytest.raises(ci.Refused, match="inside the checkout"):
+        ci.check_thresholds(pin | {"thresholds_path": str(DEPLOY / "eval" / "thresholds.proposed.json")})
+    req = request(parity={"zip_path": str(parity_zip(tmp_path / "local" / "results.zip"))}, evaluation=pin)
+    for name, body, error in (("ok", "exit 0", None), ("bad", "echo not pinned >&2; exit 2", "not pinned")):
+        python = tmp_path / name
+        python.write_text(f"#!/bin/sh\n{body}\n")
+        python.chmod(0o755)
+        monkeypatch.setenv("CCE_EVAL_PYTHON", str(python))
+        run = ci.Run(req, cs.cievidence, cs.tmp / f"work-{name}")
+        if error:
+            with pytest.raises(ci.Refused, match=error):
+                run.unpack_parity()
+        else:
+            assert run.unpack_parity().is_dir()
+    steps = {"evaluation": {"evaluacion": {"status": "finished", "verdict": "fail"}}}
+    assert run.evaluation_status(steps)["status"] == "finished" and run.evaluation_status({})["status"] == "not_run"
+    assert cs.calls() == []
 
 
 def test_validation_failure_and_cleanup_are_reported_apart(cs: CiSim):

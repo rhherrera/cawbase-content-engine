@@ -140,6 +140,7 @@ Un archivo JSON **fuera del checkout** (por ejemplo `~/.config/cce-inference/a09
 | `limits` | `max_runtime_minutes` 60–480 (límite de la corrida y del watchdog); `bootstrap_timeout_minutes` 15–120 (por defecto 60) |
 | `validation` | opcional: `profiles` (el primero es la referencia; por defecto los tres del §4 del informe), `server_profile`, `requests`, `prompt_tokens` |
 | `parity` | `null` o `{"zip_path": "/ruta/absoluta/local.zip", "sha256": "…"}` (`sha256` opcional; §8). `--parity-zip RUTA` lo da por línea de comandos |
+| `evaluation` | `null` o `{"thresholds_path": "/ruta/absoluta/umbrales.json", "thresholds_sha256": "…"}`, con `reps` (1–5, por defecto 3) y `long` (0–10, por defecto 3) opcionales: además de la paridad, corre la evaluación de A09-2 (§8). Requiere `parity`, porque el benchmark está en el mismo ZIP |
 
 Ejemplo ficticio: [`request.example.json`](../deploy/inference/validation/request.example.json) (cuenta `123456789012`, `vpc-0123456789abcdef0`): copiarlo fuera del checkout y completar la cuenta, la red y la autorización reales. Con 240 min, el peor caso de instancia es 1,861 USD/h × (240 + 25) min ≈ 8,22 USD con `g6e.xlarge` y 2,24208 USD/h × 265 min ≈ 9,90 USD con `g6e.2xlarge` (las mismas tarifas en ambas regiones, §9).
 
@@ -260,6 +261,8 @@ Evidencia y trabajo **fuera del checkout** (el comando lo exige): por defecto `$
 **Secretos**: la API key se genera localmente, va a SSM como SecureString y a un archivo 0600 en el directorio de trabajo (fuera de la evidencia); nunca se imprime. Al terminar, `redact` reemplaza toda aparición de la API key y de las credenciales del entorno (`AWS_*`) en la evidencia y elimina archivos con nombre de clave.
 
 **Paridad (ZIP opcional, local, fuera de Git)**: con `parity.zip_path` o `--parity-zip`, el preflight verifica que exista fuera del checkout, su SHA-256 (si la solicitud lo fija; si no, lo registra), rutas seguras y la estructura (`CAWbase_benchmark_v1.1/` y `corrida_nocturna/`); el `run` lo descomprime en el directorio de trabajo antes de reservar el id, y `gpu-validation.py` ejecuta `parity.sh` en el perfil de referencia. Las predicciones crudas y el log del proxy reproducen el corpus privado: se mueven fuera de la evidencia (`withheld.json` con su SHA-256). **Sin ZIP**, la paridad queda **pendiente** (`parity.status = pending`): la corrida da el resto (AC-A09-1-15, 18, 21, 23, 24, 25 y la parte estructurada de 19); la calidad de Q8_0 con la metodología de la referencia (parte de AC-A09-1-19 y AC-A09-1-26) sigue pendiente.
+
+**Evaluación de A09-2 en la misma instancia (E-A09-66)**: con `evaluation`, después de la paridad y de aprobar el perfil de referencia, `gpu-validation.py` ejecuta [`evaluate.py`](a09-2-evaluation-plan.md) con el intérprete del repositorio (`.venv`, o `CCE_EVAL_PYTHON`): la calibración (una repetición, un documento largo) y, solo si al menos el 80 % de sus casos dio una respuesta válida, la partición reservada con `--protect`. Antes de reservar el id se comprueban la huella de los umbrales, que estén fuera del checkout, el intérprete y las huellas del benchmark. Se corta 10 min antes del fin del tiempo de la validación; las repeticiones terminadas quedan en `gpu-validation/evaluation-<partición>/`. La paridad y la evaluación miden el modelo: su resultado figura en `steps.parity` y `steps.evaluation` de `summary.json`, y en las líneas `PARITY` y `A09-2 EVALUATION` del informe, y **no cambia** `VALIDATION`.
 
 ## 9. Costos
 
@@ -402,7 +405,7 @@ Ejemplo completo, con datos **ficticios** ([`capacity-search.example.json`](../d
 | `search.modes` | qué tipos de compra se prueban y en qué orden: `["on-demand"]`, `["spot"]`, o ambos en cualquier orden |
 | `search.interval_minutes` | 1–1440; se cuenta desde que terminó el intento anterior **y su limpieza** |
 | `on_demand`, `spot` | listas ordenadas e independientes; cada entrada da región, AZ, VPC, subred, `assign_public_ip` e `instance_types` (`g6e.xlarge`, `g6e.2xlarge`, en el orden deseado) |
-| `run` | lo común a todos los intentos: `after_run` (`delete`, el del ejemplo, borra los recursos del intento al terminar; `keep-stopped`, elegido a propósito, conserva la instancia detenida; Spot usa siempre `delete`), `limits`, y opcionales `ami` (`resolve-latest`, o un objeto región → `ami-…`), `validation` y `parity`, con las reglas de §3 |
+| `run` | lo común a todos los intentos: `after_run` (`delete`, el del ejemplo, borra los recursos del intento al terminar; `keep-stopped`, elegido a propósito, conserva la instancia detenida; Spot usa siempre `delete`), `limits`, y opcionales `ami` (`resolve-latest`, o un objeto región → `ami-…`), `validation`, `parity` y `evaluation`, con las reglas de §3 |
 
 El orden es el de la configuración. `plan` muestra el precio Spot actual para orientarlo; no se consultan puntajes de capacidad. Solo la respuesta de EC2 al lanzamiento confirma la capacidad.
 

@@ -21,6 +21,10 @@ from the operator machine (standard library only). Reproducible sequence:
      a measurement that ran and failed leaves a `status: failed` record, never a gap; the campaign stops at the first
      profile that does not pass (D-A09-05: escalate to the user);
      after the campaign the log is saved again and every load of the campaign must prove the same;
+     with `--parity-pkg`, parity.sh runs on the reference profile; with `--eval-thresholds` too, once that profile has
+     passed, the A09-2 evaluation runs on it (eval/evaluate.py): the calibration split first and, only if at least
+     EVAL_GATE of its cases are valid, the reserved split. Both are quality results, recorded apart (`steps.parity`,
+     `steps.evaluation`): they never change the verdict of this validation;
   4. while the instance is still `running`: restore the original profile in server.env through Run Command and
      verify it (`switch-profile.sh --current`); it takes effect at the next start;
   5. final stop through the controller (`stop --wait`: pause, drain, stop);
@@ -71,6 +75,7 @@ DEPLOY = BENCH.parent
 CLI = DEPLOY / "bin" / "cce-inference"
 MEASURE = BENCH / "measure.py"
 SSM_RUN = BENCH / "ssm-run.sh"
+EVALUATE = DEPLOY / "eval" / "evaluate.py"
 PROFILES_DIR = DEPLOY / "server" / "profiles"
 MANIFEST = DEPLOY / "manifest.json"
 DEFAULT_PROFILES = "reference-8k-1slot candidate-16k-1slot candidate-16k-2slot"
@@ -110,6 +115,8 @@ OFFLOAD_STATUS = ("cpu_fallback", "partial", "no_evidence", "verified")  # worst
 # llama.cpp always keeps the input layer in host memory: token_embd, 1288 of 27261 MiB (4.7%) in the pinned Q8_0
 HOST_WEIGHTS_MAX = 0.10
 EVIDENCE_MAX = 20000  # gpu-evidence.sh cuts its output here
+# A09-2: the reserved split is spent only if the calibration shows that the path works (valid answers, not quality)
+EVAL_GATE = 0.8
 
 
 class Interrupted(BaseException):
@@ -268,6 +275,7 @@ class Validation:
         # every child runs on this interpreter (the controller environment's): cce-inference and measure.py
         self.env = {**os.environ, "CCE_INFERENCE_CONFIG": str(Path(a.config).resolve()), "CCE_PYTHON": sys.executable}
         self.measure_script = os.environ.get("CCE_MEASURE_SCRIPT", str(MEASURE))
+        self.started = time.monotonic()
         self.bg: dict[str, subprocess.Popen[bytes]] = {}
         self.summary: dict[str, Any] = {"instance_id": a.instance_id, "steps": {}, "verdicts": {}}
         self.spot: bool = a.purchase_option == "spot"
@@ -634,7 +642,7 @@ class Validation:
                     files.append(self.ev / f"{label}.json")
                     self.measured("run", files[-1], [*common, *args, *self.memory_hooks(label)], label=label, tag=tag)
                 if reference and self.a.parity_pkg:
-                    self.run(
+                    r = self.run(
                         [
                             str(BENCH / "parity.sh"),
                             "--pkg",
@@ -653,6 +661,8 @@ class Validation:
                         timeout=4 * 3600,
                         check=False,
                     )
+                    self.summary["steps"]["parity"] = {"exit": r.returncode, "error": r.stderr.strip()[-400:]}
+                    self.log(f"parity on {prof}: exit {r.returncode}")
             vout = self.ev / f"verdict-{prof}.json"
             vout.unlink(missing_ok=True)
             flags = ["--reference"] if reference else []
@@ -670,8 +680,51 @@ class Validation:
                     f"{verdict['failures']}): D-A09-05, ask the user"
                 )
                 break
+            if reference and self.a.eval_thresholds:
+                self.evaluation()
         if not self.summary["verdicts"] or any(v["verdict"] != "pass" for v in self.summary["verdicts"].values()):
             raise ValidationFailed(self.summary.get("escalation", "no profile verdict"))
+
+    def evaluate(self, split: str, *args: str) -> dict[str, Any]:
+        """One evaluate.py run, bounded by --eval-deadline. What it wrote before being cut stays in its directory."""
+        out = self.ev / f"evaluation-{split}"
+        left = self.a.eval_deadline - (time.monotonic() - self.started)
+        if left <= 0:
+            return {"status": "not_run", "reason": "no time left before --eval-deadline"}
+        argv = [self.a.eval_python, str(EVALUATE), "run", "--bench", self.a.parity_pkg, "--split", split]
+        argv += ["--base-url", self.a.base_url, "--key-file", self.a.key_file, "--model", self.alias]
+        argv += ["--model-version", f"sha256-{self.model['sha256'][:16]}"]
+        argv += ["--artifact", str(self.ev / "model-record.json"), "--thresholds", self.a.eval_thresholds]
+        label = f"evaluation-{split}"
+        argv += ["--memory-start-cmd", self.ssm_cmd("bench/mem-sample.sh", "start", label)]
+        argv += ["--memory-stop-cmd", self.ssm_cmd("bench/mem-sample.sh", "stop", label)]
+        self.log(f"A09-2 evaluation, {split}: at most {left / 60:.0f} min")
+        try:
+            r = self.run([*argv, "--out", str(out), *args], timeout=left, check=False)
+        except subprocess.TimeoutExpired:
+            return {"status": "cut", "reason": f"--eval-deadline reached after {left / 60:.0f} min"}
+        except OSError as exc:
+            return {"status": "failed", "reason": str(exc)[-400:]}
+        try:
+            s = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"status": "failed", "exit": r.returncode, "reason": r.stderr.strip()[-400:]}
+        validity = [m["validez"] for rep in s["metrics"].values() for m in rep.values()]
+        done = {"status": "finished", "exit": r.returncode, "verdict": s["verdict"], "repetitions": s["repetitions"]}
+        return done | {"min_validity": min(validity, default=0.0), "formal": s["scoring"]["formal"]}
+
+    def evaluation(self) -> None:
+        """A09-2 on the reference profile: its result is the model's quality, not this validation's verdict."""
+        steps = self.summary["steps"]["evaluation"] = {"gate_min_validity": EVAL_GATE}
+        cal = steps["calibracion"] = self.evaluate("calibracion", "--reps", "1", "--long", "1")
+        self.log(f"A09-2 calibration: {cal}")
+        if cal["status"] != "finished" or cal["min_validity"] < EVAL_GATE:
+            why = "the calibration did not finish or is below the validity gate: the reserved split was not used"
+            steps["evaluacion"] = {"status": "not_run", "reason": why}
+        else:
+            sizes = ["--reps", str(self.a.eval_reps), "--long", str(self.a.eval_long), "--protect"]
+            steps["evaluacion"] = self.evaluate("evaluacion", *sizes)
+        self.log(f"A09-2 evaluation: {steps['evaluacion']}")
 
     # --- 4. restore the original profile while the instance is running ---------------------------------------------
 
@@ -828,10 +881,18 @@ def main() -> int:
     ap.add_argument("--requests", type=int, default=20)
     ap.add_argument("--prompt-tokens", type=int, default=1800)
     ap.add_argument("--parity-pkg", help="unpacked external results package (outside Git) for parity.sh")
+    ap.add_argument("--eval-thresholds", help="A09-2 thresholds (outside Git): also run eval/evaluate.py")
+    ap.add_argument("--eval-python", default=sys.executable, help="interpreter with the engine installed")
+    ap.add_argument("--eval-reps", type=int, default=3)
+    ap.add_argument("--eval-long", type=int, default=3)
+    ap.add_argument("--eval-deadline", type=float, default=6 * 3600, help="seconds from the start of this script")
     ap.add_argument("--job-timeout", type=float, default=2400)
     ap.add_argument("--load-timeout", type=float, default=1800)
     ap.add_argument("--stop-timeout", type=float, default=900)
-    return Validation(ap.parse_args()).main()
+    a = ap.parse_args()
+    if a.eval_thresholds and not a.parity_pkg:
+        ap.error("--eval-thresholds needs --parity-pkg (the benchmark is in the same package)")
+    return Validation(a).main()
 
 
 if __name__ == "__main__":
