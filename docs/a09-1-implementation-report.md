@@ -40,7 +40,7 @@ Suite del controlador (`deploy/inference/controller/tests`, 99 pruebas): reglas 
 
 ### 2.3 GPU real
 
-**Ninguna.** No se levantó ninguna instancia ni se ejecutó ningún modelo: la cuota de instancias G/VT es 0 vCPU (Q-A09-01, solicitud abierta) y no hay autorización de gasto (Q-A09-02). El Mac de desarrollo (M1, 16 GiB) no puede alojar los GGUF (19,4 GB Q4_K_M; 28,6 GB Q8_0). La «prueba real de inferencia estructurada» de A09-1 queda **pendiente** (§4).
+**Ninguna medición.** El 2026-12-07 una instancia Spot llegó a lanzarse, sin ejecutar el modelo (§2.16). Lo que sigue describe el estado de la entrega inicial: no se levantó ninguna instancia ni se ejecutó ningún modelo: la cuota de instancias G/VT es 0 vCPU (Q-A09-01, solicitud abierta) y no hay autorización de gasto (Q-A09-02). El Mac de desarrollo (M1, 16 GiB) no puede alojar los GGUF (19,4 GB Q4_K_M; 28,6 GB Q8_0). La «prueba real de inferencia estructurada» de A09-1 queda **pendiente** (§4).
 
 ### 2.4 Correcciones de la revisión 1 (sobre `889e2fe`)
 
@@ -266,6 +266,27 @@ Sobre `ee94846`, misma rama (E-A09-60). Antes, si la validación pasaba y la res
 | macOS | ruff, formato, mypy y `mypy --strict` de los dos scripts de validación; `git diff --check` | sin hallazgos |
 
 No se repitieron la suite completa del controlador ni la de la raíz, salvo `tests/test_a09_aws_validation_local.py`. Nada se lanzó ni se cambió en AWS.
+
+### 2.16 Formato de las fechas del watchdog (encargo del usuario, 2026-12-07)
+
+Rama `fix/a09-1-watchdog-date-format`, desde `main` en `d7ed0a1` (E-A09-61).
+
+**Evidencia A (AWS real, búsqueda ejecutada por el usuario; eventos y parámetros leídos de su evidencia local).** Tras 26 rechazos por capacidad, el intento 27 lanzó una `g6e.xlarge` Spot en `us-west-2b`. El `Host` llegó a `CREATE_COMPLETE` y el `Watchdog` a `CREATE_FAILED`: `Invalid request provided: EndDate needs to follow the format yyyy-MM-ddTHH:mm:ss.SSSZ`. El stack se borró, la instancia quedó `terminated` y los dos stacks base volvieron a sus parámetros, todo verificado por el buscador. La validación no se ejecutó.
+
+**Causa.** El orquestador calculaba bien los instantes, pero los convertía con `iso()`, que termina en segundos (`…:SSZ`). Ese texto viajaba sin cambios: parámetros `WatchdogStart` y `WatchdogEnd` de `CreateStack`, cuyo `AllowedPattern` admitía solo esa forma, y de ahí por `!Ref` a `StartDate` y `EndDate`. El formato nunca tuvo milisegundos; no se perdían en el camino. On-Demand y Spot comparten ese código, así que ambos fallaban; antes no se vio porque ninguna creación había pasado del `Host`. El simulador aceptaba cualquier fecha.
+
+**Corrección.** `schedule_date()` emite `…:SS.000Z` para el schedule del stack y para el propio de `reuse`; el `AllowedPattern` exige los milisegundos. Los instantes, los plazos, la acción del watchdog, la limpieza y el presupuesto no cambian.
+
+**Evidencia S (AWS simulado, macOS).** El `aws` falso valida el `AllowedPattern` en `CreateStack` y el formato en el recurso, con la instancia ya lanzada. Regresiones en On-Demand y Spot: valores exactos enviados a CloudFormation (reserva + límite + 15 min, y 3 h más); el código y el patrón anteriores reproducen el rechazo observado, con limpieza verificada; con la plantilla nueva, la fecha anterior se rechaza sin lanzar nada. Además, las fechas de `reuse` y una sesión del buscador detenida por un error inesperado, que sigue con su saldo y su próxima combinación. Sin la corrección, las pruebas de valores exactos fallan con el mensaje de AWS.
+
+| Ambiente | Comando | Resultado |
+|---|---|---|
+| macOS | `cd deploy/inference/controller && uv run pytest -q -rs` | **293 aprobadas**, 1 omitida (guardia de inactividad: necesita `/proc/uptime`); incluye `test_aws_validation.py` (148) y `test_capacity_search.py` (43) |
+| macOS | `uv run pytest -q tests/test_a09_aws_validation_local.py` | **14 aprobadas** |
+| macOS | ruff, formato y mypy; `build_template.py --check`; `check` de los dos comandos; `check_doc_links.py` | sin hallazgos; al día; 0 errores; `bad 0` |
+| AWS real, solo lecturas | `validate-template` de `cloudformation.yaml`; esquema público de `AWS::Scheduler::Schedule` (`describe-type`) | aceptada; los permisos que pide su creación y su borrado ya están en el rol de ejecución |
+
+**No verificado.** La creación real del schedule con las fechas corregidas: `validate-template` no ejecuta el recurso. No se lanzó ni se cambió nada en AWS. Linux local y GitHub Actions no se ejecutaron para este cambio.
 
 ## 3. Trazabilidad AC-A09-1
 

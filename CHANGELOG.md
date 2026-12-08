@@ -22,6 +22,8 @@ de los artefactos ya construidos de `0.8.0rc1`.
 ### Corregido
 - La limpieza de `a09-aws-validation` espera el borrado que CloudFormation ya inició, en lugar de informar
   `CLEANUP FAILED`.
+- Las fechas del watchdog de `a09-aws-validation` llevan milisegundos (`yyyy-MM-ddTHH:mm:ss.SSSZ`), como exige
+  `AWS::Scheduler::Schedule`. Sin ellos, CloudFormation deshacía el stack con la instancia ya lanzada.
 
 ## [0.8.0rc1] — candidata de A10 (preparada; no aceptada ni publicada)
 

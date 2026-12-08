@@ -243,6 +243,12 @@ def iso(ts: float) -> str:
     return dt.datetime.fromtimestamp(ts, dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def schedule_date(ts: float) -> str:
+    """StartDate and EndDate of a schedule: AWS::Scheduler::Schedule refuses a date without the three digits of
+    milliseconds (yyyy-MM-ddTHH:mm:ss.SSSZ). The instant is the one of `iso`, to the second."""
+    return dt.datetime.fromtimestamp(ts, dt.UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
 def log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
@@ -1644,8 +1650,8 @@ class Run:
             "ApiKeyParameterName": self.key_param,
             "HostPermissionsBoundaryArn": self.access["HostPermissionsBoundaryArn"],
             # the AWS-side stop is created by CloudFormation with the instance: no local process in between
-            "WatchdogStart": iso(self.deadline + WATCHDOG_GRACE_MIN * 60),
-            "WatchdogEnd": iso(self.deadline + WATCHDOG_GRACE_MIN * 60 + WATCHDOG_WINDOW_H * 3600),
+            "WatchdogStart": schedule_date(self.deadline + WATCHDOG_GRACE_MIN * 60),
+            "WatchdogEnd": schedule_date(self.deadline + WATCHDOG_GRACE_MIN * 60 + WATCHDOG_WINDOW_H * 3600),
             "WatchdogRoleArn": self.access["WatchdogRoleArn"],
             "WatchdogScheduleGroup": self.access["WatchdogScheduleGroup"],
         }
@@ -1787,9 +1793,9 @@ class Run:
             "--schedule-expression-timezone",
             "UTC",
             "--start-date",
-            iso(start),
+            schedule_date(start),
             "--end-date",
-            iso(end),
+            schedule_date(end),
             "--flexible-time-window",
             json.dumps({"Mode": "OFF"}),
             "--target",
@@ -1800,8 +1806,8 @@ class Run:
         wd: dict[str, Any] = {"kind": "runner", "name": self.schedule, "group": self.access["WatchdogScheduleGroup"]}
         wd |= {
             "instance_id": self.iid,
-            "first_stop_at": iso(start),
-            "until": iso(end),
+            "first_stop_at": schedule_date(start),
+            "until": schedule_date(end),
             "every_minutes": WATCHDOG_RATE_MIN,
         }
         self.record["watchdog"] = wd

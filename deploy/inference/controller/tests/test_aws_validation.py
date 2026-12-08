@@ -589,6 +589,9 @@ def test_keep_stopped_then_retry_spends_nothing_then_a_new_request_reuses_the_st
     assert cs.evj("outcome.json", ev2)["validation"] == "validated"
     assert cs.evj("provision.json", ev2)["owner"]["adopted_from"] == doc["id"]  # explicit adoption
     assert cs.evj("watchdog.json", ev2)["kind"] == "runner"  # armed by this process before any start
+    (armed,) = [c["argv"] for c in cs.calls() if c["argv"][:2] == ["scheduler", "create-schedule"]]
+    dates = tuple(armed[armed.index(flag) + 1] for flag in ("--start-date", "--end-date"))
+    assert dates == watchdog_dates(cs.evj("claim.json", ev2)["claimed_at"])
     clean2 = cs.evj("cleanup-run.json", ev2)
     assert clean2["stack_deleted"] is True and cs.state()["volumes"] == {}
     assert clean2["ownership"] == f"owned (adopted from {doc['id']})"
@@ -2039,6 +2042,77 @@ def test_a_rejected_spot_launch_leaves_no_request_that_could_launch_later(cs: Ci
     assert out["launch_rejection"]["kind"] == "capacity" and out["launch_rejection"]["confirmed"]
     assert clean["spot_requests_cancelled"] == ["sir-0sim"] and clean["spot_requests_left"] == []
     assert cs.state()["spot_requests"]["sir-0sim"]["state"] == "cancelled" and clean["outcome"] == "verified"
+
+
+# --- the dates of the AWS-side stop, in the format the Scheduler resource requires ------------------------------------
+
+DATE_REFUSED = "Invalid request provided: EndDate needs to follow the format yyyy-MM-ddTHH:mm:ss.SSSZ"
+
+
+def watchdog_dates(claimed_at: str, max_runtime_min: int = 60) -> tuple[str, str]:
+    """First and last action, from the claim: time limit + 15 min, for 3 h. UTC, three digits of milliseconds and Z."""
+    claimed = ci.dt.datetime.strptime(claimed_at, "%Y-%m-%dT%H:%M:%SZ")
+    start = claimed + ci.dt.timedelta(minutes=max_runtime_min + 15)
+    end = start + ci.dt.timedelta(hours=3)
+    return f"{start:%Y-%m-%dT%H:%M:%S}.000Z", f"{end:%Y-%m-%dT%H:%M:%S}.000Z"
+
+
+def option_request(cs: CiSim, option: str) -> dict[str, Any]:
+    if option == "on-demand":
+        return request()
+    spot_ready(cs)
+    return spot_request()
+
+
+@pytest.mark.parametrize("option", ["on-demand", "spot"])
+def test_cloudformation_receives_the_watchdog_dates_with_milliseconds(cs: CiSim, option: str):
+    r = cs.run_ci(cs.write_request(option_request(cs, option)), env={"FAKE_AWS_BOOTSTRAP": "fail"})
+    assert DATE_REFUSED not in r.stdout + r.stderr
+    (params,) = created_params(cs)
+    expected = watchdog_dates(cs.evj("claim.json")["claimed_at"])
+    assert (params["WatchdogStart"], params["WatchdogEnd"]) == expected and params["PurchaseOption"] == option
+    # the schedule was created with them (the stack completed) and the evidence records the same values
+    wd = cs.evj("watchdog.json")
+    assert (wd["first_stop_at"], wd["until"]) == expected and wd["targets"] == ["i-0sim"]
+    assert wd["action"] == ("terminate" if option == "spot" else "stop")
+
+
+@pytest.mark.parametrize("option", ["on-demand", "spot"])
+def test_dates_without_milliseconds_reproduce_the_observed_rejection(cs: CiSim, option: str):
+    """The previous code and template: EC2 launches the instance and only then the Scheduler resource refuses its
+    EndDate. With the current template, CreateStack itself refuses such a date: nothing is launched."""
+    current = ci.TEMPLATE.read_text()
+    millis = r"[.][0-9]{3}Z)?$"
+    assert current.count(millis) == 2  # WatchdogStart and WatchdogEnd
+    previous = cs.tmp / "previous.yaml"
+    previous.write_text(current.replace(millis, "Z)?$"))
+    launcher = cs.tmp / "previous.py"
+    launcher.write_text(
+        "import os, sys\nfrom pathlib import Path\n"
+        f"sys.path.insert(0, {str(CI_SCRIPT.parent)!r})\nimport aws_validation as av\n"
+        "av.schedule_date = av.iso\nav.TEMPLATE = Path(os.environ['SIM_TEMPLATE'])\nsys.exit(av.main())\n"
+    )
+
+    def run(doc: dict[str, Any], template: Path, ev: Path) -> subprocess.CompletedProcess[str]:
+        argv = [sys.executable, str(launcher), *cs.run_args(cs.write_request(doc), ev)]
+        env = {**cs.env, "SIM_TEMPLATE": str(template)}
+        return subprocess.run(argv, capture_output=True, text=True, env=env, timeout=300, check=False)
+
+    doc = option_request(cs, option)
+    r = run(doc, previous, cs.cievidence)
+    out = cs.evj("outcome.json")
+    observed = f'Watchdog CREATE_FAILED: Resource handler returned message: "{DATE_REFUSED}"'
+    assert r.returncode == 1 and observed in out["validation"], r.stdout + r.stderr
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", created_params(cs)[0]["WatchdogEnd"])
+    assert out["launch_rejection"]["confirmed"] is False  # not a capacity answer: the capacity search stops
+    assert out["cleanup_in_run"] == "verified" and cs.state()["instances"]["i-0sim"]["terminated"]
+
+    cs.patch_state(lambda s: s["instances"].clear())
+    doc2 = option_request(cs, option) | {"id": "a09-1-sim-pattern"}
+    doc2["stack"] = {**doc["stack"], "name": "cce-inference-a09-1-sim-pattern"}
+    r = run(doc2, ci.TEMPLATE, cs.tmp / "ev-pattern")
+    assert r.returncode == 1 and "AllowedPattern" in cs.evj("outcome.json", cs.tmp / "ev-pattern")["validation"]
+    assert cs.state()["instances"] == {}
 
 
 def host_failure(*reasons: str, logical: str = "Host", rtype: str = "AWS::EC2::Instance") -> dict[str, Any]:
