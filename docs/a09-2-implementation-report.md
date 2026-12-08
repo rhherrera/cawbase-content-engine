@@ -1,6 +1,6 @@
 # Informe de implementación de A09-2
 
-> **Estado: IMPLEMENTADA en el paquete y EVALUADA con Qwen3.6-27B Q8_0 en GPU real el 2026-12-08, solo con texto en español. Veredicto formal: `fail`** (tres umbrales aprobados no se alcanzaron, §8). **No aceptada**: falta la revisión y el acta del usuario. Contrato: [inference-adapter.md](inference-adapter.md). Plan de evaluación: [a09-2-evaluation-plan.md](a09-2-evaluation-plan.md). Especificación y matriz: [A09-2](features/A09-2-adaptador-de-inferencia-y-evaluacion.md). Decisiones: [A09-decisions.md](decisions/A09-decisions.md) §6.
+> **Estado: IMPLEMENTADA en el paquete y EVALUADA con Qwen3.6-27B Q8_0 en GPU real el 2026-12-08, solo con texto en español. Veredicto formal: `fail`** (tres umbrales aprobados no se alcanzaron, §8). **A09-2 cerrada por el usuario (2026-12-08, D-A09-15) con ese límite**; el veredicto no cambia. Contrato: [inference-adapter.md](inference-adapter.md). Plan de evaluación: [a09-2-evaluation-plan.md](a09-2-evaluation-plan.md). Especificación y matriz: [A09-2](features/A09-2-adaptador-de-inferencia-y-evaluacion.md). Decisiones: [A09-decisions.md](decisions/A09-decisions.md) §6.
 
 Solo §8 mide el modelo. En §1 a §7, todo lo que dice «pasa» se probó contra un `llama-server` **falso**, en proceso, con respuestas programadas (`tests/a09_2_fake_server.py`), o contra un benchmark sintético propio de las pruebas.
 
@@ -136,10 +136,9 @@ La cifra de 43/50 es de **Q4_K_M** (A09-1) y no dice nada sobre Q8_0.
 
 ### 5.1 Pendientes explícitos
 
-- **Decisión del usuario sobre el `fail`** (§8): aceptar el límite, ajustar con la partición de ajuste o evaluar un reemplazo. Nada se cambió a partir del resultado.
 - **Cobertura de inglés** (no hay corpus con gold, Q-A09-10), **DOCX** y **PDF** (sin corpus DOCX; los PDF del benchmark sin comprobar contra el subconjunto de A05/A08; la herramienta no los evalúa todavía, Q-A09-11).
 - Licencia del benchmark (Q-A09-09): sus textos, respuestas y salidas por caso siguen fuera de Git.
-- Linux local y GitHub Actions no ejecutados para A09-2; revisión y aceptación del usuario.
+- Linux local y GitHub Actions no ejecutados para A09-2.
 
 ## 6. Receta de la corrida real
 
@@ -207,6 +206,6 @@ Sin umbral: F1 estricto 0,963 y flexible 0,981; 22,7 tokens/s; 1,67 casos por mi
 - En los largos, la caída global es nula y el problema está cerca de los cortes. Son 12 entidades: dos omisiones bastan para no cumplir.
 - La calibración ya había fallado dos umbrales (`recall_alta` y la caída en los largos). Solo condicionaba seguir a que el camino funcionara (validez ≥ 0,80), no a la calidad.
 
-**Qué sigue.** El [plan de A09](a09-plan.md) pide consultar al usuario antes de cambiar el prompt o evaluar un reemplazo. Un ajuste usa solo la partición de ajuste. Otra corrida sobre los mismos 50 casos se informa aparte, con la exposición previa declarada.
+**Decisión.** Consultado sobre el resultado, el usuario cerró A09 con este límite, sin ajustes ni reemplazo del modelo (D-A09-15). Si más adelante se retoma, un ajuste usa solo la partición de ajuste. Otra corrida sobre los mismos 50 casos se informa aparte, con la exposición previa declarada.
 
 La paridad con la metodología externa (44/50 de Q8_0, con el prompt del benchmark y sin este adaptador) está en el [informe de A09-1 §2.20](a09-1-implementation-report.md#220-paridad-de-q8_0-y-sesión-de-cierre-2026-12-08), con el costo y la limpieza de la sesión.

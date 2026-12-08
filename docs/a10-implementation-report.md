@@ -1,6 +1,6 @@
 # Informe de implementación de A10
 
-> **Estado: IMPLEMENTADA; candidata `0.8.0rc1` PREPARADA y LISTA PARA REVISIÓN. No aceptada. No publicada.** La aceptación requiere el cierre de A09 (§7) y el acta del usuario. Toda la evidencia es local (macOS, Linux en Docker, Compose en Docker); **GitHub Actions no se ejecutó**. La inferencia de las pruebas es **simulada** (mock de A03 o un `llama-server` falso): nada de este informe mide el modelo. Las mediciones con GPU real son de A09, posteriores a esta candidata (§7).
+> **Estado: IMPLEMENTADA; candidata `0.8.0rc1` PREPARADA y LISTA PARA REVISIÓN. No aceptada. No publicada.** A09 ya está cerrada (§7); falta el acta del usuario sobre A10. Toda la evidencia es local (macOS, Linux en Docker, Compose en Docker); **GitHub Actions no se ejecutó**. La inferencia de las pruebas es **simulada** (mock de A03 o un `llama-server` falso): nada de este informe mide el modelo. Las mediciones con GPU real son de A09, posteriores a esta candidata (§7).
 
 Especificación y matriz: [A10](features/A10-distribucion-y-despliegue-independiente.md) · decisiones: [A10-decisions](decisions/A10-decisions.md) · operación: [guía del operador](operator-guide.md).
 
@@ -101,10 +101,10 @@ Patrones (E-A10-07): claves `cce1`, bloques de clave privada, credenciales AWS (
 3. Q-A10-03/04/05: canal privado de B01, publicación y registro de imágenes (requieren autorización aparte).
 4. ~~GitHub Actions sobre la rama o el merge~~: pasó después de la entrega (§10).
 
-**A09 (condiciona la aceptación de A10; [criterios y estado](a09-plan.md#criterios-de-cierre-de-a09-registrados-en-a10-2026-12-02)), al 2026-12-08:**
+**A09 (condición cumplida: cerrada por el usuario el 2026-12-08 con los límites medidos, D-A09-15; [criterios y estado](a09-plan.md#criterios-de-cierre-de-a09-registrados-en-a10-2026-12-02)), al 2026-12-08:**
 
 1. A09-1: campaña real **aprobada** con Q8_0 en una `g6e.2xlarge`, con la limpieza verificada ([informe de A09-1 §2.19 y §2.20](a09-1-implementation-report.md#219-validación-en-gpu-real-2026-12-08)). El defecto del validador que informaba `CLEANUP FAILED` durante `DELETE_IN_PROGRESS` está corregido (E-A09-55).
-2. A09-2: evaluación formal ejecutada para texto en español, con veredicto **`fail`**: tres umbrales no alcanzados ([informe de A09-2 §8](a09-2-implementation-report.md#8-evaluación-con-q8_0-en-gpu-real-2026-12-08)). Falta que el usuario decida si cierra A09 con ese límite. Inglés, DOCX y PDF siguen sin medir.
+2. A09-2: evaluación formal ejecutada para texto en español, con veredicto **`fail`**: tres umbrales no alcanzados ([informe de A09-2 §8](a09-2-implementation-report.md#8-evaluación-con-q8_0-en-gpu-real-2026-12-08)). El usuario cerró A09 con ese límite. Inglés, DOCX y PDF siguen sin medir.
 3. Q-A10-02 (S10b), abierta: decidir si la protección DOCX/PDF acepta análisis con procedencia `model`.
 
 Las corridas usaron código de `deploy/inference/` posterior a los artefactos construidos desde `ada41ca`; el paquete Python no cambió por ellas. La versión sigue siendo `0.8.0rc1`, sin publicar en PyPI. El 43/50 histórico de Q4_K_M no acredita Q8_0.

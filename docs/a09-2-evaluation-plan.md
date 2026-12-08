@@ -141,7 +141,7 @@ uv run python deploy/inference/eval/evaluate.py run \
 | Adaptador, prompt, esquema, segmentación, reconciliación | **simulada** en las pruebas; **real** con Q8_0 en las corridas del 2026-12-08 | — |
 | Errores, timeout, cancelación | **simulada**: endpoint `llama-server` falso | no ocurrieron en la corrida real |
 | Herramienta de evaluación | **simulada** en las pruebas; **real** sobre el benchmark fijado | DOCX y PDF |
-| Calidad, posiciones, largos derivados y protección de texto, en español | **real**: veredicto `fail` ([informe §8](a09-2-implementation-report.md#8-evaluación-con-q8_0-en-gpu-real-2026-12-08)) | decisión del usuario sobre el resultado |
+| Calidad, posiciones, largos derivados y protección de texto, en español | **real**: veredicto `fail` ([informe §8](a09-2-implementation-report.md#8-evaluación-con-q8_0-en-gpu-real-2026-12-08)) | — (A09 cerrada con este límite, D-A09-15) |
 | Calidad en inglés | ninguna | corpus con gold (Q-A09-10) |
 | DOCX y PDF con el modelo real | ninguna; la herramienta no los cubre | implementar §2.4 y correr (Q-A09-11) |
 | Latencia, throughput, memoria de Q8_0 en la L40S | **real** | — |
