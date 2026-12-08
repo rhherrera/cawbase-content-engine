@@ -1,12 +1,11 @@
 [build-system]
-requires = ["hatchling>=1.27"]
+requires = ["hatchling>=1.27", "hatch-fancy-pypi-readme>=25.1"]
 build-backend = "hatchling.build"
 
 [project]
 name = "cawbase-content-engine"
-dynamic = ["version"]
+dynamic = ["version", "readme"]
 description = "Independent content engine: sensitive-data analysis, text/DOCX/PDF protection and restoration, jobs and an optional HTTP service."
-readme = "README.md"
 requires-python = ">=3.13"
 # D-A10-02: own code under Apache-2.0; the wheel also ships a Noto Sans subset under OFL-1.1 (E-A10-02).
 license = "Apache-2.0 AND OFL-1.1"
@@ -71,10 +70,29 @@ dev = [
 [tool.hatch.version]
 path = "src/cawbase_content_engine/_version.py"
 
+# The package description is README.md with absolute links: PyPI resolves neither relative links nor heading anchors.
+[tool.hatch.metadata.hooks.fancy-pypi-readme]
+content-type = "text/markdown"
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.fragments]]
+path = "README.md"
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = '\]\(#([^)\s]+)\)'
+replacement = '](https://github.com/rhherrera/cawbase-content-engine#\1)'
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = '\]\((?!https?://|mailto:)([^)\s]+)\)'
+replacement = '](https://github.com/rhherrera/cawbase-content-engine/blob/main/\1)'
+
+# Fixed so that it does not follow hatchling's default: 2.4 is the first with the SPDX license expression, and
+# twine 6.2 rejects 2.5 (twine 7.0 accepts it).
 [tool.hatch.build.targets.wheel]
+core-metadata-version = "2.4"
 packages = ["src/cawbase_content_engine"]
 
 [tool.hatch.build.targets.sdist]
+core-metadata-version = "2.4"
 include = [
     "src/cawbase_content_engine", "tests", "docs", "examples", "scripts", "/README.md", "/CLAUDE.md", "pyproject.toml",
     "uv.lock", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",

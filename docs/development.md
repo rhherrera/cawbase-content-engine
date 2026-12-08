@@ -19,7 +19,7 @@ Distinguir siempre: **especificado** (documentado) ≠ **implementado** (hay có
 - Backends reales en las pruebas: PostgreSQL (15, 17 y 18 ejecutados localmente) y SQLite. Ningún test de persistencia usa dobles.
 
 ```bash
-uv sync --group dev          # entorno de desarrollo (usa uv.lock)
+uv sync --python 3.13 --group dev   # entorno de desarrollo (usa uv.lock); sin --python, uv puede elegir una versión posterior
 ```
 
 ### PostgreSQL de pruebas (descartable y aislado)

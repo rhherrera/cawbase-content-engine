@@ -174,6 +174,6 @@ verificó en A10; la última medición con Q4_K_M (43/50) es histórica y no acr
 | Imagen, Compose, análisis autenticado | verificado con un endpoint `llama-server` **simulado** |
 | Plantilla AWS (`--check`), ShellCheck | verificado localmente |
 | GPU, pesos reales, AWS real, on-premise real, calidad del modelo | **pendiente (A09)** |
-| GitHub Actions | no ejecutado |
+| GitHub Actions | pasó en `main` sobre `52af50e` (merge de A10) y `88233ae`, leído el 2026-12-07; inferencia simulada |
 
 Detalle: [informe de A10](a10-implementation-report.md).

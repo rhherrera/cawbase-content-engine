@@ -1,7 +1,8 @@
 # Contribuir
 
 `cawbase-content-engine` es un producto independiente de CAWbase: no contiene lógica de CAWbase ni conoce
-organizaciones, proyectos ni membresías. Documentación en español; identificadores de código en inglés.
+organizaciones, proyectos ni membresías. `README.md` en inglés; el resto de la documentación, en español;
+identificadores de código en inglés.
 
 ## Proceso
 
@@ -17,7 +18,7 @@ organizaciones, proyectos ni membresías. Documentación en español; identifica
 Ver [`docs/development.md`](docs/development.md). Antes de abrir un pull request:
 
 ```bash
-uv sync --group dev
+uv sync --python 3.13 --group dev
 uv run ruff check .
 uv run ruff format --check src tests examples scripts
 uv run mypy

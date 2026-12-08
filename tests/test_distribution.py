@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import zipfile
@@ -404,6 +405,20 @@ def test_a10_license_metadata_and_files(artifacts):  # AC-A10-01, AC-A10-05
         assert f in s, f
     assert not any(n.startswith(("deploy/inference/", "experiments/")) for n in s)
     assert "docs/STAGE_3_PLAYBOOK.md" not in s
+
+
+def test_package_description_is_ready_for_pypi(artifacts):
+    import tarfile
+
+    with zipfile.ZipFile(artifacts["wheel"]) as z:
+        wheel_meta = z.read(next(n for n in z.namelist() if n.endswith(".dist-info/METADATA"))).decode()
+    with tarfile.open(artifacts["sdist"]) as t:
+        sdist_meta = t.extractfile(next(n for n in t.getnames() if n.endswith("/PKG-INFO"))).read().decode()  # type: ignore[union-attr]
+    for meta in (wheel_meta, sdist_meta):
+        headers, _, description = meta.partition("\n\n")
+        assert "Metadata-Version: 2.4" in headers and "Description-Content-Type: text/markdown" in headers
+        links = re.findall(r"\]\(([^)\s]+)\)", description)
+        assert len(links) > 50 and not [link for link in links if not link.startswith("https://")]
 
 
 B01_PROFILES = {

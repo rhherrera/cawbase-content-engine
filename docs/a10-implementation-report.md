@@ -99,7 +99,7 @@ Patrones (E-A10-07): claves `cce1`, bloques de clave privada, credenciales AWS (
 1. Revisión de esta evidencia por el usuario y acta (AC-A10-23).
 2. Q-A10-01: habilitar el informe privado de vulnerabilidades de GitHub (hoy deshabilitado) o definir otro canal privado.
 3. Q-A10-03/04/05: canal privado de B01, publicación y registro de imágenes (requieren autorización aparte).
-4. GitHub Actions sobre la rama o el merge (no ejecutado).
+4. ~~GitHub Actions sobre la rama o el merge~~: pasó después de la entrega (§10).
 
 **A09 (bloquean la aceptación de A10; [plan de A09](a09-plan.md#criterios-de-cierre-de-a09-registrados-en-a10-2026-12-02)):**
 
@@ -156,3 +156,22 @@ Un merge, el smoke simulado de este informe o el 43/50 histórico de Q4_K_M no a
 - La prueba de A09-1 que vigila identificadores reales necesita `git ls-files`: falla en las instantáneas de Docker sin `.git` (matriz Linux y piso de SQLite). Corregirla cambiaría el sdist y llevaría a `0.8.0rc2`; queda registrada.
 - La matriz Linux corrió sobre `d053c3a`; `543aa35` y `ada41ca` solo cambian la guía de `deploy/service/`, el patrón del sdist y el builder (sin código del paquete), y la candidata se verificó además en macOS (§3, §4).
 - ShellCheck informa advertencias preexistentes (SC2164) en `scripts/linux_inner.sh` y `scripts/sqlite_floor_inner.sh`, no modificados en A10; los scripts de `deploy/` y `scripts/compose_smoke.sh` están limpios.
+
+## 10. Revisión para open source (2026-12-07)
+
+Rama `docs/open-source`, desde `main` en `88233ae`. Documentación, metadatos del build (`pyproject.toml`) y pruebas (`tests/test_a06_docs.py` ahora exige en el README la versión vigente, no la de A06; `tests/test_distribution.py` comprueba la descripción del paquete). Sin cambios en el código del paquete. §1 a §9 describen la entrega original y no se reescribieron, salvo el punto 4 de §7.
+
+- **README** en inglés. Sus comandos se ejecutaron en macOS con Python 3.13: inicio rápido y recorrido de texto, DOCX y PDF en un clon limpio; ejemplo de librería instalado con uv y con pip, desde la wheel y desde Git fijado a `88233ae`; servicio HTTP en loopback con una petición autenticada. Detección simulada.
+- **GitHub Actions** (leído con la API): pasó en `main` sobre `52af50e` (merge de A10) y sobre `88233ae`. No mide el modelo.
+- **Candidata.** El README forma parte de los metadatos de la wheel y del sdist. Lo construido desde esta rama dice `0.8.0rc1`, pero no es la candidata de §3 ni tiene sus hashes: publicar desde aquí requiere el siguiente RC (D-A10-01).
+- **Licencias.** `LICENSE` es idéntica al texto publicado por Apache; `NOTICE`, `OFL.txt` y los metadatos coinciden; las dependencias resueltas ese día ya figuran en `THIRD_PARTY_NOTICES.md`.
+- **Metadatos para PyPI (E-A10-09).** El build fija `Metadata-Version: 2.4`; antes seguía el valor por defecto de `hatchling` (2.5), que twine 6.2 rechaza y twine 7.0 acepta. La descripción del paquete es el README con enlaces absolutos a GitHub, porque PyPI no resuelve los relativos ni las anclas de sección. `twine check --strict` pasa en la wheel y el sdist con ambas versiones de twine; una prueba `-m dist` vigila el formato y los enlaces. No se subió nada a PyPI ni a TestPyPI.
+- **Estado del repositorio en GitHub** (API): ya es **público**; sin tags ni releases; el informe privado de vulnerabilidades sigue deshabilitado (Q-A10-01).
+
+Auditoría (patrones de E-A10-07, más rutas locales, otros tokens y direcciones IP privadas), sin registrar valores:
+
+| Objeto | Hallazgos nuevos respecto de §6 |
+|---|---|
+| Árbol versionado | Ruta del directorio personal del equipo de desarrollo (incluye el nombre de usuario local) en `experiments/a08/outputs/macos-run.log`, `experiments/a08/outputs/stage2b-macos-run.log` y `experiments/a08/outputs/stage2b-macos-run1/run.log`. No es una credencial; no entra en los artefactos |
+| Wheel, sdist y paquete de despliegue | Ninguno; `audit_artifacts.py`: 0 hallazgos |
+| Historial publicado (ramas remotas) | Las mismas rutas; correos de autoría en los metadatos de los commits (uno personal y otro con el nombre del equipo). Ninguna credencial. El resto coincide con §6 y D-A10-06; no se reescribió nada |

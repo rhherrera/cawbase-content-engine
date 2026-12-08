@@ -1,6 +1,6 @@
 # A10 — Registro de decisiones
 
-> **Estado: revisión 3 — A10 implementada; candidata `0.8.0rc1` preparada, no aceptada ni publicada.** Decisiones aprobadas por el usuario en el encargo del 2026-12-02 (D-A10-01 a 05) y después de la entrega (D-A10-06); elecciones técnicas E-A10-01 a 08 (no son decisiones de producto) y cuestiones Q-A10-01 a 07 (Q-A10-06 cerrada por D-A10-06).
+> **Estado: revisión 4 — A10 implementada; candidata `0.8.0rc1` preparada, no aceptada ni publicada.** Decisiones aprobadas por el usuario en el encargo del 2026-12-02 (D-A10-01 a 05) y después de la entrega (D-A10-06); elecciones técnicas E-A10-01 a 09 (no son decisiones de producto) y cuestiones Q-A10-01 a 07 (Q-A10-06 cerrada por D-A10-06).
 >
 > - **Documentos.** Alcance y matriz: [especificación de A10](../features/A10-distribucion-y-despliegue-independiente.md); evidencia: [informe de A10](../a10-implementation-report.md); operación: [guía del operador](../operator-guide.md).
 
@@ -13,6 +13,7 @@ Categorías (no mezclarlas): **decisiones aprobadas** (§2, solo las cambia el u
 | 1 | Especificación de A10 en `feature/a10-independent-release` desde `main` en `2c531fd` (merge del PR #15, que incluye la corrección de `score` `dc7842e`; `git fetch origin` sin cambios posteriores). D-A10-01 a 05 registran lo que el usuario fijó en el encargo. |
 | 2 | Implementación en la misma sesión: §3 (E-A10-01 a 08) y §4 (Q-A10-01 a 07). |
 | 3 | D-A10-06 (decisión del usuario sobre el hallazgo de Q-A10-06): el historial publicado se deja como está. Solo documentación; la candidata `0.8.0rc1` (construida desde `ada41ca`) no cambia. |
+| 4 | Revisión para open source (2026-12-07): E-A10-09 y estado de Q-A10-04. Sin decisiones nuevas. |
 
 ## 1. Base
 
@@ -43,6 +44,7 @@ Categorías (no mezclarlas): **decisiones aprobadas** (§2, solo las cambia el u
 | E-A10-06 | **Recorrido y fixtures** en `scripts/`: los fixtures del mock se derivan con los extractores internos del motor (`documents.docx.extract`, `documents.pdf_extract.extract`) solo para producir la salida simulada esperada; el flujo usa únicamente la API pública. |
 | E-A10-07 | **Auditoría de secretos** por patrones (claves `cce1`, bloques de clave privada, credenciales AWS, tokens de GitHub/Slack/HF, ARN con cuenta, ids de VPC/subred/instancia, perfil AWS local, correo del titular, URLs de conexión con contraseña) sobre el árbol, los artefactos y las líneas añadidas del historial; solo se informan conteos y ubicaciones, nunca valores. |
 | E-A10-08 | **Inventario de licencias** por perfil con `scripts/license_inventory.py` (entornos descartables; metadatos y bibliotecas nativas incluidas en las wheels de terceros). |
+| E-A10-09 | **Metadatos para PyPI** (2026-12-07). `core-metadata-version = "2.4"` en la wheel y el sdist, y descripción generada desde `README.md` con `hatch-fancy-pypi-readme` (MIT, solo dependencia de build): los enlaces relativos y las anclas pasan a URL absolutas de GitHub (`main`). El README del repositorio conserva los relativos. |
 
 ## 4. Cuestiones abiertas y pendientes
 
@@ -51,7 +53,7 @@ Categorías (no mezclarlas): **decisiones aprobadas** (§2, solo las cambia el u
 | Q-A10-01 | **Canal privado de vulnerabilidades.** El informe privado de GitHub está **deshabilitado** en el repositorio (API de GitHub, 2026-12-02). Habilitarlo es un cambio de configuración de GitHub que requiere al usuario. `SECURITY.md` lo declara pendiente. | abierta (usuario) |
 | Q-A10-02 | **Regla S10b de A07/A08.** La protección DOCX/PDF acepta solo análisis con procedencia `mock`; con `llama-server` falla con `analysis_provenance_unsupported`. `0.8.0rc1` la conserva; habilitarla es decisión del usuario dentro de A09-2 o de una feature posterior. | abierta (usuario, A09-2) |
 | Q-A10-03 | **Proveedor del canal privado de artefactos de B01** (D-A10-03). | abierta (usuario) |
-| Q-A10-04 | **Publicación pública** y nombre en PyPI (no verificado). | abierta (usuario) |
+| Q-A10-04 | **Publicación pública** y nombre en PyPI. El 2026-12-07 el nombre no existía en PyPI (404); no está reservado. | abierta (usuario) |
 | Q-A10-05 | **Registro de imágenes**: la imagen de referencia se construye localmente; ninguna publicación autorizada. | abierta (usuario) |
 | Q-A10-06 | **Datos privados en el historial publicado.** La auditoría encontró en `main` un id de VPC y uno de subred de la cuenta del usuario (commit `503c97c`, ya retirados del árbol) y el nombre del perfil AWS local en cuatro commits de documentación (2026-11-20/24). No son credenciales; los artefactos de la entrega no los contienen. Reescribir el historial requiere la decisión del usuario; no se hizo. | **cerrada** por D-A10-06 (historial sin reescribir) |
 | Q-A10-07 | **CLI `worker`** no compone `ProtectionSetup`: los trabajos de protección DOCX/PDF necesitan un host Python (p. ej. `examples/worker_host.py`). Documentado; cambiar el CLI queda fuera de A10. | registrada |
