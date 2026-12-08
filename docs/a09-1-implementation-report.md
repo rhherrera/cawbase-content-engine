@@ -508,6 +508,14 @@ Checks de la validación automatizada (§2.7): `actionlint .github/workflows/a09
 
 No se ejecutaron `pytest -m dist` ni las validaciones Linux en Docker del motor (`linux_docker_validate.sh`, `sqlite_floor_validate.sh`): el paquete no cambió. GitHub Actions no se ejecutó.
 
+**Checks del cierre (2026-12-08, macOS, sobre `66fae2f` o su mismo contenido antes del commit).**
+
+- Motor, con SQLite y PostgreSQL 17 descartable: 1847 aprobadas, 16 omitidas, 0 fallos. Distribución (`-m dist`): 17 aprobadas.
+- Controlador: 341 aprobadas, 1 omitida (necesita `/proc/uptime`).
+- Sin hallazgos: ruff, formato, mypy, ShellCheck, enlaces, plantilla al día y `check` de la validación y del buscador.
+- Wheel y sdist construidos desde `66fae2f` fuera de `dist/`: `twine check --strict` pasa con twine 6.2 y 7.0; auditoría de artefactos, 0 hallazgos. No reemplazan a la candidata de A10 ni se publicaron.
+- No se ejecutaron Linux local ni GitHub Actions para estos commits.
+
 ## 6. Limitaciones
 
 - La evidencia en GPU es de `g6e.2xlarge` Spot (§2.19, §2.20). `g6e.xlarge` tiene la misma GPU, pero la mitad de RAM (32 GiB) y no completó la validación. El perfil `candidate-32k-2slot` no se midió.
