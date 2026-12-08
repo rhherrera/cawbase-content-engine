@@ -40,7 +40,7 @@ Suite del controlador (`deploy/inference/controller/tests`, 99 pruebas): reglas 
 
 ### 2.3 GPU real
 
-**Ninguna medición.** El 2026-12-07 una instancia Spot llegó a lanzarse, sin ejecutar el modelo (§2.16). Lo que sigue describe el estado de la entrega inicial: no se levantó ninguna instancia ni se ejecutó ningún modelo: la cuota de instancias G/VT es 0 vCPU (Q-A09-01, solicitud abierta) y no hay autorización de gasto (Q-A09-02). El Mac de desarrollo (M1, 16 GiB) no puede alojar los GGUF (19,4 GB Q4_K_M; 28,6 GB Q8_0). La «prueba real de inferencia estructurada» de A09-1 queda **pendiente** (§4).
+**Ninguna medición.** El 2026-12-07 una instancia Spot llegó a lanzarse, sin ejecutar el modelo (§2.16); otra cargó el modelo el 2026-12-08 (UTC), sin medición ni prueba de que estuviera en la GPU (§2.17). Lo que sigue describe el estado de la entrega inicial: no se levantó ninguna instancia ni se ejecutó ningún modelo: la cuota de instancias G/VT es 0 vCPU (Q-A09-01, solicitud abierta) y no hay autorización de gasto (Q-A09-02). El Mac de desarrollo (M1, 16 GiB) no puede alojar los GGUF (19,4 GB Q4_K_M; 28,6 GB Q8_0). La «prueba real de inferencia estructurada» de A09-1 queda **pendiente** (§4).
 
 ### 2.4 Correcciones de la revisión 1 (sobre `889e2fe`)
 
@@ -287,6 +287,35 @@ Rama `fix/a09-1-watchdog-date-format`, desde `main` en `d7ed0a1` (E-A09-61).
 | AWS real, solo lecturas | `validate-template` de `cloudformation.yaml`; esquema público de `AWS::Scheduler::Schedule` (`describe-type`) | aceptada; los permisos que pide su creación y su borrado ya están en el rol de ejecución |
 
 **No verificado.** La creación real del schedule con las fechas corregidas: `validate-template` no ejecuta el recurso. No se lanzó ni se cambió nada en AWS. Linux local y GitHub Actions no se ejecutaron para este cambio.
+
+### 2.17 Evidencia de la carga en GPU (encargo del usuario, 2026-12-08)
+
+Rama `fix/a09-1-gpu-offload-evidence`, desde `7b7a97e` (§2.16, todavía sin merge en `main`). E-A09-62 y E-A09-63.
+
+**Evidencia A (AWS real, búsqueda ejecutada por el usuario; leída de su evidencia local).** El intento 28 lanzó una `g6e.2xlarge` Spot en `us-west-2b`. El stack llegó a `CREATE_COMPLETE` con el schedule del watchdog: **las fechas de E-A09-61 quedan verificadas en AWS real**. El bootstrap instaló el runtime `b12329` (CUDA 13.5) y el Q8_0 verificado, y `llama-server` registró `model loaded`. La corrida se detuvo antes del benchmark con `no_evidence`; instancia terminada y limpieza verificada.
+
+**Causa.** El servidor corría con `verbosity = 3`, el valor por defecto. En el commit fijado, `common_log_get_verbosity` asigna el nivel 4 a los mensajes INFO de libllama, entre ellos los de `load_tensors`. La línea que exigía el validador **no podía aparecer nunca**, con GPU o sin ella. El journal se capturó completo y la expresión del parser coincide con el texto de `b12329`: no fue un recorte ni un mensaje mal interpretado. El simulador imprimía la línea sin mirar el nivel.
+
+**Qué no se puede saber del intento 28.** Si los pesos estaban en la GPU. No se guardó `nvidia-smi` ni ninguna línea de buffers, y la instancia ya no existe.
+
+**Defectos relacionados, corregidos en el mismo cambio.**
+
+- `offloaded N/N` repite lo pedido: con `--device none`, un `llama-server` real la imprime completa con todos los pesos en `CPU_Mapped`. El criterio anterior habría aprobado ese caso.
+- Sin dispositivo CUDA, `b12329` no imprime la línea: se confundía con falta de evidencia.
+- Con nivel 4, una carga puede superar los 24 000 caracteres que devuelve Run Command: las líneas se extraen en el host.
+- El nivel 4 registra los últimos cuatro caracteres de la API key: `run-server.sh` descarta esa línea.
+
+**Evidencia A (sin GPU NVIDIA ni AWS).** `llama-server` de Homebrew (`0.7.0`, build 11669, Metal; no es `b12329`) con un GGUF sintético, a través del `run-server.sh` real: nivel 3 sin líneas de carga, nivel 4 con ellas; carga parcial y `--device none` clasificadas bien; ni la clave ni el prompt en el log; parada con salida 0. Ubuntu 24.04 con systemd real en Docker local (arm64), el paquete real de la plantilla y un `llama-server` simulado: sin CUDA, `bootstrap.sh` termina antes de descargar; con CUDA, la unidad arranca, reinicia y se detiene bien con el filtro del log. La cabecera del GGUF fijado (solo lectura) da 64 bloques más la salida (65 capas) y `token_embd` de 1288 MiB.
+
+**Evidencia S (AWS simulado, macOS).** El simulador reproduce el nivel de log, el límite de Run Command y la línea de la clave. Regresiones en On-Demand y Spot: el fallo del intento 28, sin evidencia, parcial, CPU y CPU con `65/65`; cada una falla antes del benchmark, guarda el diagnóstico antes de borrar o terminar, no deja la clave en ningún archivo y verifica la limpieza y el watchdog. Además: CUDA no disponible en el bootstrap, diagnóstico ilegible que no bloquea la limpieza y 17 logs del parser.
+
+| Ambiente | Comando | Resultado |
+|---|---|---|
+| macOS | `cd deploy/inference/controller && uv run pytest -q -rs` | **324 aprobadas**, 1 omitida (guardia de inactividad: necesita `/proc/uptime`); incluye `test_aws_validation.py` (159), `test_capacity_search.py` (43) y `test_gpu_validation.py` (35) |
+| macOS | `uv run pytest -q tests/test_a09_aws_validation_local.py` | **14 aprobadas** |
+| macOS | ruff, formato y mypy; `shellcheck -S warning`; `build_template.py --check`; `check` de los dos comandos; `check_doc_links.py` | sin hallazgos; al día; 0 errores; `bad 0` |
+
+**No verificado.** En GPU real: que `check-gpu.sh` vea la L40S con las restricciones de la unidad, las líneas de `load_tensors` de `b12329` con CUDA y el reparto de memoria previsto. No se lanzó ni se cambió nada en AWS. GitHub Actions no se ejecutó para este cambio.
 
 ## 3. Trazabilidad AC-A09-1
 

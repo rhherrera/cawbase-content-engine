@@ -13,7 +13,7 @@ $FAKE_AWS_DIR/state.json, seeded by the test: identities by access key (the stan
 AWS_PROFILE in AWS_SHARED_CREDENTIALS_FILE), base stack, quota, subnets, route tables, AMIs, SSM parameters.
 Without it the fake behaves as for the GPU-validation tests (one simulated instance, text queries). Faults:
 FAKE_AWS_DEPLOY_FAIL=1 (`cloudformation deploy` of the base stack fails), FAKE_AWS_CREATE_FAIL=1 (stack
-creation fails and is deleted), FAKE_AWS_BOOTSTRAP=fail|hang, FAKE_AWS_DELETE_FAIL=1 (DELETE_FAILED, the volume
+creation fails and is deleted), FAKE_AWS_BOOTSTRAP=fail|hang|no-cuda, FAKE_AWS_DELETE_FAIL=1 (DELETE_FAILED, the volume
 stays), FAKE_AWS_OTHER_GPU=ID:TYPE:STATE (another G instance in the account), FAKE_AWS_CREATE_DELAY_S=N (CloudFormation
 finishes the creation N seconds later in a detached process, like AWS, whether or not the caller is alive),
 FAKE_AWS_KILL_CALLER_AFTER=create-stack (the caller, i.e. the runner, is SIGKILLed right after AWS accepted
@@ -462,8 +462,11 @@ def complete_creation(st: dict[str, Any], name: str) -> None:
     marks = ["bootstrap start", "model selected: qwen3.6-27b-q8_0", "weights volume mounted"]
     if mode == "ok":
         marks += ["runtime installed", "model installed and verified", "units installed; server started"]
+    if mode == "no-cuda":  # bootstrap.sh stops before the weights: check-gpu.sh found no device
+        marks += ["runtime installed", "CUDA not available, weights not downloaded: llama-server sees no CUDA device"]
     (sim_dir / "bootstrap.log").write_text("".join(f"2026-11-24T00:00:00.000Z {m}\n" for m in marks))
-    status = {"ok": "status: done", "fail": "status: error\nerrors: bootstrap.sh exit 1"}.get(mode, "status: running")
+    error = "status: error\nerrors: bootstrap.sh exit 1"
+    status = {"ok": "status: done", "fail": error, "no-cuda": error}.get(mode, "status: running")
     (sim_dir / "cloud-init-status").write_text(status + "\n")
     stack["status"] = "CREATE_COMPLETE"
 
@@ -782,7 +785,7 @@ def ssm(op: str, o: dict[str, str]) -> int:
         if field == "Status":
             print("Success" if rec["rc"] == 0 else "Failed")
         elif field == "StandardOutputContent":
-            sys.stdout.write(rec["out"])
+            sys.stdout.write(rec["out"][:24000])  # the limit of GetCommandInvocation
         else:
             sys.stdout.write(rec["err"])
         return 0

@@ -261,7 +261,34 @@ class FakeLlama:
         return Handler
 
 
+def load_log(model: str, level: int, key: str | None) -> str:
+    """What llama-server b12329 logs from its start to `model loaded` at that level. At 3, its default, nothing says
+    where the weights went. FAKE_LLAMA_OFFLOAD: "N/M" layers (65/65), "cpu" (no CUDA device: no `offloaded` line),
+    "cpu-claimed" (`offloaded 65/65` with every weight in host memory, as `--device none`) or "silent"."""
+    mode = os.environ.get("FAKE_LLAMA_OFFLOAD", "65/65")
+    out = [f"0.00.111.112 I cmn  common_param: common_params_print_info: verbosity = {level} (adjust with -lv)"]
+    if level >= 4 and key:
+        out.append(f"0.00.111.200 I srv  init_listene: api_keys: ****{key[-4:]}")
+    out.append(f"0.00.112.771 I srv    load_model: loading model '{model}'")
+    if level >= 4:
+        out += [f"0.00.113.000 I llama_model_loader: - kv {n:3d}: {'metadata ' * 20}" for n in range(200)]
+        if mode != "silent":
+            layers = "65/65" if mode == "cpu-claimed" else mode
+            on_gpu = 0 if mode.startswith("cpu") else 25972.36 * int(layers.split("/")[0]) / 65
+            if mode != "cpu":
+                out.append(f"0.00.114.000 I load_tensors: offloaded {layers} layers to GPU")
+            out.append(f"0.00.114.001 I load_tensors:   CPU_Mapped model buffer size = {27260.64 - on_gpu:8.2f} MiB")
+            if on_gpu:
+                out.append(f"0.00.114.002 I load_tensors:        CUDA0 model buffer size = {on_gpu:8.2f} MiB")
+        out += [f"0.00.115.000 I print_info: {'detail ' * 20}" for _ in range(50)]
+    return "\n".join([*out, "0.15.213.571 I srv  server_run_i: model loaded"])
+
+
 def main(argv: list[str] | None = None) -> int:
+    if "--list-devices" in (sys.argv if argv is None else argv):  # exit 0 also without devices, as the real one
+        cpu = os.environ.get("FAKE_LLAMA_OFFLOAD") == "cpu"
+        print("Available devices:\n  " + ("(none)" if cpu else "CUDA0: NVIDIA L40S (45589 MiB, 45020 MiB free)"))
+        return 0
     ap = argparse.ArgumentParser()
     ap.add_argument("-m", "--model", required=True)
     ap.add_argument("-a", "--alias", default="model")
@@ -270,6 +297,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-c", "--ctx-size", type=int, default=8192)
     ap.add_argument("-np", "--parallel", type=int, default=1)
     ap.add_argument("--api-key-file")
+    ap.add_argument("-lv", "--verbosity", type=int, default=3)
     args, _unknown = ap.parse_known_args(argv)
     if not os.path.exists(args.model):
         print("model file not found", file=sys.stderr)
@@ -287,8 +315,8 @@ def main(argv: list[str] | None = None) -> int:
         host=args.host,
         port=args.port,
     ).start()
-    # what llama.cpp's load_tensors prints per model load (FAKE_LLAMA_OFFLOAD="40/65" simulates a partial offload)
-    print(f"load_tensors: offloaded {os.environ.get('FAKE_LLAMA_OFFLOAD', '65/65')} layers to GPU", flush=True)
+    level = int(os.environ.get("FAKE_LLAMA_LOG_LEVEL", args.verbosity))  # "3": the server as it ran before -lv 4
+    print(load_log(args.model, level, key), flush=True)
     print(f"fake llama-server listening on {fake.base_url}", flush=True)
     stop = threading.Event()
     import signal

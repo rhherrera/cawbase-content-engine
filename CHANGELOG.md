@@ -24,6 +24,10 @@ de los artefactos ya construidos de `0.8.0rc1`.
   `CLEANUP FAILED`.
 - Las fechas del watchdog de `a09-aws-validation` llevan milisegundos (`yyyy-MM-ddTHH:mm:ss.SSSZ`), como exige
   `AWS::Scheduler::Schedule`. Sin ellos, CloudFormation deshacía el stack con la instancia ya lanzada.
+- El servidor de inferencia registra dónde quedan los pesos (`-lv 4`, sin la línea que muestra el final de la API key)
+  y la validación exige verlos en buffers CUDA, además de `offloaded N/N`. Con el nivel anterior esa evidencia no
+  podía aparecer. Si la carga no queda probada en GPU, se guarda `gpu-diagnostic.txt` antes de la limpieza.
+- El primer arranque en AWS falla antes de descargar los pesos si `llama-server` no ve un dispositivo CUDA.
 
 ## [0.8.0rc1] — candidata de A10 (preparada; no aceptada ni publicada)
 

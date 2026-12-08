@@ -11,14 +11,15 @@ from the operator machine (standard library only). Reproducible sequence:
      readiness and the job succeeded with a structured result;
   2. host evidence through SSM (host facts, boot timeline of this cold start); the served artifact must be the
      manifest's AWS target (model id, file, alias, size and SHA-256 of its verification record), or the run fails;
-     the server journal of this boot is saved and every model load in it must say `offloaded N/N layers to GPU`
-     (all weights on the GPU, D-A09-08), or the run fails;
+     the server log of this boot is saved and every model load in it must prove that the weights are on the GPU
+     (D-A09-08; gpu_offload: `offloaded N/N layers` and the CUDA buffers), or the run saves gpu-diagnostic.txt
+     (nvidia-smi, server log, parser result) and fails;
   3. profile campaign while the instance is up (controller stopped so it cannot idle-stop under the measurements):
      per profile, `load` (switch + restart, memory sampled ON the host), `limits`, every expected run (`c1`; `cN`
      for N slots; `overload` for the first, reference profile; memory on the host) and the verdict over ALL of them:
      a measurement that ran and failed leaves a `status: failed` record, never a gap; the campaign stops at the first
      profile that does not pass (D-A09-05: escalate to the user);
-     after the campaign the journal is saved again and every load of the campaign must have offloaded all layers;
+     after the campaign the log is saved again and every load of the campaign must prove the same;
   4. while the instance is still `running`: restore the original profile in server.env through Run Command and
      verify it (`switch-profile.sh --current`); it takes effect at the next start;
   5. final stop through the controller (`stop --wait`: pause, drain, stop);
@@ -44,7 +45,7 @@ touched); 130 interrupted (instance verified stopped); 4 CLEANUP FAILED: the ins
 Every measurement sends and requires the served alias (`--model`); parity.sh gets it and the artifact record.
 
 Tool overrides (tests only): CCE_AWS_BIN, CCE_HOST_SRC, CCE_HOST_SUDO, CCE_POLL_S, CCE_MEASURE_SCRIPT, CCE_MANIFEST,
-CCE_SERVER_LOG_CMD (host command that prints the server log of this boot; default journalctl).
+CCE_SERVER_LOG_CMD (read on the host by gpu-evidence.sh: prints the server log of this boot; default journalctl).
 """
 
 from __future__ import annotations
@@ -60,6 +61,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -71,13 +73,23 @@ SSM_RUN = BENCH / "ssm-run.sh"
 PROFILES_DIR = DEPLOY / "server" / "profiles"
 MANIFEST = DEPLOY / "manifest.json"
 DEFAULT_PROFILES = "reference-8k-1slot candidate-16k-1slot candidate-16k-2slot"
-SERVER_LOG_CMD = "journalctl -u cce-inference -b --no-pager -o short-iso"
 SPOT_NOT_COVERED = [
     "EC2 start requested by demand (the Spot Instance was already running)",
     "cold start from a stopped instance (boot and model load from the persistent volume)",
     "controlled stop by the controller (a one-time Spot Instance can only be terminated)",
 ]
-OFFLOAD = re.compile(r"offloaded (\d+)/(\d+) layers to GPU")  # llama.cpp load_tensors, one line per model load
+# what llama-server logs per model load (b12329; the same patterns as bench/gpu-evidence.sh `loads`)
+LOAD_START = re.compile(r"load_model: loading model ")
+OFFLOAD = re.compile(r"load_tensors: offloaded (\d+)/(\d+) layers to GPU")
+BUFFER = re.compile(r"load_tensors:\s+(\S+) model buffer size =\s*([\d.]+) MiB")
+CUDA_BUFFER = re.compile(r"CUDA\d+")  # not CUDA_Host: pinned host memory
+LOADED = re.compile(r": model loaded\s*$", re.M)
+VERBOSITY = re.compile(r"verbosity = (\d+)")
+LOAD_LOG_LEVEL = 4  # llama.cpp logs load_tensors at 4 (trace) and its default is 3 (run-server.sh: -lv 4)
+OFFLOAD_STATUS = ("cpu_fallback", "partial", "no_evidence", "verified")  # worst first
+# llama.cpp always keeps the input layer in host memory: token_embd, 1288 of 27261 MiB (4.7%) in the pinned Q8_0
+HOST_WEIGHTS_MAX = 0.10
+EVIDENCE_MAX = 20000  # gpu-evidence.sh cuts its output here
 
 
 class Interrupted(BaseException):
@@ -128,17 +140,82 @@ def aws_target_model() -> tuple[str, dict[str, Any]]:
     return model_id, m["models"][model_id]
 
 
-def gpu_offload(text: str) -> dict[str, Any]:
-    """GPU offload evidence of a server log: every model load must report `offloaded N/N layers to GPU`."""
-    loads = [(int(a), int(b)) for a, b in OFFLOAD.findall(text)]
-    full = bool(loads) and all(a == b for a, b in loads)
-    return {
-        "loads": len(loads),
-        "offloaded": [f"{a}/{b}" for a, b in loads],
-        "all_layers_on_gpu": full,
-        "status": "no_evidence" if not loads else ("verified" if full else "partial"),
-        "lines": [ln.strip()[-200:] for ln in text.splitlines() if OFFLOAD.search(ln)][:20],
+def _load_verdict(lines: list[str]) -> tuple[str, str, dict[str, Any]]:
+    """One model load of the server log: (status, reason, what its lines say)."""
+    text = "\n".join(lines)
+    layers = [(int(a), int(b)) for a, b in OFFLOAD.findall(text)]
+    buffers = [(name, float(mib)) for name, mib in BUFFER.findall(text)]
+    gpu = sum(mib for name, mib in buffers if CUDA_BUFFER.fullmatch(name))
+    host = sum(mib for _, mib in buffers) - gpu
+    seen = {
+        "offloaded": [f"{a}/{b}" for a, b in layers],
+        "gpu_mib": round(gpu, 2),
+        "host_mib": round(host, 2),
+        "loaded": bool(LOADED.search(text)),
     }
+    if buffers and not gpu:
+        return "cpu_fallback", "every weight is in host memory, none in a CUDA buffer", seen
+    if any(a != b or not b for a, b in layers):
+        return "partial", f"layers on the GPU: {', '.join(seen['offloaded'])}", seen
+    if host > HOST_WEIGHTS_MAX * (gpu + host):
+        return "partial", f"{host:.0f} MiB of weights in host memory, {gpu:.0f} MiB on the GPU", seen
+    wanted = (("`offloaded N/N`", layers), ("`CUDA model buffer size`", buffers), ("`model loaded`", seen["loaded"]))
+    missing = [name for name, found in wanted if not found]
+    if missing:
+        return "no_evidence", f"the load has no {' and no '.join(missing)} line", seen
+    return "verified", "", seen
+
+
+def gpu_offload(text: str) -> dict[str, Any]:
+    """Where the weights of every model load of a server log are (the lines of `gpu-evidence.sh loads`). A load is
+    `verified` only with both lines of llama.cpp's load_tensors: `offloaded N/N layers to GPU`, which repeats what was
+    asked for (it says N/N also with every weight on the CPU), and the sizes of the buffers the weights are in: CUDA,
+    and no more host memory than the input layer needs. The result is the worst of the loads: cpu_fallback, partial,
+    no_evidence, verified. A load that was cut before `model loaded` counts only if it was not going to the GPU."""
+    loads: list[list[str]] = [[]]
+    for line in text.splitlines():
+        if LOAD_START.search(line):
+            loads.append([])
+        loads[-1].append(line)
+    if not any(OFFLOAD.search(x) or BUFFER.search(x) or LOADED.search(x) for x in loads[0]):
+        loads.pop(0)  # what the server logs before its first load
+    verdicts = [_load_verdict(x) for x in loads]
+    judged = [
+        v for n, v in enumerate(verdicts, 1) if v[2]["loaded"] or n == len(verdicts) or v[0] in OFFLOAD_STATUS[:2]
+    ]
+    status, reason, _ = min(judged, key=lambda v: OFFLOAD_STATUS.index(v[0]), default=("no_evidence", "", {}))
+    levels = [int(x) for x in VERBOSITY.findall(text)]
+    if not judged:
+        reason = "the log has no model load"
+    if status == "no_evidence" and levels and min(levels) < LOAD_LOG_LEVEL:
+        reason += f"; the server ran with log level {min(levels)} and load_tensors is logged at {LOAD_LOG_LEVEL}"
+    if len(text) >= EVIDENCE_MAX and status == "verified":
+        status, reason = "no_evidence", "the load lines were cut: later loads are unknown"
+    return {
+        "loads": len(judged),
+        "unfinished_loads": len(verdicts) - len(judged),
+        "offloaded": [x for v in judged for x in v[2]["offloaded"]],
+        "gpu_mib": [v[2]["gpu_mib"] for v in judged],
+        "host_mib": [v[2]["host_mib"] for v in judged],
+        "log_levels": sorted(set(levels)),
+        "all_layers_on_gpu": status == "verified",
+        "status": status,
+        "reason": reason,
+        "lines": [x.strip()[-200:] for x in text.splitlines() if OFFLOAD.search(x) or BUFFER.search(x)][:40],
+    }
+
+
+def gpu_diagnostic(why: str, offload: dict[str, Any] | None, read: Callable[[str], str]) -> str:
+    """The bounded diagnostic of a host whose weights are not proven to be on the GPU: the parser's result, then
+    nvidia-smi and the server log, both read with `read(mode)` (gpu-evidence.sh). A part that cannot be read says so:
+    it never hides the failure that asked for it, nor delays the cleanup beyond the two reads."""
+    parts = [f"=== failure\n{why}", "=== parser result\n" + json.dumps(offload, indent=2)]
+    for mode, title in (("diagnostic", ""), ("log", "=== server log\n")):
+        try:
+            parts.append(title + read(mode))
+        except Exception as exc:  # noqa: BLE001 - recorded in the diagnostic
+            parts.append(f"=== {mode}: unavailable\n{exc}")
+    return "\n\n".join(parts) + "\n"
 
 
 def _raise_interrupted(signum: int, _frame: Any) -> None:
@@ -448,17 +525,23 @@ class Validation:
         self.server_log("job-cycle", strict=True)
 
     def server_log(self, name: str, *, strict: bool) -> dict[str, Any]:
-        """Save the server journal of this boot (server-journal-NAME.log) and its GPU offload evidence; strict: a
-        load that did not put every layer on the GPU, or no load line at all, fails the validation."""
-        cmd = os.environ.get("CCE_SERVER_LOG_CMD", SERVER_LOG_CMD)
-        assert self.a.instance_id
-        r = self.run([str(SSM_RUN), self.a.instance_id, cmd, "120"], timeout=300, check=strict)
-        (self.ev / f"server-journal-{name}.log").write_text(r.stdout, encoding="utf-8")
-        offload = gpu_offload(r.stdout) if r.returncode == 0 else {"status": "unavailable", "error": r.stderr[-300:]}
+        """Save the server log of this boot (server-journal-NAME.log) and where the weights of its loads are
+        (gpu-offload-NAME.json); strict: anything but `verified` saves gpu-diagnostic.txt, while the instance is still
+        there, and fails the validation."""
+        offload: dict[str, Any]
+        try:
+            offload = gpu_offload(self.on_host("bench/gpu-evidence.sh", "loads", timeout=60))
+            log = self.on_host("bench/gpu-evidence.sh", "log", timeout=60)
+            (self.ev / f"server-journal-{name}.log").write_text(log, encoding="utf-8")
+        except (ValidationFailed, subprocess.TimeoutExpired) as exc:
+            offload = {"status": "unavailable", "all_layers_on_gpu": False, "reason": str(exc)[-300:]}
         self.save(f"gpu-offload-{name}.json", offload)
         self.summary["steps"].setdefault("gpu_offload", {})[name] = offload
-        if strict and not offload.get("all_layers_on_gpu"):
-            raise ValidationFailed(f"GPU offload ({name}): not every layer of every load is on the GPU: {offload}")
+        if strict and not offload["all_layers_on_gpu"]:
+            why = f"GPU offload ({name}): {offload['status']}: {offload['reason']}"
+            text = gpu_diagnostic(why, offload, lambda m: self.on_host("bench/gpu-evidence.sh", m, timeout=120))
+            (self.ev / "gpu-diagnostic.txt").write_text(text, encoding="utf-8")
+            raise ValidationFailed(f"{why} (gpu-diagnostic.txt)")
         self.log(f"GPU offload ({name}): {offload['status']} {offload.get('offloaded')}")
         return offload
 

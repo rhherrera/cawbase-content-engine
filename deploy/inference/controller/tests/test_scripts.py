@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -56,6 +57,7 @@ def test_run_server_command_line_is_the_reference_profile(tmp_path: Path, fake_m
         "--reasoning-budget 512",
         "--metrics",
         "--no-webui",
+        "-lv 4",  # the level at which llama.cpp logs where the weights went
         f"--alias {Q8}",
         "-m " + fake_model["path"],
     ):
@@ -65,6 +67,37 @@ def test_run_server_command_line_is_the_reference_profile(tmp_path: Path, fake_m
         sh(str(SERVER / "run-server.sh"), "--print-command", env={"CCE_SERVER_ENV": str(two)}).stdout.split()
     )
     assert "-c 16384" in joined and "--parallel 2" in joined
+
+
+def test_the_server_log_has_the_load_lines_and_not_the_end_of_the_api_key(tmp_path: Path, fake_model: dict[str, str]):
+    """Level 4 also logs `api_keys: ****<last 4>`: run-server.sh drops that line only, the server keeps the PID systemd
+    watches, and the filter passes the last lines and ends with it even when the whole group gets the signal."""
+    env = {**os.environ, "CCE_SERVER_ENV": str(server_env(tmp_path, fake_model["path"], free_port()))}
+    env["CCE_MANIFEST"] = fake_model["manifest"]
+    log = tmp_path / "out.log"
+    with log.open("wb") as fh:
+        p = subprocess.Popen(
+            [str(SERVER / "run-server.sh")], stdout=fh, stderr=subprocess.STDOUT, env=env, start_new_session=True
+        )
+    end = time.monotonic() + 30
+    while "listening on" not in log.read_text() and time.monotonic() < end:
+        time.sleep(0.1)
+    os.killpg(p.pid, signal.SIGTERM)
+    assert p.wait(timeout=15) == 0
+    text = log.read_text()
+    assert "offloaded 65/65 layers to GPU" in text and "CUDA0 model buffer size" in text and "listening on" in text
+    assert "verbosity = 4" in text and "api_keys" not in text
+
+
+@pytest.mark.parametrize("offload", ["65/65", "cpu"])
+def test_check_gpu_needs_a_cuda_device(tmp_path: Path, fake_model: dict[str, str], offload: str):
+    """`llama-server --list-devices` exits 0 with and without devices: check-gpu.sh reads the list."""
+    env = {"CCE_SERVER_ENV": str(server_env(tmp_path, fake_model["path"], 8080)), "FAKE_LLAMA_OFFLOAD": offload}
+    r = sh(str(SERVER / "check-gpu.sh"), env=env, check=False)
+    if offload == "cpu":
+        assert r.returncode == 1 and "llama-server sees no CUDA device (exit 0)" in r.stdout and "(none)" in r.stdout
+    else:
+        assert r.returncode == 0 and r.stdout.strip().startswith("CUDA0: NVIDIA L40S")
 
 
 @pytest.mark.parametrize("target", ["aws-q8_0", "onprem-legacy-q4km"])

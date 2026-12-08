@@ -66,9 +66,10 @@ Solo un **sondeo completo** (alias + canario) produce una readiness **verificada
 
 ### 2.3 Perfiles del servidor
 
-`run-server.sh` construye siempre: `-m <CCE_MODEL_PATH> --alias <CCE_MODEL_ALIAS> --host … --port 8080 -c <total> --parallel <slots> -ngl all --fit off --reasoning on --reasoning-format deepseek --reasoning-budget 512 --api-key-file … --metrics --no-webui`.
+`run-server.sh` construye siempre: `-m <CCE_MODEL_PATH> --alias <CCE_MODEL_ALIAS> --host … --port 8080 -c <total> --parallel <slots> -ngl all --fit off --reasoning on --reasoning-format deepseek --reasoning-budget 512 --api-key-file … --metrics --no-webui -lv 4`.
 
 - `--fit off` es una **diferencia deliberada** con la referencia: en `b12329` `--fit` está activo por defecto y ajusta los argumentos no fijados para entrar en memoria; apagado, un perfil que no entra en la VRAM **falla de forma explícita** en lugar de derivar a CPU o reducir el contexto en silencio (E-A09-04).
+- `-lv 4` es necesario para saber dónde quedaron los pesos: `b12329` registra las líneas de `load_tensors` en el nivel 4 y su valor por defecto es 3 (E-A09-62). El nivel 4 no registra prompts ni respuestas (el 5 sí: no usarlo), pero sí los últimos cuatro caracteres de la API key: `run-server.sh` descarta esa línea antes de que llegue al journal.
 - Perfiles (`deploy/inference/server/profiles/`): `reference-8k-1slot` (predeterminado inicial; idéntico a la referencia) y candidatos **pendientes de medición** `candidate-16k-1slot`, `candidate-16k-2slot` (2 × 8192) y `candidate-32k-2slot` (2 × 16384). El predeterminado definitivo se elige con las mediciones de §6.
 
 ## 3. Controlador
@@ -129,7 +130,7 @@ Plantilla [`deploy/inference/aws/cloudformation.yaml`](../deploy/inference/aws/c
 - **Endpoint privado**: grupo de seguridad sin SSH; el puerto 8080 solo admite el grupo de seguridad del controlador/workers o una CIDR privada. Salida 443 (GitHub, Hugging Face, APIs de AWS) y 80 (espejos de Ubuntu para `libgomp1`). La IP privada principal no cambia entre paradas y arranques (salida `EndpointUrl`).
 - **Arranque del servidor al iniciar EC2**: `cce-inference.service` (systemd, habilitado) ejecuta `run-server.sh`; trae la API key de SSM Parameter Store (SecureString) en cada arranque.
 - **Guardia de la instancia** (`cce-inference-idle-guard.timer`, cada 5 min): apaga (detiene) el host tras 120 min sin cambios en los contadores de tokens ni solicitudes en curso. Es un respaldo ante un controlador caído; `/health` no lo afecta.
-- **Primer arranque** (`bootstrap.sh`, idempotente): monta el volumen, instala `libgomp1` si falta, instala el runtime y el modelo verificados, escribe `server.env`, instala las unidades y registra marcas de tiempo en `/var/lib/cce-inference/bootstrap.log`.
+- **Primer arranque** (`bootstrap.sh`, idempotente): monta el volumen, instala `libgomp1` si falta, instala el runtime verificado, comprueba que `llama-server` vea un dispositivo CUDA (`check-gpu.sh`, con el usuario y las restricciones de la unidad; si no lo ve, termina con error **antes de descargar los pesos**), instala el modelo verificado, escribe `server.env`, instala las unidades y registra marcas de tiempo en `/var/lib/cce-inference/bootstrap.log`.
 - **Límite del *user data*** (16 KiB en bruto): `build_template.py` incluye en el paquete un `manifest.json` reducido al modelo del destino AWS (mismos id, archivo, URL, tamaño y SHA-256, generado del manifiesto completo) y quita a los scripts empaquetados su cabecera de documentación (el código no cambia; la documentación está en el repositorio). Calcula el *user data* con los valores más largos que admiten los parámetros (`ApiKeyParameterName` ≤ 256, `GuardIdleMinutes` ≤ 1440) y falla si supera el límite; `--report` lo muestra (hoy 13 849 de 16 384 bytes).
 
 ### 4.1 Permisos
@@ -192,7 +193,16 @@ Desde la máquina del operador, con herramientas reemplazables para la prueba si
 
 **Siempre** (también ante fallo, Ctrl-C, SIGTERM o SIGHUP, con las señales ignoradas durante la limpieza): se detienen los procesos de fondo; si el perfil cambió y aún no está restituido, se restituye y verifica **antes de detener**, solo si la instancia está `running` (si no, se registra `profile_restore_skipped`); un fallo de la restitución se registra y **nunca impide** la parada. Después se detiene la instancia si no lo está, se **verifica `stopped`** y se escribe `final-state.json`, que registra **por separado** el estado de EC2 (`state`, `instance_stopped`, `fallback_stop`) y el del perfil (`profile.status`: `not_changed`, `restored` o `not_restored`, con el perfil leído y cada intento). Si no queda verificada, imprime `CLEANUP FAILED` con el comando para detenerla y sale con 4. Salidas: 0 validado (todos los perfiles pasan, perfil restituido e instancia detenida); 1 falló, quedó incompleta o **el perfil no quedó restituido** (instancia detenida; nunca se declara validada); 2 rechazada sin efectos; 130 interrumpida (instancia detenida).
 
-**Carga en GPU (D-A09-08).** En el paso 3 se guarda el journal del servidor de ese arranque (`server-journal-job-cycle.log`) y, tras la campaña, otra vez (`server-journal-campaign.log`); cada carga del modelo debe decir `offloaded N/N layers to GPU` (`gpu-offload-*.json`: `verified`, `partial` o `no_evidence`). Una carga parcial o sin evidencia hace fallar la corrida. Ante fallo o interrupción, la limpieza guarda el journal si la instancia sigue encendida (`server-journal-final.log`).
+**Carga en GPU (D-A09-08).** En el paso 3 y otra vez tras la campaña, `bench/gpu-evidence.sh` extrae en el host las líneas de cada carga del modelo en ese arranque y un log acotado (`server-journal-job-cycle.log`, `server-journal-campaign.log`): Run Command devuelve como máximo 24 000 caracteres. `gpu_offload()` exige por cada carga, hasta `model loaded`, las dos líneas de `load_tensors`: `offloaded N/N layers to GPU` y los tamaños de los buffers de pesos, con los pesos en `CUDA<n>` y no más del 10 % en memoria del host (llama.cpp siempre deja ahí la capa de entrada: `token_embd`, 1288 de 27 261 MiB en el Q8_0 fijado, 4,7 %). `offloaded N/N` sola no alcanza: repite lo pedido y también aparece con todos los pesos en CPU. Resultado en `gpu-offload-*.json`:
+
+| `status` | Significado |
+|---|---|
+| `verified` | todas las cargas con las dos evidencias |
+| `partial` | alguna carga con menos capas que las del modelo o con más pesos en el host que los previstos |
+| `cpu_fallback` | alguna carga sin ningún peso en un buffer CUDA |
+| `no_evidence` | falta alguna línea (o el log se cortó); `reason` dice cuál y, si corresponde, que el nivel de log la oculta |
+
+Todo lo que no sea `verified` hace fallar la corrida y guarda antes `gpu-diagnostic.txt`, con la instancia todavía encendida: `nvidia-smi`, procesos en GPU, dispositivos, comando del servidor, dispositivos que ve `llama-server`, resultado del parser y log del servidor, acotados y sin credenciales. Ante otro fallo o una interrupción, la limpieza guarda el log si la instancia sigue encendida (`server-journal-final.log`).
 
 ### 6.3 Validación AWS desde la máquina del operador
 

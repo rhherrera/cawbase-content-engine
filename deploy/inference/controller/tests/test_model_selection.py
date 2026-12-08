@@ -123,6 +123,16 @@ def test_bundle_carries_the_q8_0_entry_and_valid_scripts(tmp_path: Path):
     assert "CCE_MODEL_ID=$MODEL" in boot and "CCE_MODEL_PATH=/srv/cce-inference/models/$MODEL_FILE" in boot
     assert "CCE_MODEL_ALIAS=$MODEL_ALIAS" in boot and '--model "$MODEL"' in boot and 'run-server.sh" --check' in boot
     assert "q4km" not in boot and "Q4_K_M" not in boot  # nothing in the AWS path names the on-premise artifact
+    # CUDA is checked after the runtime and before the weights, as the service runs (user and restrictions of the unit)
+    assert (
+        boot.index('mark "runtime installed"')
+        < boot.index("check-gpu.sh")
+        < boot.index("--dir /srv/cce-inference/models")
+    )
+    unit = files["server/cce-inference.service"].decode()
+    for prop in ("User=cce-inference", "NoNewPrivileges=true", "ProtectSystem=strict", "ProtectHome=true"):
+        assert f"-p {prop}" in boot and prop in unit, prop
+    assert {"server/check-gpu.sh", "bench/gpu-evidence.sh"} <= set(files)
 
 
 def test_bootstrap_needs_an_explicit_model():

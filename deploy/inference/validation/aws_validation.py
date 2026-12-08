@@ -83,6 +83,7 @@ BASE_TEMPLATE = DEPLOY / "aws" / "validation-base.yaml"
 BUILD_TEMPLATE = DEPLOY / "aws" / "build_template.py"
 GPU_VALIDATION = DEPLOY / "bench" / "gpu-validation.py"
 SSM_RUN = DEPLOY / "bench" / "ssm-run.sh"
+HOST_SRC = os.environ.get("CCE_HOST_SRC", "/opt/cce-inference/src")  # this checkout's host files; override: tests
 CONTROLLER_EXAMPLE = DEPLOY / "controller" / "controller.aws.example.toml"
 EXAMPLE_REQUEST = HERE / "request.example.json"
 
@@ -149,7 +150,6 @@ HOST_CMDS = {
     "SERVICE": "systemctl is-active cce-inference 2>&1 || true",
     "HEALTH": "curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:8080/health || true",
 }
-SERVER_LOG_CMD = "journalctl -u cce-inference -b --no-pager -o short-iso"
 # parity outputs that reproduce the private corpus content: moved out of the evidence (hash recorded)
 WITHHELD = re.compile(r"(^|/)parity-[^/]+/(evaluacion-r\d+-i\d+\.jsonl|proxy\.log)$")
 
@@ -1900,7 +1900,8 @@ class Run:
         status = self.on_host(self.host_cmd("CLOUD_INIT"), timeout=60)
         if re.search(r"status:\s*(error|degraded)", status):
             (self.ev / "cloud-init-status.txt").write_text(status, encoding="utf-8")
-            raise ValidationFailed(f"bootstrap failed on the host: {status.strip()[-300:]}")
+            last = (text.strip().splitlines() or ["no bootstrap.log"])[-1]
+            raise ValidationFailed(f"bootstrap failed on the host: {last[:600]}; {status.strip()[-300:]}")
         return False
 
     def server_healthy(self) -> bool:
@@ -1963,18 +1964,13 @@ class Run:
 
         wait_for("SSM agent online", ssm_online, boot_timeout, deadline=self.deadline)
         tl["ssm_online"] = now()
-        wait_for("bootstrap (download, SHA-256, units)", self.bootstrap_done, boot_timeout, deadline=self.deadline)
-        tl["bootstrap_done"] = now()
-        wait_for("first load of the model (/health 200)", self.server_healthy, boot_timeout, deadline=self.deadline)
-        tl["first_load_healthy"] = now()
-        (self.ev / "cloud-init-status.txt").write_text(self.on_host(self.host_cmd("CLOUD_INIT")), encoding="utf-8")
-        journal = self.on_host(os.environ.get("CCE_SERVER_LOG_CMD", SERVER_LOG_CMD), timeout=120)
-        (self.ev / "bootstrap-server-journal.log").write_text(journal, encoding="utf-8")
-        offload = gpu_offload(journal)
-        save(self.ev, "bootstrap-gpu-offload.json", offload)
-        self.record["first_load_gpu_offload"] = offload
-        if not offload["all_layers_on_gpu"]:
-            raise ValidationFailed(f"first load: not every layer on the GPU: {offload}")
+        try:
+            self.first_load(tl, boot_timeout)
+        except SpotInterrupted:
+            raise  # the instance is leaving: nothing to diagnose on it
+        except ValidationFailed as exc:
+            self.save_gpu_diagnostic(str(exc))  # the cleanup deletes the host
+            raise
         if self.spot:  # a one-time Spot Instance cannot be stopped: the validation starts with it running
             save(self.ev, "provision.json", self.record)
             log(f"step A done: {self.iid} bootstrapped, first load verified on the GPU (Spot: left running)")
@@ -1985,6 +1981,33 @@ class Run:
         tl["stopped_for_validation"] = now()
         save(self.ev, "provision.json", self.record)
         log(f"step A done: {self.iid} bootstrapped, first load verified on the GPU, instance stopped")
+
+    def gpu_evidence(self, mode: str, timeout: int = 60) -> str:
+        return self.on_host(f"{HOST_SRC}/bench/gpu-evidence.sh {mode}", timeout=timeout)
+
+    def save_gpu_diagnostic(self, why: str) -> None:
+        """gpu-diagnostic.txt, best effort: the failure that asked for it and the cleanup go on without it."""
+        offload = self.record.get("first_load_gpu_offload")
+        try:
+            text = gpu_validation_module().gpu_diagnostic(why, offload, lambda m: self.gpu_evidence(m, 120))
+            (self.ev / "gpu-diagnostic.txt").write_text(text, encoding="utf-8")
+            log("GPU diagnostic saved before the cleanup: gpu-diagnostic.txt")
+        except Exception as exc:  # noqa: BLE001 - recorded only
+            log(f"GPU diagnostic not saved: {exc}")
+
+    def first_load(self, tl: dict[str, float], boot_timeout: float) -> None:
+        """The bootstrap, the server healthy and its first load proven to be on the GPU."""
+        wait_for("bootstrap (download, SHA-256, units)", self.bootstrap_done, boot_timeout, deadline=self.deadline)
+        tl["bootstrap_done"] = now()
+        wait_for("first load of the model (/health 200)", self.server_healthy, boot_timeout, deadline=self.deadline)
+        tl["first_load_healthy"] = now()
+        (self.ev / "cloud-init-status.txt").write_text(self.on_host(self.host_cmd("CLOUD_INIT")), encoding="utf-8")
+        (self.ev / "bootstrap-server-journal.log").write_text(self.gpu_evidence("log"), encoding="utf-8")
+        offload = gpu_validation_module().gpu_offload(self.gpu_evidence("loads"))
+        save(self.ev, "bootstrap-gpu-offload.json", offload)
+        self.record["first_load_gpu_offload"] = offload
+        if not offload["all_layers_on_gpu"]:
+            raise ValidationFailed(f"first load not proven on the GPU: {offload['status']}: {offload['reason']}")
 
     # --- A'. attempts: the declared capacity sequence (primary, then alternative) or the single type ---
 
@@ -2938,14 +2961,13 @@ class Cleanup:
 # --- evidence: GPU offload, withheld outputs, redaction, summary ------------------------------------------------------
 
 
-def gpu_offload(text: str) -> dict[str, Any]:
-    """Every model load in a server log must say `offloaded N/N layers to GPU` (one definition: gpu-validation.py)."""
+def gpu_validation_module() -> Any:
+    """gpu-validation.py as a module: one definition of the GPU evidence (gpu_offload, gpu_diagnostic)."""
     spec = importlib.util.spec_from_file_location("cce_gpu_validation", GPU_VALIDATION)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    result: dict[str, Any] = mod.gpu_offload(text)
-    return result
+    return mod
 
 
 def withhold(ev: Path, dest: Path) -> list[dict[str, str]]:

@@ -719,15 +719,72 @@ def test_validation_failure_and_cleanup_are_reported_apart(cs: CiSim):
     assert claim["status"] == "failed" and claim["cleanup"] == "verified" and claim["cleanup_job"] == "verified"
 
 
-def test_partial_gpu_offload_at_first_load_fails_before_step_b(cs: CiSim):
+@pytest.mark.parametrize("option", ["on-demand", "spot"])
+@pytest.mark.parametrize(
+    ("env", "status"),
+    [
+        ({"FAKE_LLAMA_LOG_LEVEL": "3"}, "no_evidence"),  # attempt 28: loaded and listening, at the default log level
+        ({"FAKE_LLAMA_OFFLOAD": "silent"}, "no_evidence"),
+        ({"FAKE_LLAMA_OFFLOAD": "40/65"}, "partial"),
+        ({"FAKE_LLAMA_OFFLOAD": "cpu"}, "cpu_fallback"),
+        ({"FAKE_LLAMA_OFFLOAD": "cpu-claimed"}, "cpu_fallback"),  # `offloaded 65/65` with the weights in host memory
+    ],
+)
+def test_a_first_load_not_proven_on_the_gpu_fails_before_step_b(
+    cs: CiSim, option: str, env: dict[str, str], status: str
+):
+    """The server is healthy in every case. The run stops before the benchmark with the diagnostic taken while the host
+    was there (nvidia-smi, devices, server command and log, parser result), without credentials, and cleans up."""
+    doc = option_request(cs, option)
+    cs.host_reads_key_from_ssm(doc["stack"]["name"])
+    smi = cs.bin / "nvidia-smi"
+    smi.write_text("#!/bin/sh\necho 'NVIDIA L40S SIM-SMI'\n")
+    smi.chmod(0o755)
+    r = cs.run_ci(cs.write_request(doc), env={**env, "CCE_NVIDIA_SMI": str(smi)})
+    assert r.returncode == 1, r.stdout + r.stderr
+    offload = cs.evj("bootstrap-gpu-offload.json")
+    assert offload["status"] == status and offload["all_layers_on_gpu"] is False
+    out = cs.evj("outcome.json")
+    assert f"first load not proven on the GPU: {status}" in out["validation"] and "gpu_validation_exit" not in out
+    if "FAKE_LLAMA_LOG_LEVEL" in env:
+        assert "log level 3" in out["validation"]
+    diag = (cs.cievidence / "gpu-diagnostic.txt").read_text()
+    for part in ("SIM-SMI", f'"status": "{status}"', "--fit off", "devices llama-server sees", "model loaded"):
+        assert part in diag, part
+    assert "unavailable" not in diag and len(diag) < 60000
+    key = (cs.tmp / "host-api-key").read_text().strip()
+    for f in (p for p in cs.cievidence.rglob("*") if p.is_file()):
+        assert key not in f.read_text() and "api_keys" not in f.read_text(), f
+    assert "api_keys" not in (cs.tmp / "server.log").read_text()  # nor in the host's journal
+    # the diagnostic comes first, then the same cleanup; the watchdog was armed with the instance
+    sent = [" ".join(c["argv"]) for c in cs.calls()]
+    taken = next(n for n, c in enumerate(sent) if "gpu-evidence.sh diagnostic" in c)
+    assert taken < min(n for n, c in enumerate(sent) if "delete-stack" in c or "terminate-instances" in c)
+    assert cs.evj("watchdog.json")["targets"] == ["i-0sim"]
+    assert cs.evj("cleanup-run.json")["outcome"] == "verified"
+
+
+def test_no_cuda_stops_the_bootstrap_with_its_reason_and_a_diagnostic(cs: CiSim):
+    """bootstrap.sh stops before the weights when llama-server sees no CUDA device: the run says so, not only that
+    cloud-init failed, and the host's diagnostic is kept."""
+    r = cs.run_ci(cs.write_request(request()), env={"FAKE_AWS_BOOTSTRAP": "no-cuda"})
+    assert r.returncode == 1, r.stdout + r.stderr
+    out = cs.evj("outcome.json")
+    assert "CUDA not available, weights not downloaded" in out["validation"] and out["cleanup_in_run"] == "verified"
+    diag = (cs.cievidence / "gpu-diagnostic.txt").read_text()
+    assert "CUDA not available" in diag and "=== nvidia-smi" in diag and "=== parser result\nnull" in diag
+
+
+def test_a_diagnostic_that_cannot_be_read_never_blocks_the_cleanup(cs: CiSim):
     doc = request()
     cs.host_reads_key_from_ssm(doc["stack"]["name"])
-    r = cs.run_ci(cs.write_request(doc), env={"FAKE_LLAMA_OFFLOAD": "40/65"})
+    env = {"FAKE_LLAMA_OFFLOAD": "cpu", "FAKE_AWS_RUN_FAIL": "gpu-evidence.sh diagnostic"}
+    r = cs.run_ci(cs.write_request(doc), env=env)
     assert r.returncode == 1, r.stdout + r.stderr
-    assert cs.evj("bootstrap-gpu-offload.json")["status"] == "partial"
     out = cs.evj("outcome.json")
-    assert "not every layer on the GPU" in out["validation"] and "gpu_validation_exit" not in out
-    assert cs.evj("cleanup-run.json")["outcome"] == "verified"
+    assert "cpu_fallback" in out["validation"] and out["cleanup_in_run"] == "verified"  # the first failure is kept
+    diag = (cs.cievidence / "gpu-diagnostic.txt").read_text()
+    assert "=== diagnostic: unavailable" in diag and "=== server log" in diag and "CPU_Mapped" in diag
 
 
 def test_cleanup_failure_is_its_own_failure_and_keeps_the_watchdog(cs: CiSim):
