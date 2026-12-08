@@ -4,8 +4,8 @@
 > (wheel, sdist y paquete de despliegue con su manifiesto) y reúne los pasos de instalación y operación sin CAWbase.
 > Los contratos detallados siguen en sus documentos: [instalación y operación](installation-and-operations.md),
 > [despliegue de inferencia](inference-deployment.md), [validación AWS](a09-1-aws-validation-automation.md),
-> [adaptador de inferencia](inference-adapter.md). Lo que exige GPU y pesos reales está marcado **pendiente (A09)**:
-> ningún paso de esta guía con hardware real se ejecutó todavía.
+> [adaptador de inferencia](inference-adapter.md). La inferencia en AWS se validó en GPU real el 2026-12-08, con límites
+> de calidad que conviene leer antes de usarla (§5); la instalación on-premise no se probó en hardware real.
 
 ## 1. Artefactos y verificación
 
@@ -85,11 +85,16 @@ Un host embebido migra explícitamente (`await upgrade(config)` o el CLI); impor
   Con `llama-server` esos trabajos fallan con `analysis_provenance_unsupported`. La decisión es de A09-2 (Q-A10-02).
   La protección de **texto** (A06) no tiene esa restricción.
 
-## 5. Inferencia en AWS (referencia; validación real pendiente)
+## 5. Inferencia en AWS (referencia)
 
 Objetivo (D-A09-08, D-A09-11): Qwen3.6-27B **Q8_0** con todos los pesos en GPU sobre NVIDIA L40S; `g6e.xlarge` es la
-referencia inicial y `g6e.2xlarge` la alternativa ante falta de capacidad confirmada. Si solo se valida un tamaño, ese
-es el validado. Hoy **ninguno** está validado.
+referencia inicial y `g6e.2xlarge` la alternativa ante falta de capacidad confirmada. El tamaño validado es
+**`g6e.2xlarge`** ([informe de A09-1 §2.19](a09-1-implementation-report.md#219-validación-en-gpu-real-2026-12-08)).
+
+**Calidad de detección: por debajo del objetivo.** Con texto breve en español, tres umbrales no se alcanzaron, entre ellos
+el de datos de sensibilidad alta ([informe de A09-2 §8](a09-2-implementation-report.md#8-evaluación-con-q8_0-en-gpu-real-2026-12-08)).
+Algún dato sensible puede quedar en claro tras proteger: no uses esta configuración como único control. Inglés, DOCX y
+PDF no se midieron.
 
 ### 5.1 Instalación
 
@@ -132,7 +137,7 @@ Respaldo si el controlador muere: guardia de la instancia (120 min sin actividad
   borrar el stack elimina instancia y volúmenes. Tras cualquier prueba, verificá que la instancia quedó `stopped`
   (`status --json` o la consola).
 
-### 5.5 Validación con GPU real (pendiente, A09-1)
+### 5.5 Repetir la validación con GPU real
 
 La campaña corre desde la máquina del operador con su propia identidad AWS
 (`deploy/inference/bin/a09-aws-validation check | plan | setup [--apply] | run | cleanup`, [validación AWS](a09-1-aws-validation-automation.md)).
@@ -140,8 +145,7 @@ La solicitud (cuenta, red, presupuesto) y la evidencia viven **fuera** del check
 gastar: releé la cuota G/VT de la región elegida (`g6e.2xlarge` necesita 8 vCPU), desplegá el stack base de la región
 con autorización (`setup --apply`) y ejecutá `run` solo con autorización expresa del gasto.
 
-Estado al 2026-12-03: en Oregon la cuota es de 8 vCPU y el stack base está desplegado; la única corrida con ambos
-tamaños (`us-west-2c`) falló por falta de capacidad, sin lanzar GPU. El validador espera el borrado que CloudFormation
+La cuota no garantiza capacidad: EC2 rechazó muchos lanzamientos antes de aceptar uno. El validador espera el borrado que CloudFormation
 inicia tras ese rechazo y verifica que no quede nada ([limpieza](a09-1-aws-validation-automation.md#13-limpieza)). Una
 salida 5 (`CLEANUP FAILED`) significa que el plazo venció o que el borrado falló: repetí `cleanup` con la misma
 solicitud hasta que quede verificada.
@@ -149,7 +153,7 @@ solicitud hasta que quede verificada.
 Para repetir los intentos en varias zonas hasta conseguir una GPU, usá `deploy/inference/bin/a09-capacity-search
 check | plan | run` ([buscador de capacidad](a09-1-aws-validation-automation.md#12-buscador-de-capacidad)): corre en
 primer plano, con un presupuesto por sesión, y ejecuta la validación cuando EC2 acepta un lanzamiento. `run` gasta: solo
-con autorización expresa. Probado con AWS simulado.
+con autorización expresa. Así se consiguieron las instancias validadas el 2026-12-08.
 
 ## 6. Inferencia on-premise (sin AWS)
 
@@ -173,7 +177,9 @@ verificó en A10; la última medición con Q4_K_M (43/50) es histórica y no acr
 | Recorrido Python (texto, DOCX, PDF) y worker | verificado con el mock de A03 (simulado) |
 | Imagen, Compose, análisis autenticado | verificado con un endpoint `llama-server` **simulado** |
 | Plantilla AWS (`--check`), ShellCheck | verificado localmente |
-| GPU, pesos reales, AWS real, on-premise real, calidad del modelo | **pendiente (A09)** |
+| Q8_0 en GPU real sobre AWS | validado en `g6e.2xlarge` (2026-12-08), con código posterior a los artefactos de la candidata |
+| Calidad del modelo, texto en español | evaluada: **no alcanzó tres umbrales** |
+| Calidad en inglés, DOCX y PDF; on-premise en hardware real | **sin evidencia** |
 | GitHub Actions | pasó en `main` sobre `52af50e` (merge de A10) y `88233ae`, leído el 2026-12-07; inferencia simulada |
 
 Detalle: [informe de A10](a10-implementation-report.md).

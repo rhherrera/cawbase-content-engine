@@ -1,6 +1,6 @@
 # Informe de implementación de A10
 
-> **Estado: IMPLEMENTADA; candidata `0.8.0rc1` PREPARADA y LISTA PARA REVISIÓN. No aceptada. No publicada.** La aceptación requiere el cierre de A09 (§7) y el acta del usuario. Toda la evidencia es local (macOS, Linux en Docker, Compose en Docker); **GitHub Actions no se ejecutó**. La inferencia de las pruebas es **simulada** (mock de A03 o un `llama-server` falso): nada de este informe mide el modelo.
+> **Estado: IMPLEMENTADA; candidata `0.8.0rc1` PREPARADA y LISTA PARA REVISIÓN. No aceptada. No publicada.** La aceptación requiere el cierre de A09 (§7) y el acta del usuario. Toda la evidencia es local (macOS, Linux en Docker, Compose en Docker); **GitHub Actions no se ejecutó**. La inferencia de las pruebas es **simulada** (mock de A03 o un `llama-server` falso): nada de este informe mide el modelo. Las mediciones con GPU real son de A09, posteriores a esta candidata (§7).
 
 Especificación y matriz: [A10](features/A10-distribucion-y-despliegue-independiente.md) · decisiones: [A10-decisions](decisions/A10-decisions.md) · operación: [guía del operador](operator-guide.md).
 
@@ -101,22 +101,13 @@ Patrones (E-A10-07): claves `cce1`, bloques de clave privada, credenciales AWS (
 3. Q-A10-03/04/05: canal privado de B01, publicación y registro de imágenes (requieren autorización aparte).
 4. ~~GitHub Actions sobre la rama o el merge~~: pasó después de la entrega (§10).
 
-**A09 (bloquean la aceptación de A10; [plan de A09](a09-plan.md#criterios-de-cierre-de-a09-registrados-en-a10-2026-12-02)):**
+**A09 (condiciona la aceptación de A10; [criterios y estado](a09-plan.md#criterios-de-cierre-de-a09-registrados-en-a10-2026-12-02)), al 2026-12-08:**
 
-1. A09-1: campaña real (aprovisionamiento y limpieza verificados por separado, offload completo, arranque y carga, readiness, latencia, RAM/VRAM, concurrencia, saturación, drenaje y apagado) con Q8_0 en L40S; `g6e.xlarge` o, ante falta de capacidad confirmada, `g6e.2xlarge` (se nombra el tamaño validado). Requiere una corrida con capacidad disponible; los requisitos previos de Oregon ya están cumplidos (estado abajo).
-2. A09-1: corrección separada del defecto del validador que informa `CLEANUP FAILED` mientras CloudFormation sigue en `DELETE_IN_PROGRESS` (estado abajo).
-3. A09-2: aprobación de P-A09-08 a 13; corpus inglés con gold; largos por idioma; DOCX reales; PDF del benchmark dentro de A05/A08; cobertura ES/EN; criterios no automatizados; calibración, configuración congelada y tres repeticiones con Q8_0 real en una ventana de GPU planificada.
-4. Q-A10-02 (S10b), abierta para A09-2: decidir si la protección DOCX/PDF acepta análisis con procedencia `model`.
+1. A09-1: campaña real **aprobada** con Q8_0 en una `g6e.2xlarge`, con la limpieza verificada ([informe de A09-1 §2.19 y §2.20](a09-1-implementation-report.md#219-validación-en-gpu-real-2026-12-08)). El defecto del validador que informaba `CLEANUP FAILED` durante `DELETE_IN_PROGRESS` está corregido (E-A09-55).
+2. A09-2: evaluación formal ejecutada para texto en español, con veredicto **`fail`**: tres umbrales no alcanzados ([informe de A09-2 §8](a09-2-implementation-report.md#8-evaluación-con-q8_0-en-gpu-real-2026-12-08)). Falta que el usuario decida si cierra A09 con ese límite. Inglés, DOCX y PDF siguen sin medir.
+3. Q-A10-02 (S10b), abierta: decidir si la protección DOCX/PDF acepta análisis con procedencia `model`.
 
-**Estado de AWS para A09-1 (Oregon, `us-west-2`; hechos verificados por el usuario en su cuenta, informados el 2026-12-03; A10 no ejecutó cambios en AWS):**
-
-- Cuota G/VT: **8 vCPU** (alcanza para `g6e.2xlarge`).
-- Stack base `cce-a09-validation-base` **desplegado**; volvió a `g6e.xlarge` en `UPDATE_COMPLETE`.
-- Corrida `a09-1-g6e-q8-usw2-003` en `us-west-2c`: **falló por falta de capacidad** de EC2 para `g6e.xlarge` y para `g6e.2xlarge`. No se lanzó ninguna GPU; Qwen3.6-27B Q8_0 **sigue sin validación real**.
-- Limpieza: el validador informó `CLEANUP FAILED` mientras el stack de la corrida seguía en `DELETE_IN_PROGRESS`. Después se verificó `DELETE_COMPLETE`, que no quedaron instancias ni volúmenes de la corrida y que su clave en SSM se borró. El defecto del validador queda para una corrección separada de A09-1.
-- Los identificadores reales de cuenta y red siguen fuera de Git y de los artefactos.
-
-Un merge, el smoke simulado de este informe o el 43/50 histórico de Q4_K_M no acreditan Q8_0.
+Las corridas usaron código de `deploy/inference/` posterior a los artefactos construidos desde `ada41ca`; el paquete Python no cambió por ellas. La versión sigue siendo `0.8.0rc1`, sin publicar en PyPI. El 43/50 histórico de Q4_K_M no acredita Q8_0.
 
 ## 8. Matriz AC-A10
 
@@ -141,7 +132,7 @@ Un merge, el smoke simulado de este informe o el 43/50 histórico de Q4_K_M no a
 | AC-A10-17 | cumple (simulado) | M, S: `tests/test_a10_service.py` |
 | AC-A10-18 | cumple (simulado) | M, S: `tests/test_a10_service.py`; disponibilidad de inferencia por `inference_status()` (A03), sin ruta nueva |
 | AC-A10-19 | cumple (simulado) | C, S: Compose smoke sobre la wheel candidata (§4) |
-| AC-A10-20 | cumple en lo local; hardware pendiente | D, M: [guía del operador](operator-guide.md); plantilla `--check`, ShellCheck; GPU y pesos reales: pendientes (A09) |
+| AC-A10-20 | cumple en lo local; hardware en A09 (§7) | D, M: [guía del operador](operator-guide.md); plantilla `--check`, ShellCheck; GPU y pesos reales: AWS validado en A09-1 (`g6e.2xlarge`, 2026-12-08); on-premise sin probar |
 | AC-A10-21 | cumple, con una falla de entorno conocida | M, LX, A: todas las suites pasan salvo la prueba de A09-1 que requiere `.git` en las instantáneas de Docker (§4) |
 | AC-A10-22 | cumple | D: este informe |
 | AC-A10-23 | **pendiente** | U: requiere el cierre de A09 y el acta del usuario |

@@ -1,6 +1,6 @@
 # Evaluación de A09-2 — corpus, métricas, umbrales y procedimiento
 
-> **Estado: plan y herramienta PREPARADOS; corrida formal contra Qwen3.6-27B Q8_0 PENDIENTE** (requiere una GPU operativa: sin capacidad de `g6e` hasta el 2026-12-02, Q-A09-08). Los umbrales de §4 son **propuestas** (P-A09-08 a P-A09-13) que el usuario debe aprobar **antes** de la corrida formal; ninguna cifra de este documento es una medición del modelo. La herramienta se probó solo con un endpoint simulado y un benchmark sintético propio de las pruebas ([informe](a09-2-implementation-report.md)). Contrato del adaptador: [inference-adapter.md](inference-adapter.md).
+> **Estado: EJECUTADO para texto en español con Qwen3.6-27B Q8_0 en GPU real (2026-12-08); veredicto formal `fail`** ([resultados](a09-2-implementation-report.md#8-evaluación-con-q8_0-en-gpu-real-2026-12-08)). Los umbrales de §4 se aprobaron **antes** de la corrida (D-A09-14). Inglés, DOCX y PDF siguen sin medir. Contrato del adaptador: [inference-adapter.md](inference-adapter.md).
 
 ## 1. Benchmark disponible y condiciones de uso
 
@@ -16,7 +16,7 @@
 - **Gold con posiciones**: cada entidad tiene `tipo`, `valor`, `inicio` y `fin` (puntos de código Python sobre `texto_canonico`); los 111 offsets del gold reproducen su `valor` exacto (comprobado). El texto de `corrida_nocturna/entradas/evaluacion.jsonl` es idéntico a `texto_canonico` en los 50 casos.
 - Huellas SHA-256 fijadas en la herramienta (los archivos no entran en Git): `respuestas_esperadas.json` `a6cfd140…128a`, `categorias.json` `2eee66f0…fc7`, `tipos_sensibles.json` `ef719e07…5f9`, `manifest.json` `58171070…82d`; `evaluacion.jsonl` `c0d20428…a7` y `prompt_sistema.txt` `e0720bce…66d` (las mismas del [manifiesto de A09-1](../deploy/inference/manifest.json)).
 
-**Condiciones de uso declaradas por el paquete** (README y `LEEME_LLM.md`): datos inventados, sin credenciales operativas ni datos personales reales; no enviar al modelo `privado/`, las respuestas ni el README; no ajustar nada mirando la evaluación; es una «primera criba funcional», no una certificación ni un ranking estadísticamente concluyente (dos casos de evaluación por categoría, documentos breves, predominio del español; no cubre OCR, escaneados, tablas complejas, documentos extensos ni archivos dañados). **No declara licencia ni condiciones de publicación** (Q-A09-09): mientras el usuario no lo decida, el paquete, las salidas crudas y las métricas por caso quedan **fuera de Git**; en el repositorio solo entran agregados y, con su aprobación, el resumen de la corrida.
+**Condiciones de uso declaradas por el paquete** (README y `LEEME_LLM.md`): datos inventados, sin credenciales operativas ni datos personales reales; no enviar al modelo `privado/`, las respuestas ni el README; no ajustar nada mirando la evaluación; es una «primera criba funcional», no una certificación ni un ranking estadísticamente concluyente (dos casos de evaluación por categoría, documentos breves, predominio del español; no cubre OCR, escaneados, tablas complejas, documentos extensos ni archivos dañados). **No declara licencia ni condiciones de publicación** (Q-A09-09): el paquete, las salidas crudas y las métricas por caso quedan **fuera de Git**; en el repositorio solo entran agregados.
 
 **Exposición del autor del adaptador.** Para inventariar el paquete se leyeron su documentación, conteos, huellas y la forma del gold; al inspeccionar la estructura se vio una muestra parcial de las anotaciones de **un** caso de evaluación (C001). El prompt, el esquema y los parámetros de segmentación **no** se diseñaron a partir de textos ni respuestas del benchmark (son genéricos y se versionan, `cce-prompt-1`).
 
@@ -29,8 +29,7 @@
 | Documentos **largos** | segmentación y reconciliación cerca de cortes | derivables de forma determinista (§2.3); no hay largos nativos |
 | Corpus **DOCX** con gold | A07 con el modelo real | no existe; derivable de los TXT/MD (§2.4); Q-A09-11 |
 | Confirmación de que los 18 PDF del benchmark entran en el subconjunto de A05/A08 | A08 con el modelo real | sin comprobar (requiere correr la extracción; no se hizo sobre datos privados); Q-A09-11 |
-| GPU operativa con Q8_0 servido | toda la corrida formal | Q-A09-08 (capacidad) |
-| Licencia y condiciones de publicación del benchmark | publicar resultados | Q-A09-09 |
+| Licencia y condiciones de publicación del benchmark | publicar sus textos o respuestas | Q-A09-09 |
 
 ## 2. Corpus y separación entre ajuste y evaluación (P-A09-08)
 
@@ -77,17 +76,17 @@ Se calculan por repetición (3 repeticiones; se informa cada una y si coinciden)
 | Operación | latencia por caso (mediana, p95, máx.), casos/min, tokens/s | reloj de pared por `analyze_text`; tokens de `/metrics` del servidor (`llamacpp:tokens_predicted_total`, `llamacpp:prompt_tokens_total`) antes y después |
 |  | memoria | pico de VRAM y RAM **en el host medido** con `bench/mem-sample.sh` de A09-1 (`--memory-start-cmd/--memory-stop-cmd`); sin muestras ⇒ `unavailable`, nunca 0 |
 
-## 4. Umbrales propuestos (pendientes de aprobación; se fijan antes de la corrida formal)
+## 4. Umbrales (aprobados el 2026-12-08, antes de la corrida formal)
 
-Archivo: [`deploy/inference/eval/thresholds.proposed.json`](../deploy/inference/eval/thresholds.proposed.json) (`approved_by_user: false`). La herramienta registra su SHA-256 en `run.json` **al iniciar** cada corrida y **solo emite un veredicto formal con ese mismo archivo, aprobado**, y con el benchmark fijado; con uno propuesto, o con otro archivo al recalcular, el veredicto es `preliminary` (§5).
+El usuario los aprobó con un cambio: mediana de latencia ≤ **45 s** en lugar de 30 s. También valen en `g6e.2xlarge`, que tiene la misma GPU (D-A09-14). El archivo aprobado queda fuera de Git (SHA-256 `e014f789…c618`); el versionado conserva la propuesta: [`deploy/inference/eval/thresholds.proposed.json`](../deploy/inference/eval/thresholds.proposed.json) (`approved_by_user: false`). La herramienta registra su SHA-256 en `run.json` **al iniciar** cada corrida y **solo emite un veredicto formal con ese mismo archivo, aprobado**, y con el benchmark fijado; con uno propuesto, o con otro archivo al recalcular, el veredicto es `preliminary` (§5).
 
-| Id | Grupo | Umbral propuesto (por idioma, partición de evaluación, cada repetición) | Motivo |
+| Id | Grupo | Umbral (por idioma, partición de evaluación, cada repetición) | Motivo |
 |---|---|---|---|
 | P-A09-09 | Detección | `entidades_micro.recall ≥ 0,90`, `precision ≥ 0,90`; `recall_alta ≥ 0,95`; `cobertura_proteccion ≥ 0,97`; `negativos_con_fp ≤ 0,08` (≤ 2 de 25) | una omisión es una fuga en A06–A08; referencia externa Q4_K_M con otro prompt: R 0,927, P 0,944, 0 negativos con FP |
 | P-A09-10 | Clasificación | `accuracy_categoria ≥ 0,85` y `macro_f1_categoria ≥ 0,85` | referencia externa: 0,92 / 0,916 |
 | P-A09-11 | Posiciones y fidelidad | `posiciones_validas = 1`; `posiciones_exactas ≥ 0,90`; largos: `recall_cerca_de_cortes ≥ 0,95` y `entidades_micro_largos.recall ≥ recall de casos − 0,03`; texto, DOCX y PDF: `ida_y_vuelta_exacta = 1` y `valores_gold_en_claro ≤ 1 − cobertura_proteccion` | las posiciones las calcula el adaptador; la restauración no admite pérdidas |
-| P-A09-12 | Operación (Q8_0, `g6e.xlarge`, `reference-8k-1slot`, timeout 180 s) | `validez ≥ 0,98`; 0 `inference_timeout`; latencia por caso de benchmark mediana ≤ 30 s y p95 ≤ 60 s; VRAM libre en el pico ≥ 1024 MiB (criterio de A09-1); tokens/s y casos/min se informan sin umbral | la referencia Q4_K_M en una RTX 5090 dio 7,6 s de mediana; la L40S tiene menos ancho de banda y Q8_0 pesa ×1,5 |
-| P-A09-13 | Configuración | `InferenceSetup.timeout_s = 180` (como la referencia) hasta medir; `context_tokens = 8192`, `max_output_tokens = 3072`, segmentación 6000/300/16 | valores iniciales; solo se ajustan con la partición de ajuste |
+| P-A09-12 | Operación (Q8_0, `g6e.xlarge`, `reference-8k-1slot`, timeout 180 s) | `validez ≥ 0,98`; 0 `inference_timeout`; latencia por caso de benchmark mediana ≤ 45 s (propuesta: 30 s) y p95 ≤ 60 s; VRAM libre en el pico ≥ 1024 MiB (criterio de A09-1); tokens/s y casos/min se informan sin umbral | la referencia Q4_K_M en una RTX 5090 dio 7,6 s de mediana; la L40S tiene menos ancho de banda y Q8_0 pesa ×1,5 |
+| P-A09-13 | Configuración | `InferenceSetup.timeout_s = 180` (como la referencia) (medido: máximo 39,6 s por caso breve); `context_tokens = 8192`, `max_output_tokens = 3072`, segmentación 6000/300/16 | valores iniciales; solo se ajustan con la partición de ajuste |
 
 Inglés: los mismos umbrales sobre el corpus inglés de evaluación; mientras no exista, la calidad en inglés queda **sin evidencia** y A09-2 no puede cerrarse por calidad (Q-A09-10). Si el modelo no alcanza un umbral, se informa y se consulta al usuario antes de evaluar un reemplazo ([plan de A09](a09-plan.md)).
 
@@ -135,12 +134,14 @@ uv run python deploy/inference/eval/evaluate.py run \
 - Salida de `run` y `score`: 0 con `pass` o `preliminary:pass`; 1 con cualquier otro veredicto; 2 si se rechaza.
 - La clave se lee de `--key-file` y no se imprime ni se guarda.
 
-## 6. Evidencia: simulada frente a pendiente
+## 6. Evidencia
 
-| Qué | Evidencia actual | Pendiente |
+| Qué | Evidencia actual | Falta |
 |---|---|---|
-| Adaptador, prompt, esquema, segmentación, reconciliación, errores, timeout, cancelación | **simulada**: endpoint `llama-server` falso con respuestas programadas, por la entrada real del motor (`analyze_text`, ruta HTTP, A06) | repetir el subconjunto de humo contra el servidor real |
-| Herramienta de evaluación (inventario, perfil, corrida, métricas, verificación del alcance y de la huella de umbrales, veredicto) | **simulada**: benchmark sintético de las pruebas y modelo falso que responde el gold; benchmark «fijado» simulado en las pruebas del veredicto formal | corrida sobre el benchmark real |
-| Calidad por idioma, categoría y tipo; posiciones; largos; protección de texto | ninguna | corrida formal (§5) con la GPU |
-| DOCX y PDF con el modelo real | ninguna; la herramienta aún no los cubre | implementar §2.4 y correr |
-| Latencia, throughput, memoria de Q8_0 en la L40S | ninguna | corrida formal + muestreo de A09-1 |
+| Adaptador, prompt, esquema, segmentación, reconciliación | **simulada** en las pruebas; **real** con Q8_0 en las corridas del 2026-12-08 | — |
+| Errores, timeout, cancelación | **simulada**: endpoint `llama-server` falso | no ocurrieron en la corrida real |
+| Herramienta de evaluación | **simulada** en las pruebas; **real** sobre el benchmark fijado | DOCX y PDF |
+| Calidad, posiciones, largos derivados y protección de texto, en español | **real**: veredicto `fail` ([informe §8](a09-2-implementation-report.md#8-evaluación-con-q8_0-en-gpu-real-2026-12-08)) | decisión del usuario sobre el resultado |
+| Calidad en inglés | ninguna | corpus con gold (Q-A09-10) |
+| DOCX y PDF con el modelo real | ninguna; la herramienta no los cubre | implementar §2.4 y correr (Q-A09-11) |
+| Latencia, throughput, memoria de Q8_0 en la L40S | **real** | — |

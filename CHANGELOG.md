@@ -11,7 +11,10 @@ de los artefactos ya construidos de `0.8.0rc1`.
 ### Añadido
 - `deploy/inference/bin/a09-capacity-search`: busca capacidad On-Demand y Spot en las zonas autorizadas y ejecuta la
   validación de A09-1 cuando EC2 acepta un lanzamiento. Sale con 0 solo si además los stacks base quedaron
-  restituidos. Probado con AWS simulado.
+  restituidos.
+- La validación puede correr la evaluación de A09-2 en la misma instancia, después de la paridad (`evaluation`).
+- Resultados con Qwen3.6-27B Q8_0 en GPU real (`g6e.2xlarge`): validación de A09-1 aprobada, paridad 44/50 y evaluación
+  de A09-2 en español con veredicto `fail` (tres umbrales no alcanzados). Detalle en los informes de A09-1 y A09-2.
 - `PurchaseOption` y `SpotMaxPrice` en la plantilla del host (por defecto, `on-demand`).
 
 ### Cambiado
@@ -59,8 +62,8 @@ Distribución y despliegue independiente. Sin cambios de esquema (migración `00
   explícita en hosts embebidos, orden de despliegue y recuperación).
 
 ### Pendiente (no acreditado por esta candidata)
-- Validación con GPU real de A09-1 y evaluación formal de A09-2 con Qwen3.6-27B Q8_0; ver
-  `docs/a10-implementation-report.md`.
+- Validación con GPU real de A09-1 y evaluación formal de A09-2 con Qwen3.6-27B Q8_0: se hicieron después, con
+  código posterior a estos artefactos (ver «Sin publicar»).
 
 ## [0.7.0] — A08: protección y restauración PDF
 - Extractor PDF v2, verificador independiente y migración `0006`. A09-1 (despliegue de inferencia, fuera del paquete)

@@ -1,6 +1,6 @@
 # A09-2 — Adaptador de inferencia real y evaluación
 
-> **Estado: IMPLEMENTADA (adaptador `llama-server` y herramienta de evaluación), probada con un endpoint simulado en macOS; evaluación formal contra Qwen3.6-27B Q8_0 PENDIENTE de una GPU operativa; pendiente de la revisión y de la aceptación del usuario.** No ejecutada en Linux local ni en GitHub Actions.
+> **Estado: IMPLEMENTADA (adaptador `llama-server` y herramienta de evaluación), probada con un endpoint simulado en macOS y EVALUADA con Qwen3.6-27B Q8_0 en GPU real (2026-12-08, texto en español): veredicto formal `fail`, tres umbrales no alcanzados ([resultados](../a09-2-implementation-report.md#8-evaluación-con-q8_0-en-gpu-real-2026-12-08)); pendiente de la revisión y de la aceptación del usuario.** No ejecutada en Linux local ni en GitHub Actions.
 >
 > - **Documentos.** Contrato: [inference-adapter.md](../inference-adapter.md); plan de evaluación: [a09-2-evaluation-plan.md](../a09-2-evaluation-plan.md); decisiones: [A09-decisions §6](../decisions/A09-decisions.md#6-a09-2--adaptador-de-inferencia-y-evaluación); evidencia: [informe de A09-2](../a09-2-implementation-report.md); plan: [A09](../a09-plan.md).
 > - **Mandato.** El usuario pidió en una sola sesión (2026-12-02) documentar, implementar el adaptador, probarlo con un endpoint simulado y dejar preparada la evaluación, en `feature/a09-2-inference-adapter` desde `main` en `9c0da4f`. Ese pedido autoriza la implementación sin una ronda documental previa separada; el contrato se entrega en un commit propio, antes del código, y queda para su revisión.
@@ -12,7 +12,7 @@
 
 **Incluye:** configuración aportada por el host (URL, alias, clave); integración por `InferenceSetup`; prompt y esquema versionados; contenido como datos no confiables; presupuesto de entrada y salida; segmentación; reconciliación con offsets exactos; errores tipados, timeout y cancelación; registro sin contenido; pruebas con endpoint simulado por la entrada real del motor; inventario del benchmark; plan de corpus, métricas y umbrales; herramienta y comando de evaluación.
 
-**Excluye:** AWS, encendido y apagado (A09-1); fallback; reintentos automáticos; cola, workers y composición en CAWbase (B01, después de A10); variables de entorno del servicio independiente para este adaptador (A10); la corrida formal (requiere GPU); DOCX y PDF en la herramienta de evaluación (preparados en el plan, no implementados); corpus inglés (no existe, Q-A09-10).
+**Excluye:** AWS, encendido y apagado (A09-1); fallback; reintentos automáticos; cola, workers y composición en CAWbase (B01, después de A10); variables de entorno del servicio independiente para este adaptador (A10); la corrida formal (hecha después, el 2026-12-08); DOCX y PDF en la herramienta de evaluación (preparados en el plan, no implementados); corpus inglés (no existe, Q-A09-10).
 
 ## 2. Matriz de aceptación AC-A09-2
 
@@ -40,4 +40,4 @@ Niveles: **S** = endpoint simulado (servidor HTTP falso en proceso, respuestas p
 | AC-A09-2-18 | Benchmark inspeccionado y condiciones de uso documentadas; faltantes declarados | D |
 | AC-A09-2-19 | Corpus, separación ajuste/evaluación, métricas y umbrales propuestos antes de correr; veredicto formal solo con umbrales aprobados **cuya huella se registró al iniciar la corrida** y con el benchmark fijado; recalcular con otros umbrales es preliminar y conserva la huella original | D, S |
 | AC-A09-2-20 | Comando de evaluación documentado: verifica huellas, alias servido y artefacto; salida fuera del repositorio; sin textos en las predicciones; métricas por idioma, categoría, tipo; posiciones; largos; protección de texto; latencia, tokens/s y memoria; `score` verifica cada repetición contra el alcance registrado al iniciar (faltantes ⇒ `incomplete`; IDs ajenos o duplicados ⇒ rechazo) | S, D |
-| AC-A09-2-21 | Calidad de Q8_0 por idioma y categoría, posiciones, fidelidad y restauración (texto, DOCX, PDF), latencia, throughput y memoria **medidas** y comparadas con umbrales aprobados | **G (pendiente)** |
+| AC-A09-2-21 | Calidad de Q8_0 por idioma y categoría, posiciones, fidelidad y restauración (texto, DOCX, PDF), latencia, throughput y memoria **medidas** y comparadas con umbrales aprobados | **G (parcial)**: medido para texto en español, con `fail`; inglés, DOCX y PDF sin medir |
