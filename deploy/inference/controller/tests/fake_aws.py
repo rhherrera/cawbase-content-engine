@@ -13,7 +13,7 @@ $FAKE_AWS_DIR/state.json, seeded by the test: identities by access key (the stan
 AWS_PROFILE in AWS_SHARED_CREDENTIALS_FILE), base stack, quota, subnets, route tables, AMIs, SSM parameters.
 Without it the fake behaves as for the GPU-validation tests (one simulated instance, text queries). Faults:
 FAKE_AWS_DEPLOY_FAIL=1 (`cloudformation deploy` of the base stack fails), FAKE_AWS_CREATE_FAIL=1 (stack
-creation fails and is deleted), FAKE_AWS_BOOTSTRAP=fail|hang, FAKE_AWS_DELETE_FAIL=1 (DELETE_FAILED, the volume
+creation fails and is deleted), FAKE_AWS_BOOTSTRAP=fail|hang|no-cuda, FAKE_AWS_DELETE_FAIL=1 (DELETE_FAILED, the volume
 stays), FAKE_AWS_OTHER_GPU=ID:TYPE:STATE (another G instance in the account), FAKE_AWS_CREATE_DELAY_S=N (CloudFormation
 finishes the creation N seconds later in a detached process, like AWS, whether or not the caller is alive),
 FAKE_AWS_KILL_CALLER_AFTER=create-stack (the caller, i.e. the runner, is SIGKILLed right after AWS accepted
@@ -45,6 +45,10 @@ request does not terminate it. `fake interrupt` does what EC2 does when it takes
 `launch_script` (top level of state.json, shared by every region) is consumed by each creation: a failure kind, or "ok".
 FAKE_AWS_SPOT_OPEN=1: a failed creation leaves its Spot request open. FAKE_AWS_HOST_KEY=1: the host reads the API key of the stack's parameter, as bootstrap.sh configures it. The
 execution role of the base stack launches only in its SubnetId.
+
+The dates of the in-stack schedule are checked as AWS does: CreateStack refuses a parameter that does not match its
+AllowedPattern in the template, and the AWS::Scheduler::Schedule handler refuses a date without milliseconds once the
+instance is already launched (the stack is then deleted and the instance terminated).
 """
 
 from __future__ import annotations
@@ -348,6 +352,43 @@ def advance_deletion(st: dict[str, Any], stack: dict[str, Any]) -> None:
         vols.pop(VOL)
 
 
+def pattern_mismatch(body: str, params: dict[str, str]) -> str | None:
+    """The first parameter whose value does not match its AllowedPattern in the template (CreateStack refuses it)."""
+    section = body.split("\nParameters:\n", 1)[1].split("\nConditions:\n", 1)[0]
+    for logical, block in re.findall(r"^  ([A-Za-z0-9]+):\n((?:    .*\n|\n)*)", section, flags=re.M):
+        m = re.search(r"^    AllowedPattern: (.+)$", block, flags=re.M)
+        if m and logical in params and not re.fullmatch(m.group(1).strip().strip("\"'"), params[logical]):
+            return logical
+    return None
+
+
+def schedule_date_error(params: dict[str, str]) -> str | None:
+    """What the AWS::Scheduler::Schedule handler of CloudFormation answers to a date in another format."""
+    for prop, param in (("EndDate", "WatchdogEnd"), ("StartDate", "WatchdogStart")):
+        if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z", params[param]):
+            return (
+                f'Resource handler returned message: "Invalid request provided: {prop} needs to follow the format '
+                'yyyy-MM-ddTHH:mm:ss.SSSZ" (RequestToken: sim, HandlerErrorCode: InvalidRequest)'
+            )
+    return None
+
+
+def watchdog_refused(st: dict[str, Any], stack: dict[str, Any], name: str, reason: str) -> None:
+    """EC2 launched the instance, its schedule failed: CloudFormation deletes everything (--on-failure DELETE)."""
+    terminate(st, IID, "Client.UserInitiatedShutdown", "instance-terminated-by-user")
+    stack["status"] = "DELETE_COMPLETE"
+    cfn, host, sched = "AWS::CloudFormation::Stack", "AWS::EC2::Instance", "AWS::Scheduler::Schedule"
+    events = [
+        ("2026-11-25T14:12:40.000Z", name, cfn, "DELETE_COMPLETE", {}),
+        ("2026-11-25T14:12:30.000Z", "Host", host, "DELETE_COMPLETE", {"PhysicalResourceId": IID}),
+        ("2026-11-25T14:11:42.000Z", name, cfn, "DELETE_IN_PROGRESS", {}),
+        ("2026-11-25T14:11:41.000Z", "Watchdog", sched, "CREATE_FAILED", {"ResourceStatusReason": reason}),
+        ("2026-11-25T14:11:40.000Z", "Host", host, "CREATE_COMPLETE", {"PhysicalResourceId": IID}),
+    ]
+    keys = ("Timestamp", "LogicalResourceId", "ResourceType", "ResourceStatus")
+    stack["events"] = [dict(zip(keys, e[:4], strict=True)) | e[4] for e in events] + [SG_EVENT]
+
+
 def complete_creation(st: dict[str, Any], name: str) -> None:
     """What CloudFormation does after accepting CreateStack: the instance, the volume, the in-stack watchdog."""
     sim_dir = Path(os.environ["FAKE_AWS_SIM_DIR"])
@@ -386,6 +427,9 @@ def complete_creation(st: dict[str, Any], name: str) -> None:
             "state": "active", "code": "fulfilled", "instance": IID, "group": SG, "type": params["InstanceType"]
         }  # fmt: skip
     stack["events"] = [SG_EVENT]
+    refused = schedule_date_error(params) if params.get("WatchdogStart") else None
+    if refused:
+        return watchdog_refused(st, stack, name, refused)
     if os.environ.get("FAKE_AWS_HOST_KEY") == "1":
         with (sim_dir / "server.env").open("a") as fh:
             fh.write(f"CCE_API_KEY_FILE={sim_dir / 'host-api-key'}\nCCE_AWS_REGION={REGION}\n")
@@ -418,8 +462,11 @@ def complete_creation(st: dict[str, Any], name: str) -> None:
     marks = ["bootstrap start", "model selected: qwen3.6-27b-q8_0", "weights volume mounted"]
     if mode == "ok":
         marks += ["runtime installed", "model installed and verified", "units installed; server started"]
+    if mode == "no-cuda":  # bootstrap.sh stops before the weights: check-gpu.sh found no device
+        marks += ["runtime installed", "CUDA not available, weights not downloaded: llama-server sees no CUDA device"]
     (sim_dir / "bootstrap.log").write_text("".join(f"2026-11-24T00:00:00.000Z {m}\n" for m in marks))
-    status = {"ok": "status: done", "fail": "status: error\nerrors: bootstrap.sh exit 1"}.get(mode, "status: running")
+    error = "status: error\nerrors: bootstrap.sh exit 1"
+    status = {"ok": "status: done", "fail": error, "no-cuda": error}.get(mode, "status: running")
     (sim_dir / "cloud-init-status").write_text(status + "\n")
     stack["status"] = "CREATE_COMPLETE"
 
@@ -602,6 +649,9 @@ def cloudformation(op: str, o: dict[str, str]) -> int:
             assert Path(tpl).is_file() and o.get("role-arn") and o.get("on-failure") == "DELETE", o
             params = {p["ParameterKey"]: p["ParameterValue"] for p in json.loads(o["parameters"])}
             tags = {t["Key"]: t["Value"] for t in json.loads(o["tags"])}
+            bad = pattern_mismatch(Path(tpl).read_text(), params)
+            if bad:
+                return fail("ValidationError", f"Parameter {bad} failed to satisfy its AllowedPattern", "CreateStack")
             sid = stack_arn(name, str(uuid.uuid4()))
             stacks[name] = {
                 "id": sid,
@@ -735,7 +785,7 @@ def ssm(op: str, o: dict[str, str]) -> int:
         if field == "Status":
             print("Success" if rec["rc"] == 0 else "Failed")
         elif field == "StandardOutputContent":
-            sys.stdout.write(rec["out"])
+            sys.stdout.write(rec["out"][:24000])  # the limit of GetCommandInvocation
         else:
             sys.stdout.write(rec["err"])
         return 0

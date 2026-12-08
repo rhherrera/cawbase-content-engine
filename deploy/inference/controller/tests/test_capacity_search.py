@@ -341,6 +341,19 @@ def test_an_unexpected_launch_failure_stops_the_search(ss: SearchSim, kind: str)
     assert ss.live() == [] and (Path(ss.saved()["attempts"][0]["directory"]) / "run" / "stack-events.json").exists()
 
 
+def test_a_session_stopped_by_an_unexpected_failure_goes_on_with_its_balance(ss: SearchSim):
+    """After the cause is fixed: the same session, its next combination and what it had already counted."""
+    ss.script("other", "ok")
+    code, out = ss.run(config())
+    first = ss.saved()["attempts"][0]
+    assert code == 1 and ss.saved()["status"] == "error" and first["charged_usd"] > 0, out
+    code, out = ss.run(config())
+    st = ss.saved()
+    assert code == 0 and f"({first['charged_usd']:.2f} already counted)" in out, out
+    assert st["attempts"][0] == first and [a["seq"] for a in st["attempts"]] == [1, 2]
+    assert [p["AvailabilityZone"] for p in created_params(ss.cs)] == [AZ, AZ_B] and ss.live() == []
+
+
 def test_quota_price_and_throttling_rejections_of_the_launch_continue(ss: SearchSim):
     ss.script("quota", "spot-price", "throttling", "other")
     code, out = ss.run(config(["spot"], spot=[place("us-west-2"), place("us-west-2", "g6e.2xlarge")]))

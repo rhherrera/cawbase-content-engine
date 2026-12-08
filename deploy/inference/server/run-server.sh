@@ -14,6 +14,9 @@
 # profiles/. On AWS the API key may be fetched from SSM Parameter Store at start (CCE_API_KEY_SSM_PARAM).
 # --fit off and -ngl all: if the profile does not fit in VRAM the server fails explicitly instead of silently
 # offloading to CPU or shrinking the context.
+# -lv 4: llama.cpp logs where the weights went (`load_tensors: offloaded N/N layers`, `CUDA0 model buffer size`) at
+# its level 4 and its default is 3; without those lines nothing proves the offload. Level 4 logs no prompt or answer
+# (5 does), but it logs the last characters of the API key: that line is dropped before it reaches the journal.
 set -euo pipefail
 
 ENV_FILE=${CCE_SERVER_ENV:-/etc/cce-inference/server.env}
@@ -38,7 +41,7 @@ args=(
   --host "$CCE_HOST" --port "$CCE_PORT"
   -c "$CCE_CTX_TOTAL" --parallel "$CCE_PARALLEL" -ngl all --fit off
   --reasoning on --reasoning-format deepseek --reasoning-budget "$CCE_REASONING_BUDGET"
-  --api-key-file "$CCE_API_KEY_FILE" --metrics --no-webui
+  --api-key-file "$CCE_API_KEY_FILE" --metrics --no-webui -lv 4
 )
 if [ -n "${CCE_EXTRA_ARGS:-}" ]; then
   # shellcheck disable=SC2206
@@ -64,4 +67,5 @@ fi
 
 export LD_LIBRARY_PATH="$CCE_RUNTIME_DIR/current:$CCE_RUNTIME_DIR/cudart${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 echo "cce-inference: model=$CCE_MODEL_ID profile=${CCE_PROFILE_NAME:-?} ctx_total=$CCE_CTX_TOTAL parallel=$CCE_PARALLEL" >&2
-exec "$BIN" "${args[@]}"
+# the filter ignores the signals systemd sends to the whole unit: it ends when the server closes its output
+exec "$BIN" "${args[@]}" > >(trap '' TERM INT HUP; LC_ALL=C exec grep -a --line-buffered -v 'api_keys: ') 2>&1

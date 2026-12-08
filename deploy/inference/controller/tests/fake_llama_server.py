@@ -5,7 +5,8 @@ JSON Schema, which is enough to exercise the transport, readiness, slots, contex
 
 In-process: `FakeLlama(...).start()`. As a process it accepts the llama-server flags written by
 deploy/inference/server/run-server.sh (unknown flags are ignored), plus FAKE_LLAMA_LOAD_S (seconds before /health is
-200) and FAKE_LLAMA_GEN_S (seconds per completion) from the environment.
+200), FAKE_LLAMA_GEN_S (seconds per completion) and FAKE_LLAMA_ENDLESS (a model that never closes its answer by itself)
+from the environment.
 """
 
 from __future__ import annotations
@@ -18,8 +19,9 @@ import socketserver
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import count, islice
 from typing import Any
 
 Responder = Callable[[dict[str, Any]], dict[str, Any]]
@@ -50,6 +52,36 @@ def shaped(schema: dict[str, Any]) -> Any:
     return "x"
 
 
+REASONING_BUDGET = 512
+
+
+def longest(schema: dict[str, Any]) -> Iterator[str]:
+    """The answer of a model that never closes a string or an array unless the grammar of the schema makes it, one
+    token per character: endless when the schema has no maximum (checked against a real llama-server, report §2.18)."""
+    t = schema.get("type")
+    if "enum" in schema:
+        yield from json.dumps(max(schema["enum"], key=len))
+    elif t == "object":
+        yield "{"
+        for n, (key, value) in enumerate(schema.get("properties", {}).items()):
+            yield from (", " if n else "") + json.dumps(key) + ": "
+            yield from longest(value)
+        yield "}"
+    elif t == "array":
+        yield "["
+        for n in range(schema["maxItems"]) if "maxItems" in schema else count():
+            yield from ", " if n else ""
+            yield from longest(schema["items"])
+        yield "]"
+    elif t == "string":
+        yield '"'
+        for _ in range(schema["maxLength"]) if "maxLength" in schema else count():
+            yield "a"
+        yield '"'
+    else:
+        yield from json.dumps(shaped(schema))
+
+
 class FakeLlama:
     def __init__(
         self,
@@ -72,6 +104,7 @@ class FakeLlama:
         self.ready = threading.Event()
         self.hang = threading.Event()  # completions block while set
         self.responder: Responder | None = None
+        self.endless = False  # reasons up to the budget and then writes the longest answer the schema admits
         self.slots = threading.BoundedSemaphore(parallel)
         self.lock = threading.Lock()
         self.in_flight = 0
@@ -236,7 +269,14 @@ class FakeLlama:
                     finally:
                         with fake.lock:
                             fake.in_flight -= 1
-                n_gen = 7
+                message = {"role": "assistant", "content": json.dumps(output)}
+                n_gen, finish = 7, "stop"
+                if fake.endless:
+                    room = body["max_tokens"] - REASONING_BUDGET
+                    text = "".join(islice(longest(schema), room + 1))
+                    finish = "length" if len(text) > room else "stop"
+                    message = {"role": "assistant", "content": text[:room], "reasoning_content": "r" * REASONING_BUDGET}
+                    n_gen = REASONING_BUDGET + len(text[:room])
                 with fake.lock:
                     fake.tokens_predicted += n_gen
                 self._send(
@@ -245,8 +285,8 @@ class FakeLlama:
                         "choices": [
                             {
                                 "index": 0,
-                                "finish_reason": "stop",
-                                "message": {"role": "assistant", "content": json.dumps(output)},
+                                "finish_reason": finish,
+                                "message": message,
                             }
                         ],
                         "usage": {
@@ -261,7 +301,34 @@ class FakeLlama:
         return Handler
 
 
+def load_log(model: str, level: int, key: str | None) -> str:
+    """What llama-server b12329 logs from its start to `model loaded` at that level. At 3, its default, nothing says
+    where the weights went. FAKE_LLAMA_OFFLOAD: "N/M" layers (65/65), "cpu" (no CUDA device: no `offloaded` line),
+    "cpu-claimed" (`offloaded 65/65` with every weight in host memory, as `--device none`) or "silent"."""
+    mode = os.environ.get("FAKE_LLAMA_OFFLOAD", "65/65")
+    out = [f"0.00.111.112 I cmn  common_param: common_params_print_info: verbosity = {level} (adjust with -lv)"]
+    if level >= 4 and key:
+        out.append(f"0.00.111.200 I srv  init_listene: api_keys: ****{key[-4:]}")
+    out.append(f"0.00.112.771 I srv    load_model: loading model '{model}'")
+    if level >= 4:
+        out += [f"0.00.113.000 I llama_model_loader: - kv {n:3d}: {'metadata ' * 20}" for n in range(200)]
+        if mode != "silent":
+            layers = "65/65" if mode == "cpu-claimed" else mode
+            on_gpu = 0 if mode.startswith("cpu") else 25972.36 * int(layers.split("/")[0]) / 65
+            if mode != "cpu":
+                out.append(f"0.00.114.000 I load_tensors: offloaded {layers} layers to GPU")
+            out.append(f"0.00.114.001 I load_tensors:   CPU_Mapped model buffer size = {27260.64 - on_gpu:8.2f} MiB")
+            if on_gpu:
+                out.append(f"0.00.114.002 I load_tensors:        CUDA0 model buffer size = {on_gpu:8.2f} MiB")
+        out += [f"0.00.115.000 I print_info: {'detail ' * 20}" for _ in range(50)]
+    return "\n".join([*out, "0.15.213.571 I srv  server_run_i: model loaded"])
+
+
 def main(argv: list[str] | None = None) -> int:
+    if "--list-devices" in (sys.argv if argv is None else argv):  # exit 0 also without devices, as the real one
+        cpu = os.environ.get("FAKE_LLAMA_OFFLOAD") == "cpu"
+        print("Available devices:\n  " + ("(none)" if cpu else "CUDA0: NVIDIA L40S (45589 MiB, 45020 MiB free)"))
+        return 0
     ap = argparse.ArgumentParser()
     ap.add_argument("-m", "--model", required=True)
     ap.add_argument("-a", "--alias", default="model")
@@ -270,6 +337,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-c", "--ctx-size", type=int, default=8192)
     ap.add_argument("-np", "--parallel", type=int, default=1)
     ap.add_argument("--api-key-file")
+    ap.add_argument("-lv", "--verbosity", type=int, default=3)
     args, _unknown = ap.parse_known_args(argv)
     if not os.path.exists(args.model):
         print("model file not found", file=sys.stderr)
@@ -287,8 +355,9 @@ def main(argv: list[str] | None = None) -> int:
         host=args.host,
         port=args.port,
     ).start()
-    # what llama.cpp's load_tensors prints per model load (FAKE_LLAMA_OFFLOAD="40/65" simulates a partial offload)
-    print(f"load_tensors: offloaded {os.environ.get('FAKE_LLAMA_OFFLOAD', '65/65')} layers to GPU", flush=True)
+    fake.endless = bool(os.environ.get("FAKE_LLAMA_ENDLESS"))
+    level = int(os.environ.get("FAKE_LLAMA_LOG_LEVEL", args.verbosity))  # "3": the server as it ran before -lv 4
+    print(load_log(args.model, level, key), flush=True)
     print(f"fake llama-server listening on {fake.base_url}", flush=True)
     stop = threading.Event()
     import signal

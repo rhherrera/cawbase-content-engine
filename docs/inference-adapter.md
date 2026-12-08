@@ -1,6 +1,6 @@
 # Adaptador de inferencia `llama-server` (A09-2)
 
-> **Estado: A09-2 IMPLEMENTADA en el paquete (`0.7.0` sin cambio de versión, esquema, permisos ni dependencias), probada con un endpoint simulado en macOS; evaluación formal contra Qwen3.6-27B Q8_0 PENDIENTE (requiere una GPU operativa); pendiente de la revisión y de la aceptación del usuario.** No ejecutada en GitHub Actions ni en Linux local. Las cifras de calidad, latencia y memoria de este documento son **requisitos o propuestas**, no mediciones. Alcance y matriz: [especificación de A09-2](features/A09-2-adaptador-de-inferencia-y-evaluacion.md); plan de evaluación: [evaluación de A09-2](a09-2-evaluation-plan.md); decisiones: [A09-decisions](decisions/A09-decisions.md) (§6); evidencia: [informe de A09-2](a09-2-implementation-report.md).
+> **Estado: A09-2 IMPLEMENTADA en el paquete (`0.7.0` sin cambio de versión, esquema, permisos ni dependencias), probada con un endpoint simulado en macOS y evaluada con Qwen3.6-27B Q8_0 en GPU real (2026-12-08, texto en español): veredicto formal `fail`; cerrada por el usuario (2026-12-08, D-A09-15) con ese límite.** No ejecutada en GitHub Actions ni en Linux local. Las cifras de este documento son requisitos o valores iniciales; las mediciones están en el [informe §8](a09-2-implementation-report.md#8-evaluación-con-q8_0-en-gpu-real-2026-12-08). Alcance y matriz: [especificación de A09-2](features/A09-2-adaptador-de-inferencia-y-evaluacion.md); plan de evaluación: [evaluación de A09-2](a09-2-evaluation-plan.md); decisiones: [A09-decisions](decisions/A09-decisions.md) (§6); evidencia: [informe de A09-2](a09-2-implementation-report.md).
 
 Este documento conserva el contrato del adaptador real. **No cambia el contrato A03** ([inferencia y análisis](inference-and-analysis.md)): el adaptador es un `InferenceAdapter` más, compuesto por el host con `InferenceSetup`, y su salida pasa por la misma validación estricta (§5 de A03) y la misma construcción del resultado que la del mock. El despliegue del servidor (modelo, runtime, perfiles, readiness, encendido y apagado) es de A09-1 ([despliegue](inference-deployment.md)).
 
@@ -59,7 +59,7 @@ El host provee **URL, alias y credenciales**; el motor no lee el entorno ni arch
 | `max_response_bytes` | 4 MiB | respuesta HTTP mayor ⇒ `inference_output_invalid` (`output_too_large`) |
 | `ssl_context` | `None` | contexto TLS del host para `https` (por defecto, el del sistema) |
 
-El **timeout** sigue siendo el de `InferenceSetup.timeout_s` (A03 §8.3, 0 < t ≤ 600 s) y cubre la solicitud completa (espera de slot, todos los segmentos y sus conteos). Con Q8_0 en la L40S la latencia por llamada no está medida; la referencia Q4_K_M usó 180 s por caso y es el valor recomendado hasta medir (P-A09-13).
+El **timeout** sigue siendo el de `InferenceSetup.timeout_s` (A03 §8.3, 0 < t ≤ 600 s) y cubre la solicitud completa (espera de slot, todos los segmentos y sus conteos). Con Q8_0 en la L40S, un texto breve tardó 35 s de mediana y 39,6 s como máximo, de a una solicitud; la referencia Q4_K_M usó 180 s por caso y es el valor recomendado hasta medir (P-A09-13).
 
 ## 3. Protocolo con `llama-server`
 
@@ -167,7 +167,7 @@ El adaptador respeta el protocolo cerrado de A03 §8.4; no reintenta.
 
 ## 11. Límites declarados
 
-- **Calidad no medida.** Nada de este documento acredita calidad de detección ni de clasificación de Qwen3.6-27B Q8_0; la evaluación formal está pendiente de una GPU operativa ([plan](a09-2-evaluation-plan.md)). El 43/50 externo es de Q4_K_M, con otro prompt (el del benchmark) y sin este adaptador.
+- **Calidad por debajo del objetivo.** Con Q8_0 y texto breve en español, tres umbrales no se alcanzaron: recall de tipos `alta` (0,947; mínimo 0,95), cobertura de protección (0,928; mínimo 0,97) y recall cerca de los cortes de segmento (0,833; mínimo 0,95) ([informe §8](a09-2-implementation-report.md#8-evaluación-con-q8_0-en-gpu-real-2026-12-08)). Inglés, DOCX y PDF no se midieron. El 43/50 externo es de Q4_K_M, con otro prompt (el del benchmark) y sin este adaptador.
 - Un dato más largo que `overlap_chars` que cruza un corte puede quedar partido (§6.2); los límites de segmentación (6000/300/16) son iniciales y se ajustan solo con datos de ajuste, nunca con la partición de evaluación.
 - La localización literal no detecta un dato que el modelo reescribe (mayúsculas, acentos, formato): eso falla de forma explícita (`fragment_mismatch`), no en silencio.
 - Las puntuaciones son enteros 0–100 del modelo: no están calibradas (`scale.calibrated = false`, A03 §6.3).

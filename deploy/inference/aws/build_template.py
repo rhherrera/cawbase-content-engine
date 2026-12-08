@@ -6,13 +6,13 @@
     python3 deploy/inference/aws/build_template.py --report  # target, volume minimum and user data size
 
 Bundled: manifest.json reduced to the AWS target model (generated from the full manifest: same id, file, URL, size
-and SHA-256), server/ (scripts, units, profiles), aws/bootstrap.sh, bench/host-facts.sh, bench/boot-timings.sh and
-bench/mem-sample.sh. In the bundled shell scripts the documentation header (the comment block right after the
-shebang) is replaced by a pointer to the file in the repository; the code is unchanged. The AWS target comes from
-manifest.json (`targets.aws` and `aws`): instance type and its allowed capacity alternatives (`aws.instance_types`),
-model id, file and the minimum weights volume, computed from the exact artifact size. EC2 limits raw
-user data to 16 KiB: the build renders the user data script with the bundle and the longest values the parameters
-allow, and fails if it would exceed the limit.
+and SHA-256), server/ (scripts, units, profiles), aws/bootstrap.sh, bench/host-facts.sh, bench/boot-timings.sh,
+bench/gpu-evidence.sh and bench/mem-sample.sh. In the bundled shell scripts the documentation header (the comment
+block right after the shebang) is replaced by a pointer to the file in the repository; the code is unchanged. The
+AWS target comes from manifest.json (`targets.aws` and `aws`): instance type and its allowed capacity alternatives
+(`aws.instance_types`), model id, file and the minimum weights volume, computed from the exact artifact size. EC2
+limits raw user data to 16 KiB: the build renders the user data script with the bundle and the longest values the
+parameters allow, and fails if it would exceed the limit.
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ FILES = [
     "aws/bootstrap.sh",
     "bench/host-facts.sh",
     "bench/boot-timings.sh",
+    "bench/gpu-evidence.sh",
     "bench/mem-sample.sh",
 ] + sorted(str(p.relative_to(ROOT)) for p in (ROOT / "server").rglob("*") if p.is_file() and p.suffix != ".example")
 USER_DATA_LIMIT = 16 * 1024

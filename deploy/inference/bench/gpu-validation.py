@@ -8,17 +8,23 @@ from the operator machine (standard library only). Reproducible sequence:
      environment's (it also runs every child: `cce-inference` through CCE_PYTHON and measure.py);
   1. job-driven cycle: tunnel keeper + controller `serve` + one worker in the background, then ONE durable job is
      submitted; the evidence must show the start requested by demand (no manual start), the EC2 start, the verified
-     readiness and the job succeeded with a structured result;
+     readiness and the job succeeded with a complete structured result (the server ended it, not a limit, and it has
+     every field of the schema); job-cycle.json records why the generation ended, its limits and its token counts;
   2. host evidence through SSM (host facts, boot timeline of this cold start); the served artifact must be the
      manifest's AWS target (model id, file, alias, size and SHA-256 of its verification record), or the run fails;
-     the server journal of this boot is saved and every model load in it must say `offloaded N/N layers to GPU`
-     (all weights on the GPU, D-A09-08), or the run fails;
+     the server log of this boot is saved and every model load in it must prove that the weights are on the GPU
+     (D-A09-08; gpu_offload: `offloaded N/N layers` and the CUDA buffers), or the run saves gpu-diagnostic.txt
+     (nvidia-smi, server log, parser result) and fails;
   3. profile campaign while the instance is up (controller stopped so it cannot idle-stop under the measurements):
      per profile, `load` (switch + restart, memory sampled ON the host), `limits`, every expected run (`c1`; `cN`
      for N slots; `overload` for the first, reference profile; memory on the host) and the verdict over ALL of them:
      a measurement that ran and failed leaves a `status: failed` record, never a gap; the campaign stops at the first
      profile that does not pass (D-A09-05: escalate to the user);
-     after the campaign the journal is saved again and every load of the campaign must have offloaded all layers;
+     after the campaign the log is saved again and every load of the campaign must prove the same;
+     with `--parity-pkg`, parity.sh runs on the reference profile; with `--eval-thresholds` too, once that profile has
+     passed, the A09-2 evaluation runs on it (eval/evaluate.py): the calibration split first and, only if at least
+     EVAL_GATE of its cases are valid, the reserved split. Both are quality results, recorded apart (`steps.parity`,
+     `steps.evaluation`): they never change the verdict of this validation;
   4. while the instance is still `running`: restore the original profile in server.env through Run Command and
      verify it (`switch-profile.sh --current`); it takes effect at the next start;
   5. final stop through the controller (`stop --wait`: pause, drain, stop);
@@ -44,7 +50,7 @@ touched); 130 interrupted (instance verified stopped); 4 CLEANUP FAILED: the ins
 Every measurement sends and requires the served alias (`--model`); parity.sh gets it and the artifact record.
 
 Tool overrides (tests only): CCE_AWS_BIN, CCE_HOST_SRC, CCE_HOST_SUDO, CCE_POLL_S, CCE_MEASURE_SCRIPT, CCE_MANIFEST,
-CCE_SERVER_LOG_CMD (host command that prints the server log of this boot; default journalctl).
+CCE_SERVER_LOG_CMD (read on the host by gpu-evidence.sh: prints the server log of this boot; default journalctl).
 """
 
 from __future__ import annotations
@@ -60,6 +66,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -68,16 +75,48 @@ DEPLOY = BENCH.parent
 CLI = DEPLOY / "bin" / "cce-inference"
 MEASURE = BENCH / "measure.py"
 SSM_RUN = BENCH / "ssm-run.sh"
+EVALUATE = DEPLOY / "eval" / "evaluate.py"
 PROFILES_DIR = DEPLOY / "server" / "profiles"
 MANIFEST = DEPLOY / "manifest.json"
 DEFAULT_PROFILES = "reference-8k-1slot candidate-16k-1slot candidate-16k-2slot"
-SERVER_LOG_CMD = "journalctl -u cce-inference -b --no-pager -o short-iso"
 SPOT_NOT_COVERED = [
     "EC2 start requested by demand (the Spot Instance was already running)",
     "cold start from a stopped instance (boot and model load from the persistent volume)",
     "controlled stop by the controller (a one-time Spot Instance can only be terminated)",
 ]
-OFFLOAD = re.compile(r"offloaded (\d+)/(\d+) layers to GPU")  # llama.cpp load_tensors, one line per model load
+# The job of the cycle. Its schema is finite on purpose: llama-server turns it into a grammar, and a string or an array
+# without a maximum lets a model that does not close its answer spend max_tokens (first On-Demand run: 3072 of 3072
+# tokens, `output_truncated`). The longest answer it admits plus the reasoning budget fits in max_tokens.
+JOB: dict[str, Any] = {
+    "messages": [
+        {"role": "system", "content": "Clasificá el texto y listá entidades sensibles. Respondé solo JSON."},
+        {"role": "user", "content": "Texto sintético de validación: reunión de equipo sin datos reales."},
+    ],
+    "schema": {
+        "type": "object",
+        "properties": {
+            "categoria": {"type": "string", "enum": ["COMERCIAL", "LEGAL", "FINANZAS", "GENERAL"]},
+            "entidades": {"type": "array", "maxItems": 4, "items": {"type": "string", "maxLength": 40}},
+        },
+        "required": ["categoria", "entidades"],
+        "additionalProperties": False,
+    },
+    "max_tokens": 3072,
+}
+# what llama-server logs per model load (b12329; the same patterns as bench/gpu-evidence.sh `loads`)
+LOAD_START = re.compile(r"load_model: loading model ")
+OFFLOAD = re.compile(r"load_tensors: offloaded (\d+)/(\d+) layers to GPU")
+BUFFER = re.compile(r"load_tensors:\s+(\S+) model buffer size =\s*([\d.]+) MiB")
+CUDA_BUFFER = re.compile(r"CUDA\d+")  # not CUDA_Host: pinned host memory
+LOADED = re.compile(r": model loaded\s*$", re.M)
+VERBOSITY = re.compile(r"verbosity = (\d+)")
+LOAD_LOG_LEVEL = 4  # llama.cpp logs load_tensors at 4 (trace) and its default is 3 (run-server.sh: -lv 4)
+OFFLOAD_STATUS = ("cpu_fallback", "partial", "no_evidence", "verified")  # worst first
+# llama.cpp always keeps the input layer in host memory: token_embd, 1288 of 27261 MiB (4.7%) in the pinned Q8_0
+HOST_WEIGHTS_MAX = 0.10
+EVIDENCE_MAX = 20000  # gpu-evidence.sh cuts its output here
+# A09-2: the reserved split is spent only if the calibration shows that the path works (valid answers, not quality)
+EVAL_GATE = 0.8
 
 
 class Interrupted(BaseException):
@@ -110,6 +149,21 @@ def _load_measure() -> Any:
     return mod
 
 
+def job_answer(output: Any) -> dict[str, bool]:
+    """Whether the job's output is a whole answer of its schema, and whether a maximum of the schema may have cut it
+    (recorded, not judged: the cycle proves the path of a job, and the quality of the answers is measured apart)."""
+    props = JOB["schema"]["properties"]
+    most, longest = props["entidades"]["maxItems"], props["entidades"]["items"]["maxLength"]
+    if not isinstance(output, dict) or set(output) != set(props) or not isinstance(output["entidades"], list):
+        return {"complete": False, "at_schema_limit": False}
+    items = output["entidades"]
+    fits = len(items) <= most and all(isinstance(x, str) and len(x) <= longest for x in items)
+    return {
+        "complete": fits and output["categoria"] in props["categoria"]["enum"],
+        "at_schema_limit": fits and (len(items) == most or any(len(x) == longest for x in items)),
+    }
+
+
 def profile_slots(name: str) -> int:
     """Slots of a profile from its definition in this checkout (the same file the host runs)."""
     path = PROFILES_DIR / f"{name}.env"
@@ -128,17 +182,82 @@ def aws_target_model() -> tuple[str, dict[str, Any]]:
     return model_id, m["models"][model_id]
 
 
-def gpu_offload(text: str) -> dict[str, Any]:
-    """GPU offload evidence of a server log: every model load must report `offloaded N/N layers to GPU`."""
-    loads = [(int(a), int(b)) for a, b in OFFLOAD.findall(text)]
-    full = bool(loads) and all(a == b for a, b in loads)
-    return {
-        "loads": len(loads),
-        "offloaded": [f"{a}/{b}" for a, b in loads],
-        "all_layers_on_gpu": full,
-        "status": "no_evidence" if not loads else ("verified" if full else "partial"),
-        "lines": [ln.strip()[-200:] for ln in text.splitlines() if OFFLOAD.search(ln)][:20],
+def _load_verdict(lines: list[str]) -> tuple[str, str, dict[str, Any]]:
+    """One model load of the server log: (status, reason, what its lines say)."""
+    text = "\n".join(lines)
+    layers = [(int(a), int(b)) for a, b in OFFLOAD.findall(text)]
+    buffers = [(name, float(mib)) for name, mib in BUFFER.findall(text)]
+    gpu = sum(mib for name, mib in buffers if CUDA_BUFFER.fullmatch(name))
+    host = sum(mib for _, mib in buffers) - gpu
+    seen = {
+        "offloaded": [f"{a}/{b}" for a, b in layers],
+        "gpu_mib": round(gpu, 2),
+        "host_mib": round(host, 2),
+        "loaded": bool(LOADED.search(text)),
     }
+    if buffers and not gpu:
+        return "cpu_fallback", "every weight is in host memory, none in a CUDA buffer", seen
+    if any(a != b or not b for a, b in layers):
+        return "partial", f"layers on the GPU: {', '.join(seen['offloaded'])}", seen
+    if host > HOST_WEIGHTS_MAX * (gpu + host):
+        return "partial", f"{host:.0f} MiB of weights in host memory, {gpu:.0f} MiB on the GPU", seen
+    wanted = (("`offloaded N/N`", layers), ("`CUDA model buffer size`", buffers), ("`model loaded`", seen["loaded"]))
+    missing = [name for name, found in wanted if not found]
+    if missing:
+        return "no_evidence", f"the load has no {' and no '.join(missing)} line", seen
+    return "verified", "", seen
+
+
+def gpu_offload(text: str) -> dict[str, Any]:
+    """Where the weights of every model load of a server log are (the lines of `gpu-evidence.sh loads`). A load is
+    `verified` only with both lines of llama.cpp's load_tensors: `offloaded N/N layers to GPU`, which repeats what was
+    asked for (it says N/N also with every weight on the CPU), and the sizes of the buffers the weights are in: CUDA,
+    and no more host memory than the input layer needs. The result is the worst of the loads: cpu_fallback, partial,
+    no_evidence, verified. A load that was cut before `model loaded` counts only if it was not going to the GPU."""
+    loads: list[list[str]] = [[]]
+    for line in text.splitlines():
+        if LOAD_START.search(line):
+            loads.append([])
+        loads[-1].append(line)
+    if not any(OFFLOAD.search(x) or BUFFER.search(x) or LOADED.search(x) for x in loads[0]):
+        loads.pop(0)  # what the server logs before its first load
+    verdicts = [_load_verdict(x) for x in loads]
+    judged = [
+        v for n, v in enumerate(verdicts, 1) if v[2]["loaded"] or n == len(verdicts) or v[0] in OFFLOAD_STATUS[:2]
+    ]
+    status, reason, _ = min(judged, key=lambda v: OFFLOAD_STATUS.index(v[0]), default=("no_evidence", "", {}))
+    levels = [int(x) for x in VERBOSITY.findall(text)]
+    if not judged:
+        reason = "the log has no model load"
+    if status == "no_evidence" and levels and min(levels) < LOAD_LOG_LEVEL:
+        reason += f"; the server ran with log level {min(levels)} and load_tensors is logged at {LOAD_LOG_LEVEL}"
+    if len(text) >= EVIDENCE_MAX and status == "verified":
+        status, reason = "no_evidence", "the load lines were cut: later loads are unknown"
+    return {
+        "loads": len(judged),
+        "unfinished_loads": len(verdicts) - len(judged),
+        "offloaded": [x for v in judged for x in v[2]["offloaded"]],
+        "gpu_mib": [v[2]["gpu_mib"] for v in judged],
+        "host_mib": [v[2]["host_mib"] for v in judged],
+        "log_levels": sorted(set(levels)),
+        "all_layers_on_gpu": status == "verified",
+        "status": status,
+        "reason": reason,
+        "lines": [x.strip()[-200:] for x in text.splitlines() if OFFLOAD.search(x) or BUFFER.search(x)][:40],
+    }
+
+
+def gpu_diagnostic(why: str, offload: dict[str, Any] | None, read: Callable[[str], str]) -> str:
+    """The bounded diagnostic of a host whose weights are not proven to be on the GPU: the parser's result, then
+    nvidia-smi and the server log, both read with `read(mode)` (gpu-evidence.sh). A part that cannot be read says so:
+    it never hides the failure that asked for it, nor delays the cleanup beyond the two reads."""
+    parts = [f"=== failure\n{why}", "=== parser result\n" + json.dumps(offload, indent=2)]
+    for mode, title in (("diagnostic", ""), ("log", "=== server log\n")):
+        try:
+            parts.append(title + read(mode))
+        except Exception as exc:  # noqa: BLE001 - recorded in the diagnostic
+            parts.append(f"=== {mode}: unavailable\n{exc}")
+    return "\n\n".join(parts) + "\n"
 
 
 def _raise_interrupted(signum: int, _frame: Any) -> None:
@@ -156,6 +275,7 @@ class Validation:
         # every child runs on this interpreter (the controller environment's): cce-inference and measure.py
         self.env = {**os.environ, "CCE_INFERENCE_CONFIG": str(Path(a.config).resolve()), "CCE_PYTHON": sys.executable}
         self.measure_script = os.environ.get("CCE_MEASURE_SCRIPT", str(MEASURE))
+        self.started = time.monotonic()
         self.bg: dict[str, subprocess.Popen[bytes]] = {}
         self.summary: dict[str, Any] = {"instance_id": a.instance_id, "steps": {}, "verdicts": {}}
         self.spot: bool = a.purchase_option == "spot"
@@ -349,22 +469,7 @@ class Validation:
         self.start_bg("controller", [str(CLI), "serve"])
         self.start_bg("worker", [str(CLI), "work"])
         job = self.ev / "job.json"
-        payload = {
-            "messages": [
-                {"role": "system", "content": "Clasificá el texto y listá entidades sensibles. Respondé solo JSON."},
-                {"role": "user", "content": "Texto sintético de validación: reunión de equipo sin datos reales."},
-            ],
-            "schema": {
-                "type": "object",
-                "properties": {
-                    "categoria": {"type": "string", "enum": ["COMERCIAL", "LEGAL", "FINANZAS", "GENERAL"]},
-                    "entidades": {"type": "array", "items": {"type": "string"}},
-                },
-                "required": ["categoria", "entidades"],
-            },
-            "max_tokens": 3072,
-        }
-        job.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        job.write_text(json.dumps(JOB, ensure_ascii=False), encoding="utf-8")
         t_submit = time.time()
         jid = self.cli("submit", str(job)).stdout.strip()
         self.log(f"job {jid} submitted; waiting for the job-driven start (no manual start)")
@@ -384,7 +489,10 @@ class Validation:
         self.save("job-result.json", record)
         demand = [e for e in events if e["kind"] == "start_requested" and e["ts"] >= t_submit - 1]
         ready = [e for e in events if e["kind"] == "ready"]
-        result = json.loads(record["result"]) if isinstance(record.get("result"), str) else record.get("result")
+        result = json.loads(record.get("result") or "{}")
+        answer = job_answer(result.get("output"))
+        # counts only (controller llama.py generation_stats): of the answer, or of the one that was rejected
+        generation = result.get("generation") or json.loads(record.get("error_detail") or "{}")
         start = (
             {"running_instance_adopted": any(e["kind"] == "adopted_running_instance" for e in events)}
             if self.spot
@@ -396,7 +504,7 @@ class Validation:
             "ec2_started": "ec2_running_observed" in marks,
             "verified_ready": bool(ready) and ready[0].get("code") in ("canary_ok", "models_ok"),
             "job_succeeded": record.get("status") == "succeeded",
-            "structured_result": isinstance(result, dict) and isinstance(result.get("output"), dict),
+            "structured_result": answer["complete"] and generation.get("finish_reason") == "stop",
         }
         timeline = {
             **marks,
@@ -406,11 +514,22 @@ class Validation:
             "job_started": record.get("started_at"),
             "job_finished": record.get("finished_at"),
         }
-        self.summary["steps"]["job_cycle"] = {"job_id": jid, "checks": checks, "timeline": timeline}
+        self.summary["steps"]["job_cycle"] = {
+            "job_id": jid,
+            "checks": checks,
+            "timeline": timeline,
+            "error_code": record.get("error_code"),
+            "generation": generation,
+            "at_schema_limit": answer["at_schema_limit"],
+        }
         self.save("job-cycle.json", self.summary["steps"]["job_cycle"])
         if not all(checks.values()):
-            raise ValidationFailed(f"job-driven cycle: {checks}")
-        self.log(f"job-driven cycle verified: {checks}")
+            raise ValidationFailed(f"job-driven cycle: {checks}; job: {record.get('error_code')} {generation}")
+        self.log(f"job-driven cycle verified: {checks}; generation: {generation}")
+        if answer["at_schema_limit"]:
+            self.log(
+                "WARNING: the job's answer reached a maximum of its schema: the model may not have ended it itself"
+            )
 
     # --- 2. host evidence -------------------------------------------------------------------------------------------
 
@@ -448,17 +567,23 @@ class Validation:
         self.server_log("job-cycle", strict=True)
 
     def server_log(self, name: str, *, strict: bool) -> dict[str, Any]:
-        """Save the server journal of this boot (server-journal-NAME.log) and its GPU offload evidence; strict: a
-        load that did not put every layer on the GPU, or no load line at all, fails the validation."""
-        cmd = os.environ.get("CCE_SERVER_LOG_CMD", SERVER_LOG_CMD)
-        assert self.a.instance_id
-        r = self.run([str(SSM_RUN), self.a.instance_id, cmd, "120"], timeout=300, check=strict)
-        (self.ev / f"server-journal-{name}.log").write_text(r.stdout, encoding="utf-8")
-        offload = gpu_offload(r.stdout) if r.returncode == 0 else {"status": "unavailable", "error": r.stderr[-300:]}
+        """Save the server log of this boot (server-journal-NAME.log) and where the weights of its loads are
+        (gpu-offload-NAME.json); strict: anything but `verified` saves gpu-diagnostic.txt, while the instance is still
+        there, and fails the validation."""
+        offload: dict[str, Any]
+        try:
+            offload = gpu_offload(self.on_host("bench/gpu-evidence.sh", "loads", timeout=60))
+            log = self.on_host("bench/gpu-evidence.sh", "log", timeout=60)
+            (self.ev / f"server-journal-{name}.log").write_text(log, encoding="utf-8")
+        except (ValidationFailed, subprocess.TimeoutExpired) as exc:
+            offload = {"status": "unavailable", "all_layers_on_gpu": False, "reason": str(exc)[-300:]}
         self.save(f"gpu-offload-{name}.json", offload)
         self.summary["steps"].setdefault("gpu_offload", {})[name] = offload
-        if strict and not offload.get("all_layers_on_gpu"):
-            raise ValidationFailed(f"GPU offload ({name}): not every layer of every load is on the GPU: {offload}")
+        if strict and not offload["all_layers_on_gpu"]:
+            why = f"GPU offload ({name}): {offload['status']}: {offload['reason']}"
+            text = gpu_diagnostic(why, offload, lambda m: self.on_host("bench/gpu-evidence.sh", m, timeout=120))
+            (self.ev / "gpu-diagnostic.txt").write_text(text, encoding="utf-8")
+            raise ValidationFailed(f"{why} (gpu-diagnostic.txt)")
         self.log(f"GPU offload ({name}): {offload['status']} {offload.get('offloaded')}")
         return offload
 
@@ -517,7 +642,7 @@ class Validation:
                     files.append(self.ev / f"{label}.json")
                     self.measured("run", files[-1], [*common, *args, *self.memory_hooks(label)], label=label, tag=tag)
                 if reference and self.a.parity_pkg:
-                    self.run(
+                    r = self.run(
                         [
                             str(BENCH / "parity.sh"),
                             "--pkg",
@@ -536,6 +661,8 @@ class Validation:
                         timeout=4 * 3600,
                         check=False,
                     )
+                    self.summary["steps"]["parity"] = {"exit": r.returncode, "error": r.stderr.strip()[-400:]}
+                    self.log(f"parity on {prof}: exit {r.returncode}")
             vout = self.ev / f"verdict-{prof}.json"
             vout.unlink(missing_ok=True)
             flags = ["--reference"] if reference else []
@@ -553,8 +680,51 @@ class Validation:
                     f"{verdict['failures']}): D-A09-05, ask the user"
                 )
                 break
+            if reference and self.a.eval_thresholds:
+                self.evaluation()
         if not self.summary["verdicts"] or any(v["verdict"] != "pass" for v in self.summary["verdicts"].values()):
             raise ValidationFailed(self.summary.get("escalation", "no profile verdict"))
+
+    def evaluate(self, split: str, *args: str) -> dict[str, Any]:
+        """One evaluate.py run, bounded by --eval-deadline. What it wrote before being cut stays in its directory."""
+        out = self.ev / f"evaluation-{split}"
+        left = self.a.eval_deadline - (time.monotonic() - self.started)
+        if left <= 0:
+            return {"status": "not_run", "reason": "no time left before --eval-deadline"}
+        argv = [self.a.eval_python, str(EVALUATE), "run", "--bench", self.a.parity_pkg, "--split", split]
+        argv += ["--base-url", self.a.base_url, "--key-file", self.a.key_file, "--model", self.alias]
+        argv += ["--model-version", f"sha256-{self.model['sha256'][:16]}"]
+        argv += ["--artifact", str(self.ev / "model-record.json"), "--thresholds", self.a.eval_thresholds]
+        label = f"evaluation-{split}"
+        argv += ["--memory-start-cmd", self.ssm_cmd("bench/mem-sample.sh", "start", label)]
+        argv += ["--memory-stop-cmd", self.ssm_cmd("bench/mem-sample.sh", "stop", label)]
+        self.log(f"A09-2 evaluation, {split}: at most {left / 60:.0f} min")
+        try:
+            r = self.run([*argv, "--out", str(out), *args], timeout=left, check=False)
+        except subprocess.TimeoutExpired:
+            return {"status": "cut", "reason": f"--eval-deadline reached after {left / 60:.0f} min"}
+        except OSError as exc:
+            return {"status": "failed", "reason": str(exc)[-400:]}
+        try:
+            s = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"status": "failed", "exit": r.returncode, "reason": r.stderr.strip()[-400:]}
+        validity = [m["validez"] for rep in s["metrics"].values() for m in rep.values()]
+        done = {"status": "finished", "exit": r.returncode, "verdict": s["verdict"], "repetitions": s["repetitions"]}
+        return done | {"min_validity": min(validity, default=0.0), "formal": s["scoring"]["formal"]}
+
+    def evaluation(self) -> None:
+        """A09-2 on the reference profile: its result is the model's quality, not this validation's verdict."""
+        steps = self.summary["steps"]["evaluation"] = {"gate_min_validity": EVAL_GATE}
+        cal = steps["calibracion"] = self.evaluate("calibracion", "--reps", "1", "--long", "1")
+        self.log(f"A09-2 calibration: {cal}")
+        if cal["status"] != "finished" or cal["min_validity"] < EVAL_GATE:
+            why = "the calibration did not finish or is below the validity gate: the reserved split was not used"
+            steps["evaluacion"] = {"status": "not_run", "reason": why}
+        else:
+            sizes = ["--reps", str(self.a.eval_reps), "--long", str(self.a.eval_long), "--protect"]
+            steps["evaluacion"] = self.evaluate("evaluacion", *sizes)
+        self.log(f"A09-2 evaluation: {steps['evaluacion']}")
 
     # --- 4. restore the original profile while the instance is running ---------------------------------------------
 
@@ -711,10 +881,18 @@ def main() -> int:
     ap.add_argument("--requests", type=int, default=20)
     ap.add_argument("--prompt-tokens", type=int, default=1800)
     ap.add_argument("--parity-pkg", help="unpacked external results package (outside Git) for parity.sh")
+    ap.add_argument("--eval-thresholds", help="A09-2 thresholds (outside Git): also run eval/evaluate.py")
+    ap.add_argument("--eval-python", default=sys.executable, help="interpreter with the engine installed")
+    ap.add_argument("--eval-reps", type=int, default=3)
+    ap.add_argument("--eval-long", type=int, default=3)
+    ap.add_argument("--eval-deadline", type=float, default=6 * 3600, help="seconds from the start of this script")
     ap.add_argument("--job-timeout", type=float, default=2400)
     ap.add_argument("--load-timeout", type=float, default=1800)
     ap.add_argument("--stop-timeout", type=float, default=900)
-    return Validation(ap.parse_args()).main()
+    a = ap.parse_args()
+    if a.eval_thresholds and not a.parity_pkg:
+        ap.error("--eval-thresholds needs --parity-pkg (the benchmark is in the same package)")
+    return Validation(a).main()
 
 
 if __name__ == "__main__":

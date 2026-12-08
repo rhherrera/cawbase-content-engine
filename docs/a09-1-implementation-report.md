@@ -1,6 +1,6 @@
 # Informe de implementación de A09-1
 
-> **Estado: A09-1 implementada; objetivo AWS cambiado por el usuario a `g6e.xlarge` (NVIDIA L40S) + Qwen3.6-27B Q8_0 con todos los pesos en GPU (D-A09-08), PENDIENTE de validación real (cuota G/VT = 0 vCPU con la solicitud de aumento abierta; el despliegue y la corrida requieren autorización de gasto aparte); on-premise sigue con Q4_K_M; aceptación pendiente del usuario. Los pasos A y B de §4 se ejecutan con un comando local desde la máquina del operador (§2.10, D-A09-09), probado con AWS simulado y con lecturas reales sin escrituras; la automatización por GitHub Actions (§2.7–§2.9) se retiró. Desde el 2026-12-01 la región es la de la solicitud, `us-east-1` o `us-west-2` (§2.12, D-A09-10); en `us-east-1` las cuatro corridas del 2026-11-25 fallaron al crear la instancia por falta de capacidad, y en `us-west-2` las dos del 2026-12-02 (`us-west-2a` y `us-west-2b`) también. Desde el 2026-12-02 una solicitud puede declarar la secuencia `g6e.xlarge` → `g6e.2xlarge` y una sola corrida prueba la alternativa tras un rechazo de capacidad confirmado (§2.13, D-A09-11), probada con AWS simulado y lecturas reales.** Los datos de L4/Q4_K_M de este informe son **históricos**; el cambio de objetivo está en §2.6. Este informe separa tres niveles de evidencia: **simulación** (§2.1), **artefactos y servicios reales fuera de la GPU** (§2.2) y **GPU real** (§2.3, ninguna). Las correcciones de la revisión 1 (sobre `889e2fe`) están en §2.4 y las de la revisión 2 (sobre `de3e8e2`), en §2.5. La receta exacta de la validación pendiente está en §4. Contrato: [inference-deployment.md](inference-deployment.md); matriz: [especificación](features/A09-1-despliegue-de-inferencia-y-operacion.md); decisiones: [A09-decisions](decisions/A09-decisions.md).
+> **Estado: A09-1 implementada y VALIDADA EN GPU REAL el 2026-12-08, con Qwen3.6-27B Q8_0 en una `g6e.2xlarge` (NVIDIA L40S, Spot, `us-west-2b`) y el alcance de D-A09-13 ([§2.19](#219-validación-en-gpu-real-2026-12-08), [§2.20](#220-paridad-de-q8_0-y-sesión-de-cierre-2026-12-08)); cerrada por el usuario (2026-12-08, D-A09-15).** `g6e.xlarge` arrancó y cargó el modelo en GPU (§2.18), pero no completó la validación. On-premise (Q4_K_M) no se probó en hardware real. Las secciones 2.1 a 2.18 conservan la evidencia y el estado de cada entrega: cuando dicen que la GPU está pendiente, describen ese momento. Contrato: [inference-deployment.md](inference-deployment.md); matriz: [especificación](features/A09-1-despliegue-de-inferencia-y-operacion.md); decisiones: [A09-decisions](decisions/A09-decisions.md).
 
 ## 1. Qué se entregó
 
@@ -40,7 +40,7 @@ Suite del controlador (`deploy/inference/controller/tests`, 99 pruebas): reglas 
 
 ### 2.3 GPU real
 
-**Ninguna.** No se levantó ninguna instancia ni se ejecutó ningún modelo: la cuota de instancias G/VT es 0 vCPU (Q-A09-01, solicitud abierta) y no hay autorización de gasto (Q-A09-02). El Mac de desarrollo (M1, 16 GiB) no puede alojar los GGUF (19,4 GB Q4_K_M; 28,6 GB Q8_0). La «prueba real de inferencia estructurada» de A09-1 queda **pendiente** (§4).
+Las mediciones están en §2.19 y §2.20 (2026-12-08). Los intentos anteriores no las produjeron: una instancia Spot se lanzó sin ejecutar el modelo (§2.16), otra lo cargó sin probar que estuviera en la GPU (§2.17) y una On-Demand lo cargó completo en la GPU, pero su primer trabajo quedó truncado (§2.18). En la entrega inicial no se levantó ninguna instancia.
 
 ### 2.4 Correcciones de la revisión 1 (sobre `889e2fe`)
 
@@ -267,15 +267,141 @@ Sobre `ee94846`, misma rama (E-A09-60). Antes, si la validación pasaba y la res
 
 No se repitieron la suite completa del controlador ni la de la raíz, salvo `tests/test_a09_aws_validation_local.py`. Nada se lanzó ni se cambió en AWS.
 
+### 2.16 Formato de las fechas del watchdog (encargo del usuario, 2026-12-07)
+
+Rama `fix/a09-1-watchdog-date-format`, desde `main` en `d7ed0a1` (E-A09-61).
+
+**Evidencia A (AWS real, búsqueda ejecutada por el usuario; eventos y parámetros leídos de su evidencia local).** Tras 26 rechazos por capacidad, el intento 27 lanzó una `g6e.xlarge` Spot en `us-west-2b`. El `Host` llegó a `CREATE_COMPLETE` y el `Watchdog` a `CREATE_FAILED`: `Invalid request provided: EndDate needs to follow the format yyyy-MM-ddTHH:mm:ss.SSSZ`. El stack se borró, la instancia quedó `terminated` y los dos stacks base volvieron a sus parámetros, todo verificado por el buscador. La validación no se ejecutó.
+
+**Causa.** El orquestador calculaba bien los instantes, pero los convertía con `iso()`, que termina en segundos (`…:SSZ`). Ese texto viajaba sin cambios: parámetros `WatchdogStart` y `WatchdogEnd` de `CreateStack`, cuyo `AllowedPattern` admitía solo esa forma, y de ahí por `!Ref` a `StartDate` y `EndDate`. El formato nunca tuvo milisegundos; no se perdían en el camino. On-Demand y Spot comparten ese código, así que ambos fallaban; antes no se vio porque ninguna creación había pasado del `Host`. El simulador aceptaba cualquier fecha.
+
+**Corrección.** `schedule_date()` emite `…:SS.000Z` para el schedule del stack y para el propio de `reuse`; el `AllowedPattern` exige los milisegundos. Los instantes, los plazos, la acción del watchdog, la limpieza y el presupuesto no cambian.
+
+**Evidencia S (AWS simulado, macOS).** El `aws` falso valida el `AllowedPattern` en `CreateStack` y el formato en el recurso, con la instancia ya lanzada. Regresiones en On-Demand y Spot: valores exactos enviados a CloudFormation (reserva + límite + 15 min, y 3 h más); el código y el patrón anteriores reproducen el rechazo observado, con limpieza verificada; con la plantilla nueva, la fecha anterior se rechaza sin lanzar nada. Además, las fechas de `reuse` y una sesión del buscador detenida por un error inesperado, que sigue con su saldo y su próxima combinación. Sin la corrección, las pruebas de valores exactos fallan con el mensaje de AWS.
+
+| Ambiente | Comando | Resultado |
+|---|---|---|
+| macOS | `cd deploy/inference/controller && uv run pytest -q -rs` | **293 aprobadas**, 1 omitida (guardia de inactividad: necesita `/proc/uptime`); incluye `test_aws_validation.py` (148) y `test_capacity_search.py` (43) |
+| macOS | `uv run pytest -q tests/test_a09_aws_validation_local.py` | **14 aprobadas** |
+| macOS | ruff, formato y mypy; `build_template.py --check`; `check` de los dos comandos; `check_doc_links.py` | sin hallazgos; al día; 0 errores; `bad 0` |
+| AWS real, solo lecturas | `validate-template` de `cloudformation.yaml`; esquema público de `AWS::Scheduler::Schedule` (`describe-type`) | aceptada; los permisos que pide su creación y su borrado ya están en el rol de ejecución |
+
+**No verificado.** La creación real del schedule con las fechas corregidas: `validate-template` no ejecuta el recurso. No se lanzó ni se cambió nada en AWS. Linux local y GitHub Actions no se ejecutaron para este cambio.
+
+### 2.17 Evidencia de la carga en GPU (encargo del usuario, 2026-12-08)
+
+Rama `fix/a09-1-gpu-offload-evidence`, desde `7b7a97e` (§2.16, todavía sin merge en `main`). E-A09-62 y E-A09-63.
+
+**Evidencia A (AWS real, búsqueda ejecutada por el usuario; leída de su evidencia local).** El intento 28 lanzó una `g6e.2xlarge` Spot en `us-west-2b`. El stack llegó a `CREATE_COMPLETE` con el schedule del watchdog: **las fechas de E-A09-61 quedan verificadas en AWS real**. El bootstrap instaló el runtime `b12329` (CUDA 13.5) y el Q8_0 verificado, y `llama-server` registró `model loaded`. La corrida se detuvo antes del benchmark con `no_evidence`; instancia terminada y limpieza verificada.
+
+**Causa.** El servidor corría con `verbosity = 3`, el valor por defecto. En el commit fijado, `common_log_get_verbosity` asigna el nivel 4 a los mensajes INFO de libllama, entre ellos los de `load_tensors`. La línea que exigía el validador **no podía aparecer nunca**, con GPU o sin ella. El journal se capturó completo y la expresión del parser coincide con el texto de `b12329`: no fue un recorte ni un mensaje mal interpretado. El simulador imprimía la línea sin mirar el nivel.
+
+**Qué no se puede saber del intento 28.** Si los pesos estaban en la GPU. No se guardó `nvidia-smi` ni ninguna línea de buffers, y la instancia ya no existe.
+
+**Defectos relacionados, corregidos en el mismo cambio.**
+
+- `offloaded N/N` repite lo pedido: con `--device none`, un `llama-server` real la imprime completa con todos los pesos en `CPU_Mapped`. El criterio anterior habría aprobado ese caso.
+- Sin dispositivo CUDA, `b12329` no imprime la línea: se confundía con falta de evidencia.
+- Con nivel 4, una carga puede superar los 24 000 caracteres que devuelve Run Command: las líneas se extraen en el host.
+- El nivel 4 registra los últimos cuatro caracteres de la API key: `run-server.sh` descarta esa línea.
+
+**Evidencia A (sin GPU NVIDIA ni AWS).** `llama-server` de Homebrew (`0.7.0`, build 11669, Metal; no es `b12329`) con un GGUF sintético, a través del `run-server.sh` real: nivel 3 sin líneas de carga, nivel 4 con ellas; carga parcial y `--device none` clasificadas bien; ni la clave ni el prompt en el log; parada con salida 0. Ubuntu 24.04 con systemd real en Docker local (arm64), el paquete real de la plantilla y un `llama-server` simulado: sin CUDA, `bootstrap.sh` termina antes de descargar; con CUDA, la unidad arranca, reinicia y se detiene bien con el filtro del log. La cabecera del GGUF fijado (solo lectura) da 64 bloques más la salida (65 capas) y `token_embd` de 1288 MiB.
+
+**Evidencia S (AWS simulado, macOS).** El simulador reproduce el nivel de log, el límite de Run Command y la línea de la clave. Regresiones en On-Demand y Spot: el fallo del intento 28, sin evidencia, parcial, CPU y CPU con `65/65`; cada una falla antes del benchmark, guarda el diagnóstico antes de borrar o terminar, no deja la clave en ningún archivo y verifica la limpieza y el watchdog. Además: CUDA no disponible en el bootstrap, diagnóstico ilegible que no bloquea la limpieza y 17 logs del parser.
+
+| Ambiente | Comando | Resultado |
+|---|---|---|
+| macOS | `cd deploy/inference/controller && uv run pytest -q -rs` | **324 aprobadas**, 1 omitida (guardia de inactividad: necesita `/proc/uptime`); incluye `test_aws_validation.py` (159), `test_capacity_search.py` (43) y `test_gpu_validation.py` (35) |
+| macOS | `uv run pytest -q tests/test_a09_aws_validation_local.py` | **14 aprobadas** |
+| macOS | ruff, formato y mypy; `shellcheck -S warning`; `build_template.py --check`; `check` de los dos comandos; `check_doc_links.py` | sin hallazgos; al día; 0 errores; `bad 0` |
+
+**No verificado.** En GPU real: que `check-gpu.sh` vea la L40S con las restricciones de la unidad, las líneas de `load_tensors` de `b12329` con CUDA y el reparto de memoria previsto. No se lanzó ni se cambió nada en AWS. GitHub Actions no se ejecutó para este cambio.
+
+### 2.18 Salida truncada del primer trabajo por demanda (encargo del usuario, 2026-12-08)
+
+Rama `fix/a09-1-watchdog-date-format`, sobre `0e5820f` (incluye §2.16 y §2.17). E-A09-64 y E-A09-65.
+
+**Evidencia A (AWS real, búsqueda ejecutada por el usuario; leída de su evidencia local).** El intento 33 lanzó una `g6e.xlarge` On-Demand en `us-west-2a`. **Verificado en GPU real por primera vez:** `check-gpu.sh` vio la L40S; las dos cargas (provisión y arranque por demanda) dieron `offloaded 65/65`, 25 972 MiB en `CUDA0` y 1288 MiB en el host; el trabajo encendió la instancia y el canario verificó la disponibilidad en 229 s. El trabajo terminó en `output_invalid:output_truncated` y la campaña no empezó. Limpieza verificada. **Sigue sin haber ninguna medición de los perfiles.**
+
+**Confirmado.**
+
+- La señal es `finish_reason = "length"` de `llama-server`: `LlamaClient` la traduce a `output_truncated` y el ejecutor a `output_invalid:output_truncated`.
+- El límite fue `max_tokens` del trabajo: 3072 tokens generados de 3072, en 129 s (23,7 tokens/s).
+- No intervinieron la ventana de contexto (46 tokens de prompt, 3117 de 8192, `truncated = 0`) ni el plazo de 180 s.
+- El esquema del trabajo admitía una respuesta sin fin: arreglo sin `maxItems` y strings sin `maxLength`.
+
+**Inferido, no observado.** Que el razonamiento se cortó en 512 y los otros 2500 tokens, aproximadamente, fueron un JSON que no cerraba. Lo apoyan el muestreador de `b12329` y la corrida externa (mismo build y presupuesto; Q4_K_M, otro prompt y otro esquema, también sin máximos): sus 175 respuestas terminaron en `stop` con 514 a 652 tokens. Las líneas que lo habrían mostrado existían en el nivel 4 y quedaron en el tramo recortado del log: el progreso, una línea cada 3 s, ocupó el final.
+
+**No se puede saber del intento 33.** Qué escribió el modelo: un string interminable, elementos repetidos u otra cosa. La respuesta no se guarda y el detalle del error estaba vacío.
+
+**Corrección.** El trabajo y `measure.py`, que tenía el mismo defecto y era el paso siguiente, usan esquemas finitos. `max_tokens`, el contexto y el presupuesto de razonamiento no cambian. Una salida truncada se sigue rechazando, y `structured_result` ahora exige `stop` y todos los campos. Instrumentación en E-A09-65.
+
+**Evidencia A (sin GPU NVIDIA ni AWS).** `llama-server` de Homebrew (build 11669, no es `b12329`) con los argumentos del servicio, un GGUF sintético y sesgos que le impiden cerrar strings o arreglos. Con el esquema del intento 33: `length`, 3072 tokens, 511 caracteres de razonamiento y 2552 de JSON abierto, `truncated = 0`. Con los esquemas nuevos: `stop` y JSON válido, con 581 a 871 tokens. Es un modelo sin entrenar: prueba el mecanismo, no qué hará Qwen. Las reglas de la gramática se leyeron en el código del commit fijado.
+
+**Evidencia S (simulado, macOS).** El servidor simulado puede no cerrar nunca una respuesta. Con el código anterior, la secuencia completa falla como el intento 33; con el nuevo, termina validada con arranque por demanda. Además: cota de la respuesta más larga de cada esquema, detalle sin contenido, respuestas incompletas rechazadas y las líneas del razonamiento conservadas en el log.
+
+| Ambiente | Comando | Resultado |
+|---|---|---|
+| macOS | `cd deploy/inference/controller && uv run pytest -q -rs` | **335 aprobadas**, 1 omitida (guardia de inactividad: necesita `/proc/uptime`) |
+| macOS | `uv run pytest -q tests/test_a09_aws_validation_local.py` | **14 aprobadas** |
+| macOS | ruff, formato y mypy; `shellcheck -S warning`; `build_template.py --check`; `check` de los dos comandos; `check_doc_links.py` | sin hallazgos; al día; 0 errores; `bad 0` |
+
+**No verificado.** Que Qwen Q8_0 cierre el trabajo en GPU real y toda la campaña de perfiles. No se lanzó ni se cambió nada en AWS. GitHub Actions no se ejecutó para este cambio.
+
+### 2.19 Validación en GPU real (2026-12-08)
+
+**Evidencia G (AWS real; búsqueda `q8-search-02` ejecutada por el usuario, leída de su evidencia local).** Trece rechazos por capacidad y, en el intento 14, una `g6e.2xlarge` **Spot** en `us-west-2b`: salida 0, validación aprobada y limpieza verificada. NVIDIA L40S (46 068 MiB), driver 620.70.10, Ubuntu 24.04.5, llama.cpp `b12329` (CUDA 13.5).
+
+- **Artefacto.** Q8_0 descargado en el host: 28 595 762 752 bytes y el SHA-256 del manifiesto.
+- **Pesos en GPU.** Todas las cargas dieron `offloaded 65/65`, con 25 972 MiB en `CUDA0`. Los otros 1288 MiB son los embeddings de entrada, que llama.cpp deja siempre en el host.
+- **Trabajo estructurado.** Un trabajo durable pasó por el controlador y terminó en `succeeded`, con `stop`, 522 tokens y todos los campos del esquema. El contenido era inventado (para un texto sin datos respondió una categoría y cuatro entidades): prueba el camino, no la calidad.
+
+Campaña con 20 solicitudes por corrida (6 en la de sobrecarga), prompts de unos 1800 tokens y salida estructurada: todas terminaron sin errores ni cortes.
+
+| Perfil | Veredicto | Mediana por solicitud | Generación | Pico de VRAM (libre) |
+|---|---|---|---|---|
+| `reference-8k-1slot`, 1 a la vez | `pass` | 24,0 s (p95 24,1 s) | 23,5 tokens/s | 27 309 MiB (18 759) |
+| `reference-8k-1slot`, 3 a la vez (cola) | `pass` | 71,3 s | 23,5 tokens/s | 27 309 MiB (18 759) |
+| `candidate-16k-1slot`, 1 a la vez | `pass` | 24,0 s | 23,6 tokens/s | 27 829 MiB (18 239) |
+| `candidate-16k-2slot` (8k por slot), 1 a la vez | `pass` | 24,0 s | 23,6 tokens/s | 27 971 MiB (18 097) |
+| `candidate-16k-2slot`, 2 a la vez | `pass` | 27,0 s | 39,5 tokens/s en total | 27 973 MiB (18 095) |
+
+- **Memoria del host.** Pico de 11,6 GiB de RAM usada.
+- **Arranque.** Primera instalación: 161 s hasta la instancia, 228 s hasta SSM y 825 s hasta terminar el bootstrap, con la descarga. Reinicio del servidor con los pesos en la caché de páginas: 3,3 s de carga de pesos y 14,5 s hasta el canario verificado.
+- **Límites.** Con 16k se admitieron 13 312 tokens de prompt; una entrada mayor que el contexto se rechazó con 400.
+- **Limpieza.** Instancia terminada, stack en `DELETE_COMPLETE`, sin volúmenes ni solicitudes Spot, clave SSM borrada y stack base restituido. Comprobada otra vez con lecturas de AWS al preparar este cierre. Costo contado por la herramienta, como cota superior: 2,73 USD en la sesión.
+
+Una instancia Spot se termina, no se detiene. El arranque por demanda desde `stopped` y la parada final por el controlador solo ocurrieron en el intento 33 de `q8-search-01` (§2.18), cuya validación no se aprobó. D-A09-13 deja ese ciclo fuera del alcance del cierre; **no figura como aprobado**.
+
+### 2.20 Paridad de Q8_0 y sesión de cierre (2026-12-08)
+
+**Evidencia G (AWS real; búsqueda `q8-search-03`, con gasto autorizado por el usuario hasta 17,27 USD; código `28f4858`, árbol limpio).** El intento 1 (`g6e.xlarge` On-Demand, `us-west-2a`) fue rechazado por capacidad. El intento 2 consiguió una `g6e.2xlarge` **Spot** en `us-west-2b`. En esa única instancia corrieron el trabajo estructurado, el perfil de referencia (`pass`), la paridad y la evaluación de A09-2, con `offloaded 65/65` en todas las cargas.
+
+**Paridad.** Mismo corpus, prompt, parámetros y evaluador que la corrida externa, con las huellas del manifiesto. Son 50 casos en español y tres repeticiones, con el mismo resultado en las tres.
+
+| | Q8_0 en L40S (este proyecto) | Q4_K_M en RTX 5090 (corrida externa, histórica) |
+|---|---|---|
+| **Casos estrictos** | **44/50** | 43/50 |
+| Exactitud de categoría / macro-F1 | 0,94 / 0,936 | 0,92 / 0,916 |
+| Entidades, estricto: precisión / recall / F1 | 0,944 / 0,927 / 0,936 | F1 0,936 |
+| Negativos con falsos positivos | 0 de 25 | 0 de 25 |
+| Latencia media por caso | 24,1 s | no comparable (otro hardware) |
+
+Son artefactos y equipos distintos: cada resultado vale solo para el suyo, y un caso de diferencia sobre 50 no prueba que uno sea mejor. La paridad usa el prompt del benchmark, no el adaptador del motor. La calidad del motor la mide A09-2, cuyo veredicto es **`fail`** ([informe de A09-2 §8](a09-2-implementation-report.md#8-evaluación-con-q8_0-en-gpu-real-2026-12-08)).
+
+**Costo.** 12,45 USD contados por la herramienta, como cota superior (0,01 del intento rechazado y 12,44 del aceptado), de los 17,27 autorizados. No es la factura de AWS.
+
+**Limpieza.** La sesión terminó con salida 0. Lecturas independientes de AWS en las dos regiones lo confirmaron: instancia `terminated`, ningún volumen, solicitud Spot cancelada, los dos stacks de la sesión en `DELETE_COMPLETE`, sin schedules, clave de API de la corrida borrada de SSM y stacks base en `g6e.xlarge`. Quedan los registros de cada corrida en SSM, que impiden repetir un id. También quedan, de las corridas del 2026-11-25 y del 2026-12-02, seis claves de API sin servidor; no se tocaron.
+
 ## 3. Trazabilidad AC-A09-1
 
 | AC | Prueba / evidencia | Nivel | Resultado |
 |---|---|---|---|
-| 01 | metadatos HF (Q4_K_M; Q8_0 en §2.6); `test_install_model_verifies_hash_size_and_is_atomic`; `test_model_selection.py` | A, S | cumplido en S/A; descarga real de 28,6 GB (Q8_0) **pendiente** (G) |
-| 02 | descarga y hashes de los tarballs; instalación y `--version` en Linux x64; chequeo de `libgomp` | A | cumplido; **driver pendiente** (G) |
+| 01 | metadatos HF (Q4_K_M; Q8_0 en §2.6); `test_install_model_verifies_hash_size_and_is_atomic`; `test_model_selection.py` | A, S | cumplido, también en G (§2.19) |
+| 02 | descarga y hashes de los tarballs; instalación y `--version` en Linux x64; chequeo de `libgomp` | A | cumplido; driver 620.70.10 en G (§2.19) |
 | 03 | `test_run_server_command_line_is_the_reference_profile`; `test_full_cycle_over_http` (forma de la solicitud) | S | cumplido |
 | 04 | re-evaluación 43/43/43 con el evaluador sin cambios; ZIP fuera de Git | A | cumplido |
-| 05 | `test_readiness_is_required_running_instance_is_not_enough`, `test_wrong_api_key_is_not_ready`, `test_full_cycle_over_http`; revisión 1: `test_readiness_gating.py` (7), `test_entering_ready_needs_a_verified_probe_before_the_deadline`, `test_failed_probe_closes_dispatch_and_verified_probe_reopens` | S | cumplido en S; canario real **pendiente** (G) |
+| 05 | `test_readiness_is_required_running_instance_is_not_enough`, `test_wrong_api_key_is_not_ready`, `test_full_cycle_over_http`; revisión 1: `test_readiness_gating.py` (7), `test_entering_ready_needs_a_verified_probe_before_the_deadline`, `test_failed_probe_closes_dispatch_and_verified_probe_reopens` | S | cumplido; canario real en G (§2.19) |
 | 06 | `test_concurrent_requests_and_controllers_coordinate_one_start` (20 envíos, 4 controladores: 1 arranque efectivo, 1 llamada) | S | cumplido |
 | 07 | `test_submit_is_durable_and_never_touches_the_cloud`, `test_readiness_never_reached_stops_the_host_and_keeps_work` | S | cumplido |
 | 08 | `test_readiness_timeout_stops_retries_with_backoff_then_blocks` (300/600/1200 s, bloqueo, desbloqueo manual); e2e de readiness nunca alcanzada | S | cumplido |
@@ -284,28 +410,28 @@ No se repitieron la suite completa del controlador ni la de la raíz, salvo `tes
 | 11 | `test_stop_decision_and_claims_are_serialized` (carrera aleatoria), `test_arrival_during_shutdown_is_kept_and_restarts`, regla pura equivalente | S | cumplido |
 | 12 | `test_controller_crash_and_restart_resume_the_cycle`, `test_restart_in_the_middle_of_a_stop` | S | cumplido |
 | 13 | `test_manual_stop_drains_active_work_and_keeps_pending`, `test_status_reports_instance_readiness_pause_and_idle_timer`, `test_cli_start_stop_status_cycle_with_a_simulated_host`, `test_resume_during_drain_with_active_work_revalidates_before_dispatch` | S | cumplido |
-| 14 | `test_input_over_the_admitted_context_is_rejected_explicitly`, `test_work_beyond_capacity_waits_durably_in_the_queue`, `test_two_slots_admit_two_in_flight` | S | cumplido en S; límites reales **pendientes** (G) |
-| 15 | `validate-template` (también la plantilla regenerada para `g6e.xlarge` + Q8_0, 2026-11-20: válida, `CAPABILITY_IAM`, `InstanceType` = `g6e.xlarge`, `WeightsVolumeGiB` = 40); `test_cloudformation_template_is_generated_from_the_sources`; `test_template_selects_g6e_and_q8_0_with_a_volume_that_fits_it` | A, S | plantilla válida; **stack real pendiente** (G) |
+| 14 | `test_input_over_the_admitted_context_is_rejected_explicitly`, `test_work_beyond_capacity_waits_durably_in_the_queue`, `test_two_slots_admit_two_in_flight` | S | cumplido; límites reales en G (§2.19) |
+| 15 | `validate-template` (también la plantilla regenerada para `g6e.xlarge` + Q8_0, 2026-11-20: válida, `CAPABILITY_IAM`, `InstanceType` = `g6e.xlarge`, `WeightsVolumeGiB` = 40); `test_cloudformation_template_is_generated_from_the_sources`; `test_template_selects_g6e_and_q8_0_with_a_volume_that_fits_it` | A, S | cumplido; stacks reales creados y borrados en G (§2.17 a §2.19) |
 | 16 | `onprem/install.sh` revisado con shellcheck; mismo runtime/unidad; Q4_K_M por defecto: `test_existing_on_premise_q4_k_m_installation_keeps_working`, `test_on_premise_installer_defaults_to_q4_k_m_without_aws`, ciclo CLI `onprem-legacy-q4km` | D, S | cumplido en S; **pendiente** en hardware |
 | 17 | `test_idle_guard_dry_run` | S (Linux) | cumplido en Linux; omitida en macOS |
-| 18 | herramientas probadas contra el servidor falso; memoria en el host: `test_measure.py`; alias servido: `test_measurements_require_the_served_alias` | S | herramientas listas; mediciones en la L40S con Q8_0 **pendientes** (G) |
-| 19 | — | — | **pendiente** (G), con Q8_0 |
+| 18 | herramientas probadas contra el servidor falso; memoria en el host: `test_measure.py`; alias servido: `test_measurements_require_the_served_alias` | S | medido en G en `g6e.2xlarge` (§2.19), salvo el arranque desde `stopped`: fuera del alcance del cierre (D-A09-13), no aprobado |
+| 19 | §2.19 (canario y trabajo estructurado), §2.20 (paridad) | G | cumplido: el camino funciona; la calidad se informa aparte |
 | 20 | contrato §4.1–§4.2; API de precios | D, A | cumplido |
-| 21 | parada protegida probada en simulación (`test_gpu_validation.py`); no se levantó GPU; `describe-instances` vacío | S | cumplido en S; **no aplica todavía** en G |
+| 21 | parada protegida probada en simulación (`test_gpu_validation.py`); no se levantó GPU; `describe-instances` vacío | S | cumplido en S; en G, instancia Spot terminada y verificada (§2.19) |
 | 22 | §5 | S | ver §5 |
-| 23 | `test_measure.py` (17): host y muestras registrados; `unavailable` sin cifras; veredicto `incomplete`; revisión 2: corridas esperadas por perfil (ausente ⇒ `incomplete`, fallida ⇒ `fail` registrado) | S | cumplido en S; muestreo en la L4 **pendiente** (G) |
-| 24 | `test_gpu_validation.py` (12) con `aws` simulado que rechaza Run Command en una instancia detenida; revisión 2: restitución verificada antes de la parada, fallo de restitución (EC2 detenida, perfil `not_restored`, no validada), interrupción durante la campaña | S | cumplido en S; corrida real **pendiente** (G) |
-| 25 | `test_model_selection.py` (17), `test_scripts.py` (ciclos `aws-q8_0` y `onprem-legacy-q4km`), `test_gpu_validation.py` (alias del controlador y artefacto del host); metadatos HF de Q8_0 (§2.6) | S, A | cumplido en S/A; descarga y carga reales **pendientes** (G) |
-| 26 | `parity.sh` con `--model`, artefacto registrado y 43/50 aparte (revisión y prueba estática) | D | **pendiente** (G) |
-| 27 | §2.10 (reformulado por D-A09-09): `test_aws_validation.py` (corrida completa local, `plan` sin escrituras, reintento sin gasto, reutilización, rechazos del preflight, paridad local, offload); `test_gpu_validation.py` (offload); `tests/test_a09_aws_validation_local.py`; lecturas reales (`setup` plan, `plan`) | S, A | cumplido en S/A; primera corrida real **pendiente** (G) |
-| 28 | §2.10: identidad única CLI/boto3/hijos y cuenta verificada antes de escribir (cuenta equivocada, CLI ≠ boto3, sin credenciales, perfil ambiguo), sin GitHub ni OIDC, stack base sin confianza federada y revocación del rol de CI en simulación, limpieza solo de lo propio, parada creada con la instancia, fallo de validación ≠ fallo de limpieza (`test_aws_validation.py`); IaC y árbol sin datos reales (`test_a09_aws_validation_local.py`); plan real del stack base | S, A | cumplido en S/A; revocación real aplicada y verificada (§2.11); semántica IAM real **pendiente** (G) |
-| 29 | §2.14 y §2.15: `test_capacity_search.py`, `test_aws_validation.py` (Spot, rechazos y limpieza), `tests/test_a09_aws_validation_local.py` (sin Spot persistente, ejemplo ficticio) | S | cumplido en S; búsqueda real **pendiente** (G) |
+| 23 | `test_measure.py` (17): host y muestras registrados; `unavailable` sin cifras; veredicto `incomplete`; revisión 2: corridas esperadas por perfil (ausente ⇒ `incomplete`, fallida ⇒ `fail` registrado) | S | cumplido; muestreo real en la L40S (§2.19) |
+| 24 | `test_gpu_validation.py` (12) con `aws` simulado que rechaza Run Command en una instancia detenida; revisión 2: restitución verificada antes de la parada, fallo de restitución (EC2 detenida, perfil `not_restored`, no validada), interrupción durante la campaña | S | cumplido en S; en G, campaña y restitución del perfil (§2.19). Partir de `stopped` y la parada controlada: fuera del alcance del cierre (D-A09-13), no aprobado |
+| 25 | `test_model_selection.py` (17), `test_scripts.py` (ciclos `aws-q8_0` y `onprem-legacy-q4km`), `test_gpu_validation.py` (alias del controlador y artefacto del host); metadatos HF de Q8_0 (§2.6) | S, A | cumplido; descarga y carga reales en G (§2.19) |
+| 26 | `parity.sh` con `--model`, artefacto registrado y 43/50 aparte (revisión y prueba estática) | D, G | cumplido: §2.20 |
+| 27 | §2.10 (reformulado por D-A09-09): `test_aws_validation.py` (corrida completa local, `plan` sin escrituras, reintento sin gasto, reutilización, rechazos del preflight, paridad local, offload); `test_gpu_validation.py` (offload); `tests/test_a09_aws_validation_local.py`; lecturas reales (`setup` plan, `plan`) | S, A | cumplido; corrida real completa en G, con Spot (§2.19) |
+| 28 | §2.10: identidad única CLI/boto3/hijos y cuenta verificada antes de escribir (cuenta equivocada, CLI ≠ boto3, sin credenciales, perfil ambiguo), sin GitHub ni OIDC, stack base sin confianza federada y revocación del rol de CI en simulación, limpieza solo de lo propio, parada creada con la instancia, fallo de validación ≠ fallo de limpieza (`test_aws_validation.py`); IaC y árbol sin datos reales (`test_a09_aws_validation_local.py`); plan real del stack base | S, A | cumplido en S/A; revocación real aplicada y verificada (§2.11); en G, los roles permitieron la corrida y su limpieza (§2.19) |
+| 29 | §2.14 y §2.15: `test_capacity_search.py`, `test_aws_validation.py` (Spot, rechazos y limpieza), `tests/test_a09_aws_validation_local.py` (sin Spot persistente, ejemplo ficticio) | S | cumplido; búsqueda real completa en G (§2.19). Una interrupción Spot real no ocurrió |
 
-## 4. Validación pendiente en GPU real
+## 4. Receta de la validación en GPU real
 
 **Con un comando local (§2.10).** Los pasos A y B se ejecutan desde la máquina del operador con `deploy/inference/bin/a09-aws-validation run --request <solicitud local>` ([validación AWS](a09-1-aws-validation-automation.md)), tras `plan` (solo lecturas) y, si hace falta, `setup --apply` (stack base). La receta manual de abajo sigue siendo válida y es la que el comando automatiza.
 
-Objetivo: `g6e.xlarge` (L40S) + Q8_0, todos los pesos en GPU (D-A09-08); con la secuencia de §2.13, `g6e.2xlarge` (la misma L40S) si EC2 rechaza `g6e.xlarge` por capacidad (D-A09-11; solo por el comando local). Requiere: la aprobación de la cuota G/VT (Q-A09-01; la solicitud ya está abierta), la autorización de gasto (Q-A09-02) y la red (Q-A09-03). Costo estimado: preparación (primer arranque con descarga de 28,6 GB) ≈ 0,5 h y validación 1,5–2,5 h de `g6e.xlarge` a 1,861 USD/h (≈ 3,7–5,6 USD en total), más EBS mientras exista el stack (≈ 14,6 USD/mes con 80 + 40 GiB). Usar solo el perfil AWS que indique el usuario. Todas las salidas van a un directorio **fuera del repositorio** (`$EV`). Herramientas del operador: AWS CLI v2, `session-manager-plugin`, `uv` y Python ≥ 3.13.
+Objetivo: `g6e.xlarge` (L40S) + Q8_0, todos los pesos en GPU (D-A09-08); con la secuencia de §2.13, `g6e.2xlarge` (la misma L40S) si EC2 rechaza `g6e.xlarge` por capacidad (D-A09-11; solo por el comando local). Requiere cuota G/VT y capacidad en la región, la autorización de gasto del usuario en cada corrida y la red (Q-A09-03). Costo estimado: preparación (primer arranque con descarga de 28,6 GB) ≈ 0,5 h y validación 1,5–2,5 h de `g6e.xlarge` a 1,861 USD/h (≈ 3,7–5,6 USD en total), más EBS mientras exista el stack (≈ 14,6 USD/mes con 80 + 40 GiB). Usar solo el perfil AWS que indique el usuario. Todas las salidas van a un directorio **fuera del repositorio** (`$EV`). Herramientas del operador: AWS CLI v2, `session-manager-plugin`, `uv` y Python ≥ 3.13.
 
 **A. Preparación (una sola vez; no es la validación).** Termina con la instancia **detenida**.
 
@@ -358,7 +484,7 @@ aws ec2 describe-instances --instance-ids "$IID" --query 'Reservations[0].Instan
 Qué hace `gpu-validation.py` (contrato §6.2) y qué deja en `$RUN`:
 
 1. Verificación previa sin efectos (`preflight.json`, con el artefacto objetivo): instancia `stopped`, estado del controlador nuevo, evidencia fuera del repositorio, perfiles definidos (con sus slots), `model_alias` del controlador = alias de Q8_0 e intérprete del controlador (también para los procesos hijos).
-2. Ciclo disparado por trabajo: túnel SSM (`tunnel.log`), `serve` (`controller.log`) y un worker (`worker.log`); encola un trabajo sintético (`job.json`) y exige el arranque por demanda, `running`, la readiness verificada por el canario real y el trabajo `succeeded` con salida estructurada (`job-cycle.json` con la línea de tiempo envío → pedido de arranque → `running` observado → `ready` → fin; `events.json`, `job-result.json`). Es la **prueba real de inferencia estructurada** (AC-A09-1-19) y la primera medición del **arranque en frío** desde EBS.
+2. Ciclo disparado por trabajo: túnel SSM (`tunnel.log`), `serve` (`controller.log`) y un worker (`worker.log`); encola un trabajo sintético (`job.json`) y exige el arranque por demanda, `running`, la readiness verificada por el canario real y el trabajo `succeeded` con salida estructurada completa (`job-cycle.json` con cómo terminó la generación, sus límites y conteos, y la línea de tiempo envío → pedido de arranque → `running` observado → `ready` → fin; `events.json`, `job-result.json`). Es la **prueba real de inferencia estructurada** (AC-A09-1-19) y la primera medición del **arranque en frío** desde EBS.
 3. Hechos del host y línea de tiempo del arranque (`host-facts.json` con GPU, driver, CUDA, AMI, runtime, `CCE_MODEL_ID` y el registro de verificación del archivo servido, que debe coincidir con Q8_0 del manifiesto; `model-record.json`; `boot-timings.json` con arranque del kernel, inicio de la unidad, «loading model», «model loaded» y «listening»). Junto con `job-cycle.json` separan arranque EC2, arranque del SO, carga de pesos y tiempo hasta readiness.
 4. Campaña con la instancia disponible, en el orden de `--profiles` (por defecto `reference-8k-1slot`, `candidate-16k-1slot`, `candidate-16k-2slot`): `load-P.json` (cambio de perfil y reinicio; memoria en el host), `limits-P.json`, `run-P-c1.json`, `run-P-c2.json` con dos slots, `run-P-overload.json` en el primero (3 a la vez sobre 1 slot: cola), `parity-P/` en el primero (calidad de Q8_0 con la metodología del ZIP y el artefacto registrado, aparte del 43/50 de Q4_K_M), y `verdict-P.json` sobre todos ellos (una medición fallida queda como `status: failed`, nunca se omite). Se detiene en el primer perfil que no pasa y lo registra como escalamiento (D-A09-05).
 5. Con la instancia en `running`: perfil original restituido en `server.env` por Run Command y verificado (rige desde el próximo arranque).
@@ -382,14 +508,21 @@ Checks de la validación automatizada (§2.7): `actionlint .github/workflows/a09
 
 No se ejecutaron `pytest -m dist` ni las validaciones Linux en Docker del motor (`linux_docker_validate.sh`, `sqlite_floor_validate.sh`): el paquete no cambió. GitHub Actions no se ejecutó.
 
+**Checks del cierre (2026-12-08, macOS, sobre `66fae2f` o su mismo contenido antes del commit).**
+
+- Motor, con SQLite y PostgreSQL 17 descartable: 1847 aprobadas, 16 omitidas, 0 fallos. Distribución (`-m dist`): 17 aprobadas.
+- Controlador: 341 aprobadas, 1 omitida (necesita `/proc/uptime`).
+- Sin hallazgos: ruff, formato, mypy, ShellCheck, enlaces, plantilla al día y `check` de la validación y del buscador.
+- Wheel y sdist construidos desde `66fae2f` fuera de `dist/`: `twine check --strict` pasa con twine 6.2 y 7.0; auditoría de artefactos, 0 hallazgos. No reemplazan a la candidata de A10 ni se publicaron.
+- No se ejecutaron Linux local ni GitHub Actions para estos commits.
+
 ## 6. Limitaciones
 
-- Sin evidencia en GPU: tiempos de arranque, carga de pesos, VRAM/RAM, latencia, throughput, paridad y driver están pendientes; el predeterminado `reference-8k-1slot` es provisional (P-A09-04).
-- Riesgos a medir en la L40S: margen de VRAM (28,6 GB de pesos Q8_0 más la caché KV frente a 48 GB) y 32 GiB de RAM del host frente a 26,6 GiB de archivo con `mmap` más la caché de prompts de `llama-server`. Los riesgos previstos para la L4 con Q4_K_M quedan como históricos.
-- La calidad de Q8_0 no está medida: el 43/50 es de Q4_K_M (corrida externa) y no se traslada.
+- La evidencia en GPU es de `g6e.2xlarge` Spot (§2.19, §2.20). `g6e.xlarge` tiene la misma GPU, pero la mitad de RAM (32 GiB) y no completó la validación. El perfil `candidate-32k-2slot` no se midió.
+- La calidad de Q8_0 con el adaptador del motor no alcanzó tres umbrales de A09-2; inglés, DOCX y PDF no se midieron.
 - Los scripts empaquetados en el *user data* no llevan su cabecera de documentación (límite de 16 KiB); la documentación está en el repositorio. El manifiesto del host contiene solo el modelo del destino AWS.
 - On-premise necesita ahora `python3` en el host (la verificación previa al arranque lee el manifiesto).
-- `bootstrap.sh`, la plantilla y `onprem/install.sh` se validaron estáticamente (shellcheck, `validate-template`, ejecución parcial en contenedores); no se ejecutaron completos en un host real.
+- `bootstrap.sh` y la plantilla se ejecutaron completos en AWS (§2.19). `onprem/install.sh` solo se validó estáticamente y en contenedores; no se ejecutó completo en un host real.
 - El estado del controlador y el ejecutor de prueba comparten un SQLite local; B01 debe ofrecer la misma serialización entre la decisión de apagado y el despacho.
 - La paridad depende del ZIP externo y sus datos de evaluación (fuera de Git).
 - El paquete del host en el *user data* ocupa 15 204 bytes en base64 (límite de EC2: 16 384 bytes con el envoltorio); queda poco margen para agregar archivos al paquete.

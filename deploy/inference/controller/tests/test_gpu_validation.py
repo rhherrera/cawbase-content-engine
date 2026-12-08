@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -194,6 +195,92 @@ def test_job_driven_cycle_profiles_and_verified_stop(sim: Sim):
     assert "offloaded 65/65 layers to GPU" in (sim.ev / "server-journal-job-cycle.log").read_text()
 
 
+def test_a_model_that_never_closes_its_answer_still_gives_a_whole_one(sim: Sim):
+    """First On-Demand run (attempt 33): the job started the GPU and spent its 3072 tokens, because its schema let a
+    string or an array go on for ever. With the same model the finite schema ends the answer, in the job and in the
+    benchmark, and the evidence says why the generation ended."""
+    r = sim.run("--profiles", "reference-8k-1slot", env={"FAKE_LLAMA_ENDLESS": "1"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    cycle = sim.evidence("job-cycle.json")
+    assert all(cycle["checks"].values()) and cycle["checks"]["start_requested_by_demand"]
+    gen = cycle["generation"]
+    assert gen["finish_reason"] == "stop" and 512 < gen["completion_tokens"] < gen["max_tokens"] == 3072
+    assert gen["n_ctx_slot"] == 8192 and gen["reasoning_chars"] == 512 and gen["open_string"] is False
+    assert cycle["at_schema_limit"] is True and "reached a maximum of its schema" in r.stdout + r.stderr
+    run = sim.evidence("run-reference-8k-1slot-c1.json")
+    assert run["finish_reason_length"] == 0 and run["json_ok"] == run["requests"]
+    assert all(q["reasoning_content_chars"] == 512 and q["content_chars"] > 100 for q in run["per_request"])
+
+
+@pytest.mark.parametrize(
+    ("output", "complete", "at_limit"),
+    [
+        ({"categoria": "GENERAL", "entidades": []}, True, False),
+        ({"categoria": "GENERAL", "entidades": ["a" * 40]}, True, True),
+        ({"categoria": "GENERAL", "entidades": ["a"] * 4}, True, True),
+        ({"categoria": "GENERAL", "entidades": ["a"] * 5}, False, False),
+        ({"categoria": "OTRA", "entidades": []}, False, False),
+        ({"categoria": "GENERAL"}, False, False),
+        ({}, False, False),
+        (None, False, False),
+    ],
+)
+def test_the_job_needs_a_whole_answer_of_its_schema(output: Any, complete: bool, at_limit: bool):
+    got = gpu_validation_module().job_answer(output)
+    assert got == {"complete": complete, "at_schema_limit": at_limit}
+
+
+FAKE_EVALUATE = """#!{python}
+import json, sys, time
+from pathlib import Path
+a = sys.argv[2:]
+opt = lambda n: a[a.index(n) + 1]
+split, out = opt("--split"), Path(opt("--out"))
+out.mkdir()
+(out / "argv.json").write_text(json.dumps(a))
+validity, sleep_s = {behaviour}[split]
+time.sleep(sleep_s)
+(out / "summary.json").write_text(json.dumps(dict(
+    metrics={{"1": {{"es": {{"validez": validity}}}}}}, verdict="fail", repetitions=[], scoring={{"formal": True}})))
+sys.exit(1)
+"""
+
+
+@pytest.mark.parametrize(
+    ("behaviour", "deadline", "calibration", "reserved"),
+    [
+        ({"calibracion": (1.0, 0), "evaluacion": (1.0, 0)}, "600", "finished", "finished"),
+        ({"calibracion": (0.5, 0), "evaluacion": (1.0, 0)}, "600", "finished", "not_run"),
+        ({"calibracion": (1.0, 600), "evaluacion": (1.0, 0)}, "45", "cut", "not_run"),
+    ],
+    ids=["finished", "calibration-gate", "deadline"],
+)
+def test_the_a09_2_evaluation_runs_on_the_same_instance_and_is_judged_apart(
+    sim: Sim, behaviour: dict[str, tuple[float, int]], deadline: str, calibration: str, reserved: str
+):
+    """After the reference profile passes: calibration first, the reserved split only behind the validity gate, never
+    beyond the deadline. Its verdict (here `fail`) and a failed parity.sh are recorded and do not change this one."""
+    fake = sim.tmp / "eval-python"
+    fake.write_text(FAKE_EVALUATE.format(python=sys.executable, behaviour=behaviour))
+    fake.chmod(0o755)
+    extra = ["--parity-pkg", str(sim.tmp / "no-package"), "--eval-thresholds", str(sim.tmp / "thresholds.json")]
+    extra += ["--eval-python", str(fake), "--eval-deadline", deadline, "--eval-reps", "3", "--eval-long", "2"]
+    r = sim.run("--profiles", "reference-8k-1slot", *extra)
+    assert r.returncode == 0, r.stdout + r.stderr
+    steps = sim.evidence("summary.json")["steps"]
+    assert steps["parity"]["exit"] != 0 and steps["parity"]["error"]
+    assert steps["evaluation"]["calibracion"]["status"] == calibration
+    assert steps["evaluation"]["evaluacion"]["status"] == reserved
+    assert (sim.ev / "evaluation-evaluacion").exists() is (reserved == "finished")
+    if reserved == "finished":
+        done = steps["evaluation"]["evaluacion"]
+        assert done["verdict"] == "fail" and done["formal"] is True
+        argv = sim.evidence("evaluation-evaluacion/argv.json")
+        assert argv[argv.index("--reps") + 1] == "3" and argv[argv.index("--long") + 1] == "2" and "--protect" in argv
+        assert argv[argv.index("--model") + 1] == Q8 and "mem-sample.sh" in argv[argv.index("--memory-stop-cmd") + 1]
+    assert sim.host_state() == "stopped"
+
+
 def test_memory_without_samples_does_not_pass_the_profile(sim: Sim):
     r = sim.run("--profiles", "reference-8k-1slot candidate-16k-1slot", env={"CCE_NVIDIA_SMI": "/nonexistent"})
     assert r.returncode == 1, r.stdout + r.stderr
@@ -356,34 +443,111 @@ def test_refuses_evidence_inside_the_repository(sim: Sim):
     assert not (DEPLOY / "evidence-should-not-be-here").exists()
 
 
-def test_a_load_that_does_not_offload_every_layer_fails_and_stops(sim: Sim):
-    """D-A09-08: all weights on the GPU. A server log that shows a partial offload fails the run (the instance is
-    still stopped and verified)."""
-    r = sim.run("--profiles", "reference-8k-1slot", env={"FAKE_LLAMA_OFFLOAD": "40/65"})
+@pytest.mark.parametrize(
+    ("env", "status"),
+    [
+        ({"FAKE_LLAMA_OFFLOAD": "40/65"}, "partial"),
+        ({"FAKE_LLAMA_OFFLOAD": "cpu-claimed"}, "cpu_fallback"),
+        ({"FAKE_LLAMA_LOG_LEVEL": "3"}, "no_evidence"),
+    ],
+)
+def test_a_load_not_proven_on_the_gpu_fails_with_a_diagnostic_and_stops(sim: Sim, env: dict[str, str], status: str):
+    """D-A09-08: all weights on the GPU. A partial offload, a CPU fallback or a log that does not say fails the run
+    before the campaign, with the diagnostic taken while the instance was up, and the instance is still stopped."""
+    r = sim.run("--profiles", "reference-8k-1slot", env=env)
     assert r.returncode == 1, r.stdout + r.stderr
     offload = sim.evidence("gpu-offload-job-cycle.json")
-    assert (
-        offload["status"] == "partial" and offload["all_layers_on_gpu"] is False and offload["offloaded"] == ["40/65"]
-    )
+    assert offload["status"] == status and offload["all_layers_on_gpu"] is False
     summary = sim.evidence("summary.json")
-    assert summary["outcome"].startswith("failed: GPU offload") and "verdicts" in summary and not summary["verdicts"]
+    assert summary["outcome"].startswith(f"failed: GPU offload (job-cycle): {status}") and not summary["verdicts"]
+    diag = (sim.ev / "gpu-diagnostic.txt").read_text()
+    assert "=== nvidia-smi" in diag and "unavailable" not in diag and f'"status": "{status}"' in diag
     assert sim.evidence("final-state.json")["instance_stopped"] is True and sim.host_state() == "stopped"
 
 
+START = "0.09.112.771 I srv    load_model: loading model '/srv/cce-inference/models/Qwen3.6-27B-Q8_0.gguf'"
+DONE = "0.15.213.571 I srv  server_run_i: model loaded"
+EMBD = "0.10.2 I load_tensors:   CPU_Mapped model buffer size =  1288.28 MiB"
+CUDA = "0.10.2 I load_tensors:        CUDA0 model buffer size = 25972.36 MiB"
+
+
+def layers(n: str) -> str:
+    return f"0.10.1 I load_tensors: offloaded {n} layers to GPU"
+
+
+FULL = [START, layers("65/65"), EMBD, CUDA, DONE]
+ALL_HOST = "0.10.2 I load_tensors:   CPU_Mapped model buffer size = 27260.64 MiB"
+PINNED = "0.10.2 I load_tensors:    CUDA_Host model buffer size = 27260.64 MiB"
+HALF = [EMBD.replace(" 1288.28", "13000.00"), CUDA.replace("25972.36", "14260.64")]
+
+
 @pytest.mark.parametrize(
-    ("text", "status"),
+    ("lines", "status", "reason"),
     [
-        ("load_tensors: offloaded 65/65 layers to GPU\nload_tensors: offloaded 65/65 layers to GPU", "verified"),
-        ("load_tensors: offloaded 65/65 layers to GPU\nload_tensors: offloaded 64/65 layers to GPU", "partial"),
-        ("main: server is listening", "no_evidence"),
+        (FULL, "verified", ""),
+        (FULL + FULL, "verified", ""),
+        (FULL + [START, layers("64/65"), EMBD, CUDA, DONE], "partial", "64/65"),
+        ([START, layers("65/65"), *HALF, DONE], "partial", "13000 MiB of weights in host memory"),
+        # without a CUDA device llama.cpp logs no `offloaded` line, or N/N when the device was only deselected
+        ([START, ALL_HOST, DONE], "cpu_fallback", "none in a CUDA buffer"),
+        ([START, layers("65/65"), ALL_HOST, DONE], "cpu_fallback", "none in a CUDA buffer"),
+        ([START, layers("65/65"), PINNED, DONE], "cpu_fallback", "none in a CUDA buffer"),
+        (FULL + [START, ALL_HOST, DONE] + FULL, "cpu_fallback", "none in a CUDA buffer"),
+        # attempt 28: the load finished and nothing says where (level 3)
+        (["common_params_print_info: verbosity = 3 (adjust", START, DONE], "no_evidence", "log level 3"),
+        ([START, layers("65/65"), DONE], "no_evidence", "CUDA model buffer size"),
+        ([START, EMBD, CUDA, DONE], "no_evidence", "offloaded N/N"),
+        (FULL + [START, DONE], "no_evidence", "offloaded N/N"),
+        (FULL + FULL[:-1], "no_evidence", "model loaded"),  # the load in progress is not proven
+        ([START] + FULL, "verified", ""),  # a start that was cut and repeated
+        (["main: server is listening"], "no_evidence", "no model load"),
+        ([], "no_evidence", "no model load"),
+        (FULL * 60, "no_evidence", "were cut"),  # as long as gpu-evidence.sh lets it be: there may be more loads
     ],
 )
-def test_gpu_offload_evidence_requires_every_load_complete(text: str, status: str):
+def test_gpu_offload_evidence_requires_every_load_in_cuda_buffers(lines: list[str], status: str, reason: str):
+    got = gpu_validation_module().gpu_offload("\n".join(lines))
+    assert (got["status"], got["all_layers_on_gpu"]) == (status, status == "verified"), got
+    assert reason in got["reason"] and (reason or not got["reason"])
+
+
+def gpu_validation_module() -> Any:
     import importlib.util
 
     spec = importlib.util.spec_from_file_location("gv", SCRIPT)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    got = mod.gpu_offload(text)
-    assert got["status"] == status and got["all_layers_on_gpu"] is (status == "verified")
+    return mod
+
+
+def test_the_load_lines_survive_the_run_command_limit(tmp_path: Path):
+    """At level 4 one load logs more than the 24000 characters Run Command returns. The host sends only the lines of
+    the loads, and a bounded log without the metadata, the requests or the line with the end of the API key."""
+    from fake_llama_server import load_log
+
+    log = tmp_path / "server.log"
+    text = load_log("/m.gguf", 4, "sim-key-WXYZ") + "\n"
+    request = "0.20 I srv  log_server_r: done request: POST /v1/chat/completions 127.0.0.1 200\n"
+    progress = "0.30 I slot print_timing: id  0 | task 218 | n_gen =    815, tg =  23.69 t/s, tg_3s =  23.81 t/s\n"
+    log.write_text(
+        (text + request * 500 + "0.21 W srv  a warning\n" * 900) * 3
+        # a request of two minutes: its progress pushed out where the reasoning ended (attempt 33)
+        + "0.29 I cmn  common_reaso: budget exhausted, forcing end sequence\n"
+        + progress * 200
+        + "0.31 I slot      release: id  0 | task 218 | stop processing: n_tokens = 3117, truncated = 0\n"
+    )
+    assert len(text) > 24000
+
+    def read(mode: str, cmd: str = f"cat {log}") -> subprocess.CompletedProcess[str]:
+        env = {**os.environ, "CCE_SERVER_LOG_CMD": cmd}
+        script = str(DEPLOY / "bench" / "gpu-evidence.sh")
+        return subprocess.run([script, mode], capture_output=True, text=True, env=env, check=False)
+
+    got = gpu_validation_module().gpu_offload(read("loads").stdout)
+    assert (got["status"], got["loads"], got["offloaded"]) == ("verified", 3, ["65/65"] * 3), got
+    shown = read("log").stdout
+    assert len(shown) < 24000 and "offloaded 65/65" in shown and "cut by gpu-evidence.sh" in shown
+    assert "budget exhausted" in shown and "stop processing: n_tokens = 3117" in shown
+    assert not any(x in shown for x in ("WXYZ", "api_keys", "done request", "llama_model_loader", "tg_3s"))
+    assert read("loads", "cat /nonexistent").returncode == 1  # an unreadable log is not an empty one

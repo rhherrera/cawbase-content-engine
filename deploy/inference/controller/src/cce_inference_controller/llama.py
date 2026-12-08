@@ -12,12 +12,14 @@ Contract used by A09-1 (see docs/inference-deployment.md):
   server with HTTP 400 `exceed_context_size_error`.
 
 Error classes are closed: `TransientInferenceError` (retry later), `ContextExceededError` and
-`OutputInvalidError` (do not retry). Messages never carry prompt or output content.
+`OutputInvalidError` (do not retry). Messages never carry prompt or output content: an invalid output is described by
+its counts (`generation_stats`).
 """
 
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -146,7 +148,7 @@ class LlamaClient:
         schema_name: str = "salida",
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
-        """One structured completion. Returns {"output", "usage", "timings", "finish_reason"}."""
+        """One structured completion. Returns {"output", "usage", "timings", "generation"}."""
         body: dict[str, Any] = {
             "temperature": 0,
             "max_tokens": max_tokens,
@@ -169,23 +171,43 @@ class LlamaClient:
         try:
             choice = res.body["choices"][0]
             content = choice["message"]["content"]
-            finish = choice.get("finish_reason")
-        except (KeyError, IndexError, TypeError) as exc:
+            stats = generation_stats(res.body, choice, max_tokens)
+        except (KeyError, IndexError, TypeError, AttributeError) as exc:
             raise OutputInvalidError("completion_shape") from exc
-        if finish == "length":
-            raise OutputInvalidError("output_truncated")
+        if stats["finish_reason"] == "length":
+            raise OutputInvalidError("output_truncated", **stats)
         try:
             output = json.loads(content)
         except (TypeError, ValueError) as exc:
-            raise OutputInvalidError("output_not_json") from exc
+            raise OutputInvalidError("output_not_json", **stats) from exc
         if not isinstance(output, dict):
-            raise OutputInvalidError("output_not_object")
+            raise OutputInvalidError("output_not_object", **stats)
         return {
             "output": output,
             "usage": res.body.get("usage"),
             "timings": res.body.get("timings"),
-            "finish_reason": finish,
+            "generation": stats,
         }
+
+
+def generation_stats(body: dict[str, Any], choice: dict[str, Any], max_tokens: int) -> dict[str, Any]:
+    """Why a completion ended and where its tokens went, in counts only, never text. `completion_tokens` includes the
+    reasoning, which the server does not count apart: the characters of each part tell them apart. An open string or a
+    very long one in a truncated answer means that the schema let the model go on without closing it."""
+    usage = body.get("usage") or {}
+    content = choice["message"].get("content") or ""
+    strings = re.findall(r'"((?:[^"\\]|\\.)*)("?)', content, re.DOTALL)
+    return {
+        "finish_reason": choice.get("finish_reason"),
+        "max_tokens": max_tokens,
+        "prompt_tokens": usage.get("prompt_tokens"),
+        "completion_tokens": usage.get("completion_tokens"),
+        "reasoning_chars": len(choice["message"].get("reasoning_content") or ""),
+        "content_chars": len(content),
+        "content_strings": len(strings),
+        "longest_string_chars": max((len(text) for text, _ in strings), default=0),
+        "open_string": bool(strings) and not strings[-1][1],
+    }
 
 
 def _error_type(body: Any) -> str | None:

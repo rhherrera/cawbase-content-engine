@@ -251,7 +251,12 @@ def test_the_aws_side_stop_is_created_by_cloudformation_with_the_instance():
     sdk = "arn:aws:scheduler:::aws-sdk:ec2:"
     assert props["Target"]["Arn"] == {"If": ["IsSpot", f"{sdk}terminateInstances", f"{sdk}stopInstances"]}
     assert props["Target"]["Input"] == {"Sub": '{"InstanceIds": ["${Host}"]}'}  # the instance of this stack
-    assert props["StartDate"] == {"Ref": "WatchdogStart"} and props["State"] == "ENABLED"
+    assert props["StartDate"] == {"Ref": "WatchdogStart"} and props["EndDate"] == {"Ref": "WatchdogEnd"}
+    assert props["ScheduleExpressionTimezone"] == "UTC" and props["State"] == "ENABLED"
+    for name in ("WatchdogStart", "WatchdogEnd"):  # the format the Scheduler resource requires, or empty (no schedule)
+        pattern = tpl["Parameters"][name]["AllowedPattern"]
+        assert re.fullmatch(pattern, "2026-01-02T03:04:05.000Z") and re.fullmatch(pattern, "")
+        assert not re.fullmatch(pattern, "2026-01-02T03:04:05Z")
     assert tpl["Parameters"]["WatchdogStart"]["Default"] == ""  # manual deployments: no schedule
     sts = {st.get("Sid"): st for st in statements("CfnExecutionRole")}
     assert "scheduler:CreateSchedule" in actions(sts["InStackWatchdog"])

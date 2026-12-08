@@ -12,7 +12,7 @@
       "bytes": 28595762752,
       "sha256": "7cdc25ae00036f204a5748a63456f81ea11eec1225c2336064db157adc6f1c7c",
       "license": "apache-2.0 (model card cardData of this revision; to be re-checked before production use)",
-      "role": "AWS target (g6e.xlarge, NVIDIA L40S), all weights on the GPU; PENDING real validation",
+      "role": "AWS target (g6e.xlarge, NVIDIA L40S), all weights on the GPU; validated on g6e.2xlarge on 2026-12-08",
       "verified": "2026-11-20: revision tree, blobs API (lfs sha256, size) and HEAD of the immutable URL (x-repo-commit, x-linked-etag, x-linked-size) agree"
     },
     "qwen3.6-27b-q4km": {
@@ -72,7 +72,7 @@
           }
         ]
       },
-      "driver": "recorded at validation time by deploy/inference/bench/host-facts.sh (pending: no GPU run yet)"
+      "driver": "recorded at validation time by deploy/inference/bench/host-facts.sh (2026-12-08: 620.70.10)"
     },
     "external_reference_build": "llama-b12329-bin-win-cuda-13.5-x64.zip (Windows 11, RTX 5090) — the external run used the Windows build of the same tag"
   },
@@ -175,7 +175,7 @@
     },
     "gpu": "NVIDIA L40S, 48 GB, one per instance in g6e.xlarge and g6e.2xlarge (exact MiB recorded by host-facts.sh at validation)",
     "model": "qwen3.6-27b-q8_0",
-    "status": "target PENDING real validation (user decision 2026-11-20)",
+    "status": "target (user decision 2026-11-20); validated on g6e.2xlarge on 2026-12-08, g6e.xlarge not validated",
     "ami_ssm_parameter": "/aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-24.04/latest/ami-id",
     "ami_seen": {
       "us-east-1": "ami-0fcbed7f428844048 (Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 24.04) 20261119)",

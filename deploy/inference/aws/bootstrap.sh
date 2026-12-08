@@ -5,7 +5,8 @@
 #                --model qwen3.6-27b-q8_0 [--profile reference-8k-1slot]
 #
 # 1. format (first time only) and mount the persistent weights EBS volume at /srv/cce-inference;
-# 2. install the pinned llama.cpp runtime (SHA-256 verified);
+# 2. install the pinned llama.cpp runtime (SHA-256 verified) and check that it sees a CUDA device as the service will
+#    (same user and restrictions): without one the bootstrap fails here, before downloading the weights;
 # 3. install the selected GGUF (--model, an id of manifest.json; the template passes the manifest's AWS target) on
 #    the weights volume (size and SHA-256 verified, atomic; skipped when already verified);
 # 4. install server.env (model id, file and alias from the manifest), the systemd unit (artifact check before every
@@ -63,6 +64,13 @@ if ! ldconfig -p | grep -q libgomp.so.1; then
 fi
 "$SRC/server/install-runtime.sh" --prefix /opt/cce-inference
 mark "runtime installed"
+if ! gpu=$(systemd-run --quiet --wait --pipe --collect -p User=cce-inference -p Group=cce-inference \
+  -p NoNewPrivileges=true -p ProtectSystem=strict -p ProtectHome=true -p PrivateTmp=true -p RuntimeMaxSec=180 \
+  "$SRC/server/check-gpu.sh" 2>&1); then
+  mark "CUDA not available, weights not downloaded: $(tr '\n' ' ' <<< "$gpu" | head -c 1500)"
+  exit 1
+fi
+mark "CUDA available: $(tr -s '\n ' ' ' <<< "$gpu")"
 
 # 3. model (download once to the persistent volume; later boots only re-verify quickly)
 if ! "$SRC/server/install-model.sh" --model "$MODEL" --dir /srv/cce-inference/models --verify --quick >/dev/null 2>&1; then

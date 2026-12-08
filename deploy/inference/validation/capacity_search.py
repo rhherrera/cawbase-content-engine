@@ -149,6 +149,7 @@ def build_request(cfg: dict[str, Any], combo: Combo, rid: str) -> dict[str, Any]
         "limits": run["limits"],
         "validation": run.get("validation", {}),
         "parity": run.get("parity"),
+        "evaluation": run.get("evaluation"),
     }
 
 
@@ -211,7 +212,7 @@ def validate_config(doc: Any) -> list[str]:
     minutes = search.get("interval_minutes")
     if not isinstance(minutes, int | float) or isinstance(minutes, bool) or not 1 <= minutes <= 1440:
         e.append("search.interval_minutes: number between 1 and 1440 (from the end of an attempt's cleanup)")
-    run = av._keys(top["run"], "run", {"after_run", "limits"}, {"ami", "validation", "parity"}, e)
+    run = av._keys(top["run"], "run", {"after_run", "limits"}, {"ami", "validation", "parity", "evaluation"}, e)
     if isinstance(run.get("ami"), dict) and set(run["ami"]) - set(av.supported_regions()):
         e.append(f"run.ami: an object maps regions of {av.supported_regions()} to ami-… ids")
     for mode in modes:

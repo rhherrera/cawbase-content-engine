@@ -1,8 +1,8 @@
 # Informe de implementación de A09-2
 
-> **Estado: IMPLEMENTADA en el paquete, con evidencia solo SIMULADA. La evaluación formal contra Qwen3.6-27B Q8_0 está PENDIENTE** (requiere GPU operativa, Q-A09-08) y necesita antes la aprobación de los umbrales propuestos (P-A09-08 a P-A09-13). **No aceptada**: falta la revisión y el acta del usuario. Contrato: [inference-adapter.md](inference-adapter.md). Plan de evaluación: [a09-2-evaluation-plan.md](a09-2-evaluation-plan.md). Especificación y matriz: [A09-2](features/A09-2-adaptador-de-inferencia-y-evaluacion.md). Decisiones: [A09-decisions.md](decisions/A09-decisions.md) §6.
+> **Estado: IMPLEMENTADA en el paquete y EVALUADA con Qwen3.6-27B Q8_0 en GPU real el 2026-12-08, solo con texto en español. Veredicto formal: `fail`** (tres umbrales aprobados no se alcanzaron, §8). **A09-2 cerrada por el usuario (2026-12-08, D-A09-15) con ese límite**; el veredicto no cambia. Contrato: [inference-adapter.md](inference-adapter.md). Plan de evaluación: [a09-2-evaluation-plan.md](a09-2-evaluation-plan.md). Especificación y matriz: [A09-2](features/A09-2-adaptador-de-inferencia-y-evaluacion.md). Decisiones: [A09-decisions.md](decisions/A09-decisions.md) §6.
 
-Ninguna cifra de este informe mide el modelo. Todo lo que dice «pasa» se probó contra un `llama-server` **falso**, en proceso, con respuestas programadas (`tests/a09_2_fake_server.py`), o contra un benchmark sintético propio de las pruebas.
+Solo §8 mide el modelo. En §1 a §7, todo lo que dice «pasa» se probó contra un `llama-server` **falso**, en proceso, con respuestas programadas (`tests/a09_2_fake_server.py`), o contra un benchmark sintético propio de las pruebas.
 
 ## 1. Commits y alcance
 
@@ -42,7 +42,7 @@ Sin cambios de versión (`0.7.0`), esquema, migraciones, permisos (29), extras n
 | macOS | `uv run ruff check .`, `uv run ruff format --check src tests examples scripts deploy/inference/eval`, `uv run mypy`, `python scripts/check_doc_links.py` | sin errores |
 | Linux local (Docker) | — | **no ejecutado** para A09-2 |
 | GitHub Actions | — | **no ejecutado** |
-| GPU real con Q8_0 | — | **pendiente** (Q-A09-08) |
+| GPU real con Q8_0 (`g6e.2xlarge`, NVIDIA L40S) | calibración y evaluación reservada, texto en español | ejecutadas completas; veredicto **`fail`** (§8) |
 
 ### 2.1 Suite completa
 
@@ -87,7 +87,7 @@ Leyenda: **S** = simulado (endpoint falso, por la entrada real del motor); **U**
 | 01 | S, U | `test_invalid_configuration_is_rejected`, `test_construction_does_no_io_and_hides_the_key`, `test_spanish_analysis_through_the_engine` | cumplido (simulado) |
 | 02 | S | `test_spanish_analysis_through_the_engine`, `test_http_route_with_the_adapter` | cumplido (simulado) |
 | 03 | U | `test_configuration_id_tracks_inference_settings_not_url_or_key`, `test_configuration_id_changes_with_prompt_version`, `test_prompt_and_schema_are_versioned_and_language_specific` | cumplido |
-| 04 | S | `test_capabilities_subset_and_context_as_data`, `test_adversarial_document_cannot_break_the_frame`, `test_output_that_escapes_the_schema_is_rejected` | cumplido (simulado): el marco no cambia y la salida fuera del esquema se rechaza. **Que el modelo real resista la inyección no está medido** |
+| 04 | S | `test_capabilities_subset_and_context_as_data`, `test_adversarial_document_cannot_break_the_frame`, `test_output_that_escapes_the_schema_is_rejected` | cumplido (simulado): el marco no cambia y la salida fuera del esquema se rechaza. **Que el modelo real resista la inyección no está medido** (tampoco en §8) |
 | 05 | S | `test_spanish_analysis_through_the_engine`, `test_english_profile_unicode_and_crlf_offsets`, `test_segment_boundaries_never_split_crlf` | cumplido (simulado) |
 | 06 | S | `test_exact_token_budget_splits_before_sending`, `test_server_context_error_splits_when_counting_is_off`, `test_unsplittable_context_overflow_is_declared_partial_and_a06_refuses` | cumplido (simulado) |
 | 07 | S, U | `test_long_text_segments_reconcile_without_duplicates`, `test_repeated_findings_and_same_fragment_under_two_types`, `test_plan_segments_…`, `test_split_segment`, `test_locate_levels`, `test_reconcile_drops_edge_truncated_duplicates_only`, `test_weighted_scores` | cumplido (simulado) |
@@ -102,9 +102,9 @@ Leyenda: **S** = simulado (endpoint falso, por la entrada real del motor); **U**
 | 16 | S | `test_text_protection_round_trip_with_adapter_detection` | cumplido (simulado) |
 | 17 | U | `test_package_stays_independent_of_aws_and_new_dependencies` | cumplido |
 | 18 | D | [plan de evaluación §1](a09-2-evaluation-plan.md) | cumplido (documental) |
-| 19 | D, S | [plan §2–§4](a09-2-evaluation-plan.md), `deploy/inference/eval/thresholds.proposed.json` (`approved_by_user: false`), `test_run_with_a_perfect_simulated_model` (`preliminary:pass`), `test_run_with_approved_thresholds_and_a_model_that_misses_a_type` (`fail`), `test_verdict_and_worst`, `test_score_formal_verdict_only_with_the_thresholds_recorded_at_start` | cumplido (simulado). **Umbrales pendientes de aprobación** |
+| 19 | D, S | [plan §2–§4](a09-2-evaluation-plan.md), `deploy/inference/eval/thresholds.proposed.json` (`approved_by_user: false`), `test_run_with_a_perfect_simulated_model` (`preliminary:pass`), `test_run_with_approved_thresholds_and_a_model_that_misses_a_type` (`fail`), `test_verdict_and_worst`, `test_score_formal_verdict_only_with_the_thresholds_recorded_at_start` | cumplido: umbrales aprobados por el usuario antes de la corrida formal (D-A09-14), con su huella registrada al iniciarla |
 | 20 | S, D | [plan §5](a09-2-evaluation-plan.md); `test_inventory_refuses_unpinned_files_and_reports_counts`, `test_run_refusals`, `test_errors_are_recorded_by_code`, `test_calibration_split_and_memory_commands`, `test_compose_long_shifts_gold_offsets`, `test_cli_run_end_to_end`, `test_score_verifies_every_expected_prediction`, `test_score_requires_every_expected_language` | cumplido (simulado). DOCX/PDF todavía fuera de la herramienta (§5) |
-| 21 | G | — | **pendiente**: requiere GPU, umbrales aprobados y Q-A09-09 a 11 |
+| 21 | G | §8 | **parcial**: medido y comparado con umbrales aprobados para texto en español, con veredicto `fail`. Sin medir: inglés, DOCX y PDF (Q-A09-10, Q-A09-11) |
 
 ## 4. Benchmark: inventario y condiciones
 
@@ -113,21 +113,20 @@ El detalle está en el [plan de evaluación §1](a09-2-evaluation-plan.md). Resu
 - El paquete `cawbase_resultados_2026-11-13.zip` contiene `CAWbase_benchmark_v1.1` y queda **fuera de Git**.
 - Tiene 75 casos sintéticos, todos en español: 25 de calibración y 50 de evaluación, con 55 entidades y 25 negativos. Usa 25 categorías y 39 tipos. Su gold incluye posiciones verificadas.
 - Las huellas SHA-256 están fijadas en la herramienta; un paquete distinto se rechaza salvo con `--allow-unpinned`, que nunca da un veredicto formal.
-- El paquete se declara una «primera criba funcional» y no declara licencia (Q-A09-09).
+- El paquete se declara una «primera criba funcional» y no declara licencia (Q-A09-09). Al repositorio solo entran agregados.
 
 **Faltantes:**
 
 - corpus en inglés (Q-A09-10);
 - negativos de ajuste;
 - documentos largos nativos (se derivan);
-- corpus DOCX y la comprobación de los PDF frente al subconjunto de A05/A08 (Q-A09-11);
-- GPU operativa (Q-A09-08).
+- corpus DOCX y la comprobación de los PDF frente al subconjunto de A05/A08 (Q-A09-11).
 
 La cifra de 43/50 es de **Q4_K_M** (A09-1) y no dice nada sobre Q8_0.
 
 ## 5. Límites conocidos
 
-- **Solo simulado.** El `llama-server` falso reproduce el contrato HTTP de b12329 que usa el adaptador, no el comportamiento del modelo. No hay medición de calidad, posiciones reales, resistencia a inyección del modelo real, latencia, tokens/s ni memoria.
+- **Pruebas automáticas simuladas.** El `llama-server` falso reproduce el contrato HTTP de b12329 que usa el adaptador, no el comportamiento del modelo. Lo medido con el modelo real está en §8; la resistencia a inyección no se midió.
 - **Conteo de tokens del simulador.** El falso aproxima un token cada 4 caracteres. El presupuesto real depende del tokenizador servido; el adaptador siempre lo consulta (`/apply-template` + `/tokenize`) cuando `exact_token_count` está activo.
 - **DOCX y PDF.** La herramienta evalúa texto (análisis y protección/restauración A06). La evaluación DOCX (A07) y PDF (A08) con el modelo real está planificada (plan §2.4) y no implementada.
 - **Documentos largos con varios idiomas.** `compose_long` concatena casos del split sin separar por idioma y analiza el documento con el perfil del primer caso. Con el benchmark actual (solo español) no importa. Con un corpus inglés habrá que componer los largos por idioma antes de la corrida formal.
@@ -137,27 +136,76 @@ La cifra de 43/50 es de **Q4_K_M** (A09-1) y no dice nada sobre Q8_0.
 
 ### 5.1 Pendientes explícitos
 
-- **Aprobación de los umbrales** P-A09-08 a P-A09-13 (y del corpus y la separación), antes de la corrida formal.
-- **Evaluación con Q8_0 real** en GPU (AC-A09-2-21; capacidad, Q-A09-08). Ninguna cifra de calidad, posiciones, latencia, throughput ni memoria de Q8_0 existe todavía.
 - **Cobertura de inglés** (no hay corpus con gold, Q-A09-10), **DOCX** y **PDF** (sin corpus DOCX; los PDF del benchmark sin comprobar contra el subconjunto de A05/A08; la herramienta no los evalúa todavía, Q-A09-11).
-- Licencia y condiciones de publicación del benchmark (Q-A09-09).
-- Linux local y GitHub Actions no ejecutados para A09-2; revisión y aceptación del usuario.
+- Licencia del benchmark (Q-A09-09): sus textos, respuestas y salidas por caso siguen fuera de Git.
+- Linux local y GitHub Actions no ejecutados para A09-2.
 
-## 6. Receta de la corrida real (pendiente)
+## 6. Receta de la corrida real
 
-1. El usuario aprueba (o ajusta) P-A09-08 a 13 y resuelve Q-A09-09 a 11. Los umbrales aprobados se copian **fuera del repositorio** con `approved_by_user: true`.
+La del 2026-12-08 corrió con `evaluation` en la solicitud de la validación, en la misma instancia que la paridad (E-A09-66). Los pasos manuales equivalentes son:
+
+1. El usuario aprueba los umbrales y la cobertura de la corrida. Los umbrales aprobados se copian **fuera del repositorio** con `approved_by_user: true`.
 2. Se levanta A09-1 en `g6e.xlarge` (o `g6e.2xlarge`, D-A09-11) con `qwen3.6-27b-q8_0`, solo con autorización expresa del usuario, porque cada corrida es gasto. Se abre el túnel al puerto 8080.
 3. Se corre `evaluate.py inventory`, luego `run --split calibracion` (ajuste) y, con la configuración congelada, `run --split evaluacion --thresholds …` con el archivo aprobado, como indica el [plan §5](a09-2-evaluation-plan.md). Todo `--out` va fuera del repositorio. El veredicto formal solo vale con ese mismo archivo (huella registrada en `run.json`).
-4. Se para la instancia y se verifica que quedó `stopped`.
+4. Se para la instancia y se verifica que quedó `stopped` (una Spot se termina).
 5. Al repositorio entran solo los agregados y el veredicto, si el usuario lo aprueba.
 
-## 7. Simulado frente a pendiente
+## 7. Qué está probado y cómo
 
-| Simulado (hecho) | Pendiente (GPU / decisión del usuario) |
-|---|---|
-| Composición vía `InferenceSetup`, Python y HTTP, A03 estricto | Calidad por idioma, categoría y tipo de Q8_0 |
-| Prompt y esquema versionados; documento como dato; rechazo de salidas fuera del esquema | Resistencia del modelo real a instrucciones adversariales |
-| Presupuesto, segmentación, reconciliación, cobertura parcial | Recall cerca de cortes y caída en documentos largos con el modelo real |
-| Errores, timeout, cancelación, concurrencia, `probe()` | Latencia, tokens/s y memoria en la L40S |
-| Ida y vuelta A06 con detección del adaptador | Fidelidad y restauración DOCX y PDF con el modelo real |
-| Herramienta de evaluación con benchmark sintético | Corrida sobre el benchmark real; umbrales aprobados |
+| Simulado | GPU real con Q8_0 (§8) | Sin evidencia |
+|---|---|---|
+| Composición vía `InferenceSetup`, Python y HTTP, A03 estricto | Análisis por `analyze_text` | Ruta HTTP con el modelo real |
+| Prompt y esquema versionados; documento como dato; rechazo de salidas fuera del esquema | Todas las respuestas válidas | Resistencia del modelo real a instrucciones adversariales |
+| Presupuesto, segmentación, reconciliación, cobertura parcial | Documentos largos derivados, con cortes | Documentos largos nativos |
+| Errores, timeout, cancelación, concurrencia, `probe()` | Latencia, tokens/s y memoria, de a una solicitud | — |
+| Ida y vuelta A06 con detección del adaptador | Ida y vuelta A06 exacta en los 50 casos | Protección y restauración DOCX y PDF con el modelo real |
+| Herramienta de evaluación con benchmark sintético | Calidad en español, texto | Calidad en inglés, DOCX y PDF |
+
+## 8. Evaluación con Q8_0 en GPU real (2026-12-08)
+
+**Veredicto formal: `fail`.** Tres de los umbrales aprobados no se alcanzaron. Las tres repeticiones terminaron completas y dieron predicciones idénticas.
+
+**Condiciones.**
+
+- `g6e.2xlarge` Spot (NVIDIA L40S), `reference-8k-1slot`, llama.cpp `b12329`, 65 de 65 capas en la GPU.
+- Artefacto `Qwen3.6-27B-Q8_0.gguf`, SHA-256 `7cdc25ae…1c7c`, verificado en el host.
+- Adaptador `lls-4f5e73c612bfcecd`, `cce-prompt-1`, `cce-output-1`, timeout de 180 s y la configuración de P-A09-13.
+- Benchmark con las huellas fijadas. Umbrales aprobados antes de la corrida (D-A09-14; SHA-256 `e014f789…c618`).
+- Código `28f4858`, árbol limpio. Entre la calibración y la evaluación no se cambió nada.
+
+**Cobertura: solo texto en español.** 50 casos breves (55 entidades, 25 casos sin datos sensibles) y 3 documentos largos derivados, por repetición. Inglés, DOCX y PDF no se midieron.
+
+| Métrica | Calibración (25 casos, 1 repetición) | Evaluación reservada (50 casos, 3 repeticiones iguales) | Umbral | Evaluación |
+|---|---|---|---|---|
+| `validez` | 1,000 | 1,000 | ≥ 0,98 | cumple |
+| `accuracy_categoria` | 1,000 | 0,960 | ≥ 0,85 | cumple |
+| `macro_f1_categoria` | 1,000 | 0,957 | ≥ 0,85 | cumple |
+| Precisión estricta | 0,947 | 0,981 (1 falso positivo) | ≥ 0,90 | cumple |
+| Recall estricto | 0,964 | 0,945 (3 omisiones de 55) | ≥ 0,90 | cumple |
+| **`recall_alta`** | 0,905 | **0,947** | ≥ 0,95 | **no cumple** |
+| **`cobertura_proteccion`** | 0,979 | **0,928** | ≥ 0,97 | **no cumple** |
+| Negativos con falsos positivos | sin negativos | 0 de 25 | ≤ 0,08 | cumple |
+| `posiciones_validas` / `posiciones_exactas` | 1 / 1 | 1 / 1 | 1 / ≥ 0,90 | cumple |
+| **Largos: recall cerca de cortes** | sin entidades cerca de cortes | **0,833** (10 de 12) | ≥ 0,95 | **no cumple** |
+| Largos: caída del recall | 0,054 (no cumple) | 0,000 | ≤ 0,03 | cumple |
+| Ida y vuelta exacta de A06 | no se corrió | 1,000 | 1 | cumple |
+| Timeouts | 0 | 0 | 0 | cumple |
+| Latencia por caso, mediana / p95 | 38,2 / 39,7 s | 35,2 / 39,3 s | ≤ 45 / ≤ 60 s | cumple |
+
+Dos criterios no están en el archivo de umbrales y se comprobaron a mano:
+
+- **Valores del gold en claro tras proteger:** 1 de 55 (0,018), dentro del máximo `1 − cobertura_proteccion` (0,072). Es una fuga real: ese valor llegaría al modelo externo.
+- **VRAM libre en el pico:** 18 757 MiB (mínimo 1024). Pico de 27 311 de 46 068 MiB; RAM usada, 10,8 GiB.
+
+Sin umbral: F1 estricto 0,963 y flexible 0,981; 22,7 tokens/s; 1,67 casos por minuto.
+
+**Lectura.**
+
+- `recall_alta` queda a un acierto del umbral: con 19 datos de nivel `alta`, una sola omisión da 0,947. La muestra no permite distinguir ese valor del objetivo, pero el umbral se fijó antes y no se alcanzó.
+- `cobertura_proteccion` cuenta caracteres, así que pesa más omitir un dato largo.
+- En los largos, la caída global es nula y el problema está cerca de los cortes. Son 12 entidades: dos omisiones bastan para no cumplir.
+- La calibración ya había fallado dos umbrales (`recall_alta` y la caída en los largos). Solo condicionaba seguir a que el camino funcionara (validez ≥ 0,80), no a la calidad.
+
+**Decisión.** Consultado sobre el resultado, el usuario cerró A09 con este límite, sin ajustes ni reemplazo del modelo (D-A09-15). Si más adelante se retoma, un ajuste usa solo la partición de ajuste. Otra corrida sobre los mismos 50 casos se informa aparte, con la exposición previa declarada.
+
+La paridad con la metodología externa (44/50 de Q8_0, con el prompt del benchmark y sin este adaptador) está en el [informe de A09-1 §2.20](a09-1-implementation-report.md#220-paridad-de-q8_0-y-sesión-de-cierre-2026-12-08), con el costo y la limpieza de la sesión.

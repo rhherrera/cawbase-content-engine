@@ -8,7 +8,7 @@
 
 Use it as a library inside your own application or run it as a standalone HTTP service. It stores its state in PostgreSQL or SQLite. CAWbase is one consumer of this package: the engine runs without the CAWbase platform and knows nothing about its organizations, projects or users.
 
-> **Status: release candidate `0.8.0rc1`, not published to PyPI.** The code paths below are implemented and tested with **simulated** detection. Validation with a real model on a GPU is still pending, so there are no detection-quality results yet. See [Status and limits](#status-and-limits) before using it with real data.
+> **Status: release candidate `0.8.0rc1`, not published to PyPI.** The automated tests use **simulated** detection. The reference model, Qwen3.6-27B Q8_0, has also run on a real GPU: it works end to end, but its detection quality, measured on short Spanish text, **missed three of the project's acceptance thresholds**. See [Status and limits](#status-and-limits) before using it with real data.
 
 **Contents:** [What it does](#what-it-does) · [Quickstart](#quickstart) · [Inference model and hardware](#inference-model-and-hardware) · [Use it as a library](#use-it-as-a-library) · [Run it as a service](#run-it-as-a-service) · [Use it with Claude Code](#use-it-with-claude-code) · [Status and limits](#status-and-limits) · [Documentation](#documentation) · [Contributing, security and license](#contributing-security-and-license)
 
@@ -116,17 +116,40 @@ The reference model is **Qwen3.6-27B**, in the GGUF files published by `ggml-org
 
 Both start with an 8,192-token context and one request at a time, with all model layers on the GPU. If the model does not fit in GPU memory, the server fails to start instead of falling back to the CPU.
 
-These are target configurations, **not tested minimums**. The project has not measured the minimum RAM or GPU memory for either one; the 24 GB figure is the installer's stated requirement, not a measurement.
+These are reference configurations, **not tested minimums**. The AWS one was validated on `g6e.2xlarge`; the on-premise one has not been run on real hardware, and its 24 GB figure is the installer's stated requirement, not a measurement.
 
-### GPU startup validation: pending
+### GPU validation
 
-This project has not yet started either configuration on a real GPU. As of December 7, 2026, the AWS validation attempts had failed for lack of EC2 capacity, without starting an instance. Startup and load times, memory use, latency and throughput are therefore unmeasured. The engine's adapter and the server controller have been tested only against a simulated `llama-server`.
+On December 8, 2026, the AWS configuration passed its validation on a `g6e.2xlarge` Spot instance, with all 65 model layers on the GPU. With an 8,192-token context and one request at a time:
 
-### Model quality evaluation: pending
+| Measurement | Result |
+|---|---|
+| GPU memory, peak | 27,309 of 46,068 MiB |
+| Generation speed | 23.5 tokens per second |
+| Time per request | 24 s median, with prompts of about 1,800 tokens and structured output |
+| First start, including the weights download | About 14 minutes |
 
-Starting correctly on a GPU would not show that the model detects sensitive data well. That is a [separate evaluation](docs/a09-2-evaluation-plan.md), which has not been run, and its acceptance thresholds are not approved yet.
+A 16,384-token context, and two parallel requests with 8,192 tokens each, also passed. `g6e.xlarge` has the same GPU but has not completed the validation. The [report](docs/a09-1-implementation-report.md#219-validación-en-gpu-real-2026-12-08) has the details (in Spanish).
 
-The only earlier result is an external run of **Q4_K_M** on an RTX 5090 (32 GiB): 43 of 50 Spanish cases passed under strict scoring. It used a different prompt and not this engine's adapter, so it does not validate the engine or Q8_0.
+### Model quality
+
+The engine's adapter and prompt were evaluated with Q8_0 on 50 short synthetic texts in Spanish that were kept apart from tuning. The thresholds were fixed before the run. **The result is a fail**: three thresholds were missed. All three repetitions gave the same answers.
+
+| Metric | Result | Threshold | |
+|---|---|---|---|
+| Valid responses | 100% | ≥ 98% | Met |
+| Correct category | 96% | ≥ 85% | Met |
+| Precision (exact type and value) | 98.1% | ≥ 90% | Met |
+| Recall (exact type and value) | 94.5% | ≥ 90% | Met |
+| **Recall of high-sensitivity types** | **94.7%** | ≥ 95% | **Missed** |
+| **Sensitive characters covered by a finding** | **92.8%** | ≥ 97% | **Missed** |
+| **Recall near segment boundaries in long documents** | **83.3%** | ≥ 95% | **Missed** |
+| Texts without sensitive data that got a false finding | 0 of 25 | ≤ 8% | Met |
+| Median time per text | 35.2 s | ≤ 45 s | Met |
+
+In this run, 1 of the 55 sensitive values was still fully readable after protection, so do not rely on this configuration as the only safeguard. The sample is small: it is a first screening, not a certification. The [evaluation report](docs/a09-2-implementation-report.md#8-evaluación-con-q8_0-en-gpu-real-2026-12-08) has every metric (in Spanish).
+
+Two other results use the benchmark's own prompt instead of the engine's adapter, so they do not measure the engine. Under strict scoring, **Q8_0** passed 44 of the 50 cases on the L40S. An earlier external run of **Q4_K_M** on an RTX 5090 passed 43. They are different model files on different hardware.
 
 To install and operate the model server, see [Inference deployment](docs/inference-deployment.md) ([AWS](docs/inference-deployment.md#4-aws), [on-premise](docs/inference-deployment.md#5-on-premise)) and the [operator guide](docs/operator-guide.md).
 
@@ -362,7 +385,9 @@ Protection happens only where your code applies it. Call `protect_text` first, s
 ## Status and limits
 
 - **Tested:** the engine has automated tests on SQLite and PostgreSQL, run by [CI](https://github.com/rhherrera/cawbase-content-engine/actions/workflows/ci.yml). They use simulated detection.
-- **Pending:** the formal GPU validation of the reference model (Qwen3.6-27B on `llama-server`) and the evaluation of its detection quality. The [A09 plan](docs/a09-plan.md) lists what is missing.
+- **Run on a real GPU:** Qwen3.6-27B Q8_0 on an AWS `g6e.2xlarge`, through `llama-server` and the engine's adapter. See [GPU validation](#gpu-validation).
+- **Detection quality is below target.** On short Spanish text the model missed three acceptance thresholds, including the one for high-sensitivity data. See [Model quality](#model-quality).
+- **Not measured:** detection quality in English, or on DOCX and PDF files, and the on-premise configuration.
 - **DOCX and PDF protection accepts only simulated analyses in this version.** With a real model those jobs fail with `analysis_provenance_unsupported`. Text protection does not have this restriction.
 - **Protection is only as complete as detection.** "No findings" does not mean "no sensitive data". This is not anonymization and does not by itself make you compliant with any regulation.
 - **The API may still change** before a stable release. Migrations only go forward, so back up the database before upgrading.
@@ -396,8 +421,8 @@ The reports record what was tested, where, and what was left out when each featu
 | A06 Text protection and restoration | `0.5.0` | [Specification](docs/features/A06-proteccion-y-restauracion-de-texto.md) · [Decisions](docs/decisions/A06-decisions.md) · [Report](docs/a06-implementation-report.md) |
 | A07 DOCX protection and restoration | `0.6.0` | [Specification](docs/features/A07-proteccion-y-restauracion-docx.md) · [Decisions](docs/decisions/A07-decisions.md) · [Report](docs/a07-implementation-report.md) |
 | A08 PDF protection and restoration | `0.7.0` | [Specification](docs/features/A08-proteccion-y-restauracion-pdf.md) · [Decisions](docs/decisions/A08-decisions.md) · [Report](docs/a08-implementation-report.md) · [Corpus protocol](docs/a08-pdf-corpus-protocol.md) · [Feasibility](docs/a08-feasibility-report.md) · [Stage 2B protocol](docs/a08-stage2b-protocol.md) · [Stage 2B report](docs/a08-stage2b-report.md) |
-| A09-1 Inference deployment (GPU validation pending) | — | [Specification](docs/features/A09-1-despliegue-de-inferencia-y-operacion.md) · [Decisions](docs/decisions/A09-decisions.md) · [Report](docs/a09-1-implementation-report.md) |
-| A09-2 Real inference adapter (evaluation pending) | — | [Specification](docs/features/A09-2-adaptador-de-inferencia-y-evaluacion.md) · [Decisions](docs/decisions/A09-decisions.md) · [Report](docs/a09-2-implementation-report.md) |
+| A09-1 Inference deployment (validated on a GPU) | — | [Specification](docs/features/A09-1-despliegue-de-inferencia-y-operacion.md) · [Decisions](docs/decisions/A09-decisions.md) · [Report](docs/a09-1-implementation-report.md) |
+| A09-2 Real inference adapter (evaluated; thresholds not met) | — | [Specification](docs/features/A09-2-adaptador-de-inferencia-y-evaluacion.md) · [Decisions](docs/decisions/A09-decisions.md) · [Report](docs/a09-2-implementation-report.md) |
 | A10 Independent distribution (candidate) | `0.8.0rc1` | [Specification](docs/features/A10-distribucion-y-despliegue-independiente.md) · [Decisions](docs/decisions/A10-decisions.md) · [Report](docs/a10-implementation-report.md) |
 
 </details>

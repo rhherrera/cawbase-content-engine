@@ -426,6 +426,11 @@ def test_the_example_request_is_valid_fictitious_and_within_its_spend_ceiling():
         (lambda d: d.update(id="Bad_Id"), "id:"),
         (lambda d: d.update(parity={"s3_uri": "s3://b/k.zip", "sha256": "0" * 64}), "parity: missing ['zip_path']"),
         (lambda d: d.update(parity={"zip_path": "relative/results.zip"}), "parity.zip_path"),
+        (
+            lambda d: d.update(evaluation={"thresholds_path": "/x/t.json", "thresholds_sha256": "0" * 64}),
+            "evaluation: needs parity.zip_path",
+        ),
+        (lambda d: d.update(evaluation={"thresholds_path": "t.json"}), "evaluation: missing ['thresholds_sha256']"),
     ],
 )
 def test_invalid_requests_are_refused_offline(mutate: Any, error: str):
@@ -589,6 +594,9 @@ def test_keep_stopped_then_retry_spends_nothing_then_a_new_request_reuses_the_st
     assert cs.evj("outcome.json", ev2)["validation"] == "validated"
     assert cs.evj("provision.json", ev2)["owner"]["adopted_from"] == doc["id"]  # explicit adoption
     assert cs.evj("watchdog.json", ev2)["kind"] == "runner"  # armed by this process before any start
+    (armed,) = [c["argv"] for c in cs.calls() if c["argv"][:2] == ["scheduler", "create-schedule"]]
+    dates = tuple(armed[armed.index(flag) + 1] for flag in ("--start-date", "--end-date"))
+    assert dates == watchdog_dates(cs.evj("claim.json", ev2)["claimed_at"])
     clean2 = cs.evj("cleanup-run.json", ev2)
     assert clean2["stack_deleted"] is True and cs.state()["volumes"] == {}
     assert clean2["ownership"] == f"owned (adopted from {doc['id']})"
@@ -699,6 +707,34 @@ def test_parity_zip_is_read_from_a_local_path_verified_and_its_corpus_outputs_ke
     assert json.loads((cs.cievidence / "withheld.json").read_text())["files"][0]["sha256"]
 
 
+def test_the_evaluation_is_checked_before_anything_is_created(cs: CiSim, tmp_path: Path, monkeypatch):
+    """A09-2 on the validation's instance: pinned thresholds outside the checkout, whoever approved them explicit, and
+    an interpreter with the engine that accepts the benchmark; otherwise the run is refused before the claim."""
+    thresholds = tmp_path / "thresholds.json"
+    thresholds.write_text('{"approved_by_user": true, "metrics": {}}')
+    pin = {"thresholds_path": str(thresholds), "thresholds_sha256": hashlib.sha256(thresholds.read_bytes()).hexdigest()}
+    assert ci.check_thresholds(pin)["approved_by_user"] is True
+    with pytest.raises(ci.Refused, match="does not match"):
+        ci.check_thresholds(pin | {"thresholds_sha256": "0" * 64})
+    with pytest.raises(ci.Refused, match="inside the checkout"):
+        ci.check_thresholds(pin | {"thresholds_path": str(DEPLOY / "eval" / "thresholds.proposed.json")})
+    req = request(parity={"zip_path": str(parity_zip(tmp_path / "local" / "results.zip"))}, evaluation=pin)
+    for name, body, error in (("ok", "exit 0", None), ("bad", "echo not pinned >&2; exit 2", "not pinned")):
+        python = tmp_path / name
+        python.write_text(f"#!/bin/sh\n{body}\n")
+        python.chmod(0o755)
+        monkeypatch.setenv("CCE_EVAL_PYTHON", str(python))
+        run = ci.Run(req, cs.cievidence, cs.tmp / f"work-{name}")
+        if error:
+            with pytest.raises(ci.Refused, match=error):
+                run.unpack_parity()
+        else:
+            assert run.unpack_parity().is_dir()
+    steps = {"evaluation": {"evaluacion": {"status": "finished", "verdict": "fail"}}}
+    assert run.evaluation_status(steps)["status"] == "finished" and run.evaluation_status({})["status"] == "not_run"
+    assert cs.calls() == []
+
+
 def test_validation_failure_and_cleanup_are_reported_apart(cs: CiSim):
     """The measurement fails (validation failed, exit 1) while the cleanup is verified (and `cleanup` says so)."""
     doc = request()
@@ -716,15 +752,72 @@ def test_validation_failure_and_cleanup_are_reported_apart(cs: CiSim):
     assert claim["status"] == "failed" and claim["cleanup"] == "verified" and claim["cleanup_job"] == "verified"
 
 
-def test_partial_gpu_offload_at_first_load_fails_before_step_b(cs: CiSim):
+@pytest.mark.parametrize("option", ["on-demand", "spot"])
+@pytest.mark.parametrize(
+    ("env", "status"),
+    [
+        ({"FAKE_LLAMA_LOG_LEVEL": "3"}, "no_evidence"),  # attempt 28: loaded and listening, at the default log level
+        ({"FAKE_LLAMA_OFFLOAD": "silent"}, "no_evidence"),
+        ({"FAKE_LLAMA_OFFLOAD": "40/65"}, "partial"),
+        ({"FAKE_LLAMA_OFFLOAD": "cpu"}, "cpu_fallback"),
+        ({"FAKE_LLAMA_OFFLOAD": "cpu-claimed"}, "cpu_fallback"),  # `offloaded 65/65` with the weights in host memory
+    ],
+)
+def test_a_first_load_not_proven_on_the_gpu_fails_before_step_b(
+    cs: CiSim, option: str, env: dict[str, str], status: str
+):
+    """The server is healthy in every case. The run stops before the benchmark with the diagnostic taken while the host
+    was there (nvidia-smi, devices, server command and log, parser result), without credentials, and cleans up."""
+    doc = option_request(cs, option)
+    cs.host_reads_key_from_ssm(doc["stack"]["name"])
+    smi = cs.bin / "nvidia-smi"
+    smi.write_text("#!/bin/sh\necho 'NVIDIA L40S SIM-SMI'\n")
+    smi.chmod(0o755)
+    r = cs.run_ci(cs.write_request(doc), env={**env, "CCE_NVIDIA_SMI": str(smi)})
+    assert r.returncode == 1, r.stdout + r.stderr
+    offload = cs.evj("bootstrap-gpu-offload.json")
+    assert offload["status"] == status and offload["all_layers_on_gpu"] is False
+    out = cs.evj("outcome.json")
+    assert f"first load not proven on the GPU: {status}" in out["validation"] and "gpu_validation_exit" not in out
+    if "FAKE_LLAMA_LOG_LEVEL" in env:
+        assert "log level 3" in out["validation"]
+    diag = (cs.cievidence / "gpu-diagnostic.txt").read_text()
+    for part in ("SIM-SMI", f'"status": "{status}"', "--fit off", "devices llama-server sees", "model loaded"):
+        assert part in diag, part
+    assert "unavailable" not in diag and len(diag) < 60000
+    key = (cs.tmp / "host-api-key").read_text().strip()
+    for f in (p for p in cs.cievidence.rglob("*") if p.is_file()):
+        assert key not in f.read_text() and "api_keys" not in f.read_text(), f
+    assert "api_keys" not in (cs.tmp / "server.log").read_text()  # nor in the host's journal
+    # the diagnostic comes first, then the same cleanup; the watchdog was armed with the instance
+    sent = [" ".join(c["argv"]) for c in cs.calls()]
+    taken = next(n for n, c in enumerate(sent) if "gpu-evidence.sh diagnostic" in c)
+    assert taken < min(n for n, c in enumerate(sent) if "delete-stack" in c or "terminate-instances" in c)
+    assert cs.evj("watchdog.json")["targets"] == ["i-0sim"]
+    assert cs.evj("cleanup-run.json")["outcome"] == "verified"
+
+
+def test_no_cuda_stops_the_bootstrap_with_its_reason_and_a_diagnostic(cs: CiSim):
+    """bootstrap.sh stops before the weights when llama-server sees no CUDA device: the run says so, not only that
+    cloud-init failed, and the host's diagnostic is kept."""
+    r = cs.run_ci(cs.write_request(request()), env={"FAKE_AWS_BOOTSTRAP": "no-cuda"})
+    assert r.returncode == 1, r.stdout + r.stderr
+    out = cs.evj("outcome.json")
+    assert "CUDA not available, weights not downloaded" in out["validation"] and out["cleanup_in_run"] == "verified"
+    diag = (cs.cievidence / "gpu-diagnostic.txt").read_text()
+    assert "CUDA not available" in diag and "=== nvidia-smi" in diag and "=== parser result\nnull" in diag
+
+
+def test_a_diagnostic_that_cannot_be_read_never_blocks_the_cleanup(cs: CiSim):
     doc = request()
     cs.host_reads_key_from_ssm(doc["stack"]["name"])
-    r = cs.run_ci(cs.write_request(doc), env={"FAKE_LLAMA_OFFLOAD": "40/65"})
+    env = {"FAKE_LLAMA_OFFLOAD": "cpu", "FAKE_AWS_RUN_FAIL": "gpu-evidence.sh diagnostic"}
+    r = cs.run_ci(cs.write_request(doc), env=env)
     assert r.returncode == 1, r.stdout + r.stderr
-    assert cs.evj("bootstrap-gpu-offload.json")["status"] == "partial"
     out = cs.evj("outcome.json")
-    assert "not every layer on the GPU" in out["validation"] and "gpu_validation_exit" not in out
-    assert cs.evj("cleanup-run.json")["outcome"] == "verified"
+    assert "cpu_fallback" in out["validation"] and out["cleanup_in_run"] == "verified"  # the first failure is kept
+    diag = (cs.cievidence / "gpu-diagnostic.txt").read_text()
+    assert "=== diagnostic: unavailable" in diag and "=== server log" in diag and "CPU_Mapped" in diag
 
 
 def test_cleanup_failure_is_its_own_failure_and_keeps_the_watchdog(cs: CiSim):
@@ -2039,6 +2132,77 @@ def test_a_rejected_spot_launch_leaves_no_request_that_could_launch_later(cs: Ci
     assert out["launch_rejection"]["kind"] == "capacity" and out["launch_rejection"]["confirmed"]
     assert clean["spot_requests_cancelled"] == ["sir-0sim"] and clean["spot_requests_left"] == []
     assert cs.state()["spot_requests"]["sir-0sim"]["state"] == "cancelled" and clean["outcome"] == "verified"
+
+
+# --- the dates of the AWS-side stop, in the format the Scheduler resource requires ------------------------------------
+
+DATE_REFUSED = "Invalid request provided: EndDate needs to follow the format yyyy-MM-ddTHH:mm:ss.SSSZ"
+
+
+def watchdog_dates(claimed_at: str, max_runtime_min: int = 60) -> tuple[str, str]:
+    """First and last action, from the claim: time limit + 15 min, for 3 h. UTC, three digits of milliseconds and Z."""
+    claimed = ci.dt.datetime.strptime(claimed_at, "%Y-%m-%dT%H:%M:%SZ")
+    start = claimed + ci.dt.timedelta(minutes=max_runtime_min + 15)
+    end = start + ci.dt.timedelta(hours=3)
+    return f"{start:%Y-%m-%dT%H:%M:%S}.000Z", f"{end:%Y-%m-%dT%H:%M:%S}.000Z"
+
+
+def option_request(cs: CiSim, option: str) -> dict[str, Any]:
+    if option == "on-demand":
+        return request()
+    spot_ready(cs)
+    return spot_request()
+
+
+@pytest.mark.parametrize("option", ["on-demand", "spot"])
+def test_cloudformation_receives_the_watchdog_dates_with_milliseconds(cs: CiSim, option: str):
+    r = cs.run_ci(cs.write_request(option_request(cs, option)), env={"FAKE_AWS_BOOTSTRAP": "fail"})
+    assert DATE_REFUSED not in r.stdout + r.stderr
+    (params,) = created_params(cs)
+    expected = watchdog_dates(cs.evj("claim.json")["claimed_at"])
+    assert (params["WatchdogStart"], params["WatchdogEnd"]) == expected and params["PurchaseOption"] == option
+    # the schedule was created with them (the stack completed) and the evidence records the same values
+    wd = cs.evj("watchdog.json")
+    assert (wd["first_stop_at"], wd["until"]) == expected and wd["targets"] == ["i-0sim"]
+    assert wd["action"] == ("terminate" if option == "spot" else "stop")
+
+
+@pytest.mark.parametrize("option", ["on-demand", "spot"])
+def test_dates_without_milliseconds_reproduce_the_observed_rejection(cs: CiSim, option: str):
+    """The previous code and template: EC2 launches the instance and only then the Scheduler resource refuses its
+    EndDate. With the current template, CreateStack itself refuses such a date: nothing is launched."""
+    current = ci.TEMPLATE.read_text()
+    millis = r"[.][0-9]{3}Z)?$"
+    assert current.count(millis) == 2  # WatchdogStart and WatchdogEnd
+    previous = cs.tmp / "previous.yaml"
+    previous.write_text(current.replace(millis, "Z)?$"))
+    launcher = cs.tmp / "previous.py"
+    launcher.write_text(
+        "import os, sys\nfrom pathlib import Path\n"
+        f"sys.path.insert(0, {str(CI_SCRIPT.parent)!r})\nimport aws_validation as av\n"
+        "av.schedule_date = av.iso\nav.TEMPLATE = Path(os.environ['SIM_TEMPLATE'])\nsys.exit(av.main())\n"
+    )
+
+    def run(doc: dict[str, Any], template: Path, ev: Path) -> subprocess.CompletedProcess[str]:
+        argv = [sys.executable, str(launcher), *cs.run_args(cs.write_request(doc), ev)]
+        env = {**cs.env, "SIM_TEMPLATE": str(template)}
+        return subprocess.run(argv, capture_output=True, text=True, env=env, timeout=300, check=False)
+
+    doc = option_request(cs, option)
+    r = run(doc, previous, cs.cievidence)
+    out = cs.evj("outcome.json")
+    observed = f'Watchdog CREATE_FAILED: Resource handler returned message: "{DATE_REFUSED}"'
+    assert r.returncode == 1 and observed in out["validation"], r.stdout + r.stderr
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", created_params(cs)[0]["WatchdogEnd"])
+    assert out["launch_rejection"]["confirmed"] is False  # not a capacity answer: the capacity search stops
+    assert out["cleanup_in_run"] == "verified" and cs.state()["instances"]["i-0sim"]["terminated"]
+
+    cs.patch_state(lambda s: s["instances"].clear())
+    doc2 = option_request(cs, option) | {"id": "a09-1-sim-pattern"}
+    doc2["stack"] = {**doc["stack"], "name": "cce-inference-a09-1-sim-pattern"}
+    r = run(doc2, ci.TEMPLATE, cs.tmp / "ev-pattern")
+    assert r.returncode == 1 and "AllowedPattern" in cs.evj("outcome.json", cs.tmp / "ev-pattern")["validation"]
+    assert cs.state()["instances"] == {}
 
 
 def host_failure(*reasons: str, logical: str = "Host", rtype: str = "AWS::EC2::Instance") -> dict[str, Any]:
