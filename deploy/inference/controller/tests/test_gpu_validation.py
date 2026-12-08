@@ -195,6 +195,41 @@ def test_job_driven_cycle_profiles_and_verified_stop(sim: Sim):
     assert "offloaded 65/65 layers to GPU" in (sim.ev / "server-journal-job-cycle.log").read_text()
 
 
+def test_a_model_that_never_closes_its_answer_still_gives_a_whole_one(sim: Sim):
+    """First On-Demand run (attempt 33): the job started the GPU and spent its 3072 tokens, because its schema let a
+    string or an array go on for ever. With the same model the finite schema ends the answer, in the job and in the
+    benchmark, and the evidence says why the generation ended."""
+    r = sim.run("--profiles", "reference-8k-1slot", env={"FAKE_LLAMA_ENDLESS": "1"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    cycle = sim.evidence("job-cycle.json")
+    assert all(cycle["checks"].values()) and cycle["checks"]["start_requested_by_demand"]
+    gen = cycle["generation"]
+    assert gen["finish_reason"] == "stop" and 512 < gen["completion_tokens"] < gen["max_tokens"] == 3072
+    assert gen["n_ctx_slot"] == 8192 and gen["reasoning_chars"] == 512 and gen["open_string"] is False
+    assert cycle["at_schema_limit"] is True and "reached a maximum of its schema" in r.stdout + r.stderr
+    run = sim.evidence("run-reference-8k-1slot-c1.json")
+    assert run["finish_reason_length"] == 0 and run["json_ok"] == run["requests"]
+    assert all(q["reasoning_content_chars"] == 512 and q["content_chars"] > 100 for q in run["per_request"])
+
+
+@pytest.mark.parametrize(
+    ("output", "complete", "at_limit"),
+    [
+        ({"categoria": "GENERAL", "entidades": []}, True, False),
+        ({"categoria": "GENERAL", "entidades": ["a" * 40]}, True, True),
+        ({"categoria": "GENERAL", "entidades": ["a"] * 4}, True, True),
+        ({"categoria": "GENERAL", "entidades": ["a"] * 5}, False, False),
+        ({"categoria": "OTRA", "entidades": []}, False, False),
+        ({"categoria": "GENERAL"}, False, False),
+        ({}, False, False),
+        (None, False, False),
+    ],
+)
+def test_the_job_needs_a_whole_answer_of_its_schema(output: Any, complete: bool, at_limit: bool):
+    got = gpu_validation_module().job_answer(output)
+    assert got == {"complete": complete, "at_schema_limit": at_limit}
+
+
 def test_memory_without_samples_does_not_pass_the_profile(sim: Sim):
     r = sim.run("--profiles", "reference-8k-1slot candidate-16k-1slot", env={"CCE_NVIDIA_SMI": "/nonexistent"})
     assert r.returncode == 1, r.stdout + r.stderr
@@ -443,7 +478,14 @@ def test_the_load_lines_survive_the_run_command_limit(tmp_path: Path):
     log = tmp_path / "server.log"
     text = load_log("/m.gguf", 4, "sim-key-WXYZ") + "\n"
     request = "0.20 I srv  log_server_r: done request: POST /v1/chat/completions 127.0.0.1 200\n"
-    log.write_text((text + request * 500 + "0.21 W srv  a warning\n" * 900) * 3)
+    progress = "0.30 I slot print_timing: id  0 | task 218 | n_gen =    815, tg =  23.69 t/s, tg_3s =  23.81 t/s\n"
+    log.write_text(
+        (text + request * 500 + "0.21 W srv  a warning\n" * 900) * 3
+        # a request of two minutes: its progress pushed out where the reasoning ended (attempt 33)
+        + "0.29 I cmn  common_reaso: budget exhausted, forcing end sequence\n"
+        + progress * 200
+        + "0.31 I slot      release: id  0 | task 218 | stop processing: n_tokens = 3117, truncated = 0\n"
+    )
     assert len(text) > 24000
 
     def read(mode: str, cmd: str = f"cat {log}") -> subprocess.CompletedProcess[str]:
@@ -455,5 +497,6 @@ def test_the_load_lines_survive_the_run_command_limit(tmp_path: Path):
     assert (got["status"], got["loads"], got["offloaded"]) == ("verified", 3, ["65/65"] * 3), got
     shown = read("log").stdout
     assert len(shown) < 24000 and "offloaded 65/65" in shown and "cut by gpu-evidence.sh" in shown
-    assert not any(x in shown for x in ("WXYZ", "api_keys", "done request", "llama_model_loader"))
+    assert "budget exhausted" in shown and "stop processing: n_tokens = 3117" in shown
+    assert not any(x in shown for x in ("WXYZ", "api_keys", "done request", "llama_model_loader", "tg_3s"))
     assert read("loads", "cat /nonexistent").returncode == 1  # an unreadable log is not an empty one

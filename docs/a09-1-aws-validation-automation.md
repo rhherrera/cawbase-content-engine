@@ -285,9 +285,11 @@ Peor caso de instancia por solicitud = tarifa Linux bajo demanda del tipo en la 
 
 **Primera búsqueda real (2026-12-07, ejecutada por el usuario)**: 26 intentos rechazados por capacidad (24 On-Demand en ambas regiones y 2 Spot en `us-west-2`), con cambios reales de subred y tipo del stack base entre intentos. En el 27, EC2 lanzó una `g6e.xlarge` Spot en `us-west-2b` y el recurso `Watchdog` falló: `EndDate needs to follow the format yyyy-MM-ddTHH:mm:ss.SSSZ`. CloudFormation borró el stack, la instancia quedó `terminated` y el buscador verificó la limpieza y la restitución de ambos stacks base. La validación no llegó a ejecutarse. Corregido (E-A09-61); detalle en el [informe §2.16](a09-1-implementation-report.md#216-formato-de-las-fechas-del-watchdog-encargo-del-usuario-2026-12-07).
 
-**No verificado en Spot y en el buscador**: la creación real del schedule con las fechas corregidas, una interrupción real y todo lo posterior a la creación del stack.
+**Segunda y tercera instancia de la búsqueda (2026-12-08, ejecutada por el usuario)**: el intento 28 (Spot) creó el stack completo, con el schedule del watchdog, y cargó el modelo sin evidencia de dónde ([informe §2.17](a09-1-implementation-report.md#217-evidencia-de-la-carga-en-gpu-encargo-del-usuario-2026-12-08)). El 33, una `g6e.xlarge` On-Demand en `us-west-2a`, probó la carga completa en GPU, el túnel SSM, el arranque por demanda, la parada y el borrado del stack; su trabajo terminó en `output_truncated` y la campaña de perfiles no empezó ([informe §2.18](a09-1-implementation-report.md#218-salida-truncada-del-primer-trabajo-por-demanda-encargo-del-usuario-2026-12-08)).
 
-**No verificado** (requiere la primera corrida autorizada; en `us-west-2`, además, `setup --apply` con la plantilla nueva y, para la alternativa, 8 vCPU de cuota): que las políticas IAM alcancen en una creación real, EventBridge Scheduler y el recurso `AWS::Scheduler::Schedule` reales, la propagación de las etiquetas del stack, el túnel SSM real (`session-manager-plugin` 1.2.896.0 ya está en la máquina del operador), el borrado real del stack, el cambio real del `InstanceType` del stack base durante una corrida (y la propagación de IAM tras él), un lanzamiento real de `g6e.2xlarge` y todo lo que depende de la GPU.
+**No verificado en Spot y en el buscador**: una interrupción real y la validación completa.
+
+**No verificado**: que el watchdog actúe en una corrida real (su schedule se creó, pero la limpieza normal llegó antes), la alternativa de capacidad dentro de una misma corrida de `a09-aws-validation` (§1.2) y la campaña de perfiles en GPU.
 
 ## 11. Historial: automatización por GitHub Actions (retirada)
 
@@ -394,7 +396,7 @@ Ejemplo completo, con datos **ficticios** ([`capacity-search.example.json`](../d
 
 | Campo | Regla |
 |---|---|
-| `session_id` | 1–20 caracteres `[a-z0-9-]`; identifica el estado y el presupuesto acumulado. Una sesión con resultado de validación está terminada: otra búsqueda lleva otro id |
+| `session_id` | 1–20 caracteres `[a-z0-9-]`; identifica el estado y el presupuesto acumulado. Una sesión con resultado de validación está terminada: otra búsqueda lleva otro id. La nueva cuenta su gasto desde cero: para conservar el tope ya autorizado, su `max_spend_usd_session` es el saldo de la anterior |
 | `authorization` | como en la solicitud (§3), más `base_stack_update_approved` (el buscador cambia la subred y el tipo del stack base), `max_spend_usd_per_run` (instancia, por corrida) y `max_spend_usd_session` (todo lo contado, hasta 1000) |
 | `aws` | `account_id` y, opcional, `base_stack`: un nombre para todas las regiones o un objeto región → nombre, si difieren (por defecto `cce-a09-validation-base`). `us-east-1` puede conservar el stack adoptado en §5.1 |
 | `search.modes` | qué tipos de compra se prueban y en qué orden: `["on-demand"]`, `["spot"]`, o ambos en cualquier orden |

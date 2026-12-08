@@ -3,7 +3,8 @@
 # output is bounded, because Run Command returns at most 24000 characters and `-lv 4` logs more than that per load.
 #
 #   gpu-evidence.sh loads       # only the lines gpu_offload() of gpu-validation.py reads, of every load of this boot
-#   gpu-evidence.sh log         # the server log of this boot without model metadata and requests: start and end
+#   gpu-evidence.sh log         # the server log of this boot without model metadata, requests and generation progress
+#                               # (a line every 3 s that pushed out where the reasoning of a request ended): start and end
 #   gpu-evidence.sh diagnostic  # nvidia-smi, GPU processes, device nodes, service, server command, runtime, devices
 #
 # No mode prints credentials: run-server.sh keeps the API key line out of the log and it is dropped here again; the
@@ -29,7 +30,7 @@ case ${1:-} in
     server_log -aE "verbosity = [0-9]|load_model: loading model |load_tensors: offloaded |model buffer size = |: model loaded"
     head -c "$MAX" "$tmp" ;;
   log)
-    server_log -avE 'llama_model_loader: - |print_info: |: done request: '
+    server_log -avE 'llama_model_loader: - |print_info: |: done request: |n_gen = .* tg_3s = '
     if [ "$(wc -c < "$tmp")" -le "$MAX" ]; then cat "$tmp"; else
       head -c 13000 "$tmp"; printf '\n[... cut by gpu-evidence.sh ...]\n'; tail -c 6500 "$tmp"
     fi ;;

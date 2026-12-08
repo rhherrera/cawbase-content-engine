@@ -50,15 +50,22 @@ WORDS = (
     "proyecto equipo reunion acuerdo documento revision entrega fecha monto cuenta empresa area gestion propuesta "
     "analisis riesgo control proceso solicitud respuesta registro version anexo clausula condicion"
 ).split()
+# Finite on purpose: llama-server turns the schema into a grammar, and a string or an array without a maximum lets a
+# model that does not close its answer spend max_tokens. The longest answer this one admits, plus the reasoning budget,
+# fits in 3072 tokens (test_measure.py), so a request that ends by length is a fault of the server, not of the schema.
 SCHEMA = {
     "type": "object",
     "properties": {
         "categoria": {"type": "string", "enum": ["COMERCIAL", "LEGAL", "FINANZAS", "GENERAL"]},
         "entidades": {
             "type": "array",
+            "maxItems": 4,
             "items": {
                 "type": "object",
-                "properties": {"tipo": {"type": "string"}, "valor": {"type": "string", "minLength": 1}},
+                "properties": {
+                    "tipo": {"type": "string", "enum": ["PERSONA", "EMPRESA", "CONTACTO", "FINANZAS", "OTRO"]},
+                    "valor": {"type": "string", "minLength": 1, "maxLength": 40},
+                },
                 "required": ["tipo", "valor"],
                 "additionalProperties": False,
             },
@@ -128,6 +135,8 @@ class Http:
             out["usage"] = res.get("usage")
             out["timings"] = res.get("timings")
             out["finish_reason"] = res["choices"][0].get("finish_reason")
+            for part in ("reasoning_content", "content"):  # where the tokens went: sizes, never the text
+                out[f"{part}_chars"] = len(res["choices"][0]["message"].get(part) or "")
             try:
                 json.loads(res["choices"][0]["message"]["content"])
                 out["json_ok"] = True
@@ -262,7 +271,12 @@ def wait_ready(http: Http, t0: float, timeout: float) -> dict[str, Any]:
         c = http.chat(
             [{"role": "user", "content": 'Reply with {"ok": true}.'}],
             1024,
-            {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]},
+            {
+                "type": "object",
+                "properties": {"ok": {"type": "boolean"}},
+                "required": ["ok"],
+                "additionalProperties": False,
+            },
         )
         marks["canary"] = c
         if c.get("json_ok"):

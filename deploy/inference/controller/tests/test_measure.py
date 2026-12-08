@@ -7,14 +7,17 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 
+from cce_inference_controller.llama import CANARY_SCHEMA
 from conftest import DEPLOY
 from fake_llama_server import FakeLlama
 
@@ -124,6 +127,44 @@ def test_memory_local_mode_and_no_gpu_is_unavailable_not_zero(tmp_path: Path, fa
 def test_memory_not_requested_from_the_operator_is_unavailable(tmp_path: Path, fake_server: FakeLlama):
     res = run_measure(tmp_path, fake_server.base_url, host_env(tmp_path, gpu=True))
     assert res["memory"] == {"status": "unavailable", "reason": "not_requested", "criterion": "unavailable"}
+
+
+SPACE = 22  # llama.cpp's `space` rule: two line breaks and 20 blanks
+
+
+def most_tokens(schema: dict[str, Any]) -> float:
+    """The longest answer the grammar of b12329 admits for the schema, at one token per byte (a character of a string
+    may be a six-byte escape); infinite when the schema has no maximum."""
+    if "enum" in schema:
+        return max(len(json.dumps(v)) for v in schema["enum"])
+    kind = schema["type"]
+    if kind == "boolean":
+        return len("false")
+    if kind == "string":
+        return 2 + 6 * schema.get("maxLength", math.inf)
+    if kind == "array":
+        return 2 + 2 * SPACE + schema.get("maxItems", math.inf) * (most_tokens(schema["items"]) + 1 + SPACE)
+    assert kind == "object"
+    if schema.get("additionalProperties") is not False:
+        return math.inf
+    pairs = schema["properties"].items()
+    return 2 + 2 * SPACE + sum(len(json.dumps(k)) + 2 + 3 * SPACE + most_tokens(v) for k, v in pairs)
+
+
+def test_every_request_of_the_validation_ends_before_its_token_limit():
+    """Whatever the model writes: reasoning budget, its end tag and the longest answer fit in max_tokens. The schemas
+    of attempt 33 had no maximum, and its job ended by length."""
+    gv_spec = importlib.util.spec_from_file_location("gv", BENCH / "gpu-validation.py")
+    assert gv_spec is not None and gv_spec.loader is not None
+    gv = importlib.util.module_from_spec(gv_spec)
+    gv_spec.loader.exec_module(gv)
+    around = 512 + 16 + 4 * SPACE + len("```json```")  # the server also admits the answer in a code block
+    for profile in (DEPLOY / "server" / "profiles").glob("*.env"):
+        assert "CCE_REASONING_BUDGET=512\nCCE_MAX_TOKENS=3072\n" in profile.read_text()
+    assert around + most_tokens(gv.JOB["schema"]) < gv.JOB["max_tokens"] == 3072
+    assert around + most_tokens(measure.SCHEMA) < 3072
+    assert around + most_tokens(CANARY_SCHEMA) < 1024
+    assert most_tokens({"type": "array", "items": {"type": "string"}}) == math.inf
 
 
 def summary(**over) -> str:

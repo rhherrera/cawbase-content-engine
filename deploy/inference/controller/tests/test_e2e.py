@@ -4,6 +4,7 @@ admission, timeouts and error mapping are real code paths."""
 
 from __future__ import annotations
 
+import json
 import socket
 import threading
 import time
@@ -151,6 +152,41 @@ def test_input_over_the_admitted_context_is_rejected_explicitly(host: Host, monk
     jid = host.queue.submit(big)
     assert worker.run_once() == "failed"
     assert host.queue.get(jid)["error_code"] == "input_exceeds_context"
+
+
+def test_a_truncated_output_fails_and_says_which_limit_without_content(host: Host):
+    """Attempt 33: `output_invalid:output_truncated` with an empty detail. The request is the one of that run, whose
+    schema has no maximum; the answer is still rejected and the detail has the limits and the counts, never text."""
+    entities = {"type": "array", "items": {"type": "string"}}
+    schema = {
+        "type": "object",
+        "properties": {"categoria": {"type": "string", "enum": ["GENERAL"]}, "entidades": entities},
+        "required": ["categoria", "entidades"],
+    }
+    host.until_ready()
+    host.server.endless = True
+    worker = Worker(host.queue, host.client, name="w", model=ALIAS)
+    jid = host.queue.submit(dict(JOB, schema=schema, max_tokens=3072))
+    assert worker.run_once() == "failed"
+    job = host.queue.get(jid)
+    assert job["error_code"] == "output_invalid:output_truncated" and job["attempts"] == 1 and job["result"] is None
+    detail = json.loads(job["error_detail"])
+    assert detail.pop("prompt_tokens") > 0 and detail.pop("longest_string_chars") > 2000
+    assert detail == {
+        "finish_reason": "length",
+        "max_tokens": 3072,
+        "completion_tokens": 3072,
+        "n_ctx_slot": 8192,
+        "reasoning_chars": 512,
+        "content_chars": 2560,
+        "content_strings": 4,
+        "open_string": True,
+    }
+    entities.update(maxItems=4, items={"type": "string", "maxLength": 40})  # the same model, a finite schema
+    jid = host.queue.submit(dict(JOB, schema=schema, max_tokens=3072))
+    assert worker.run_once() == "succeeded"
+    generation = json.loads(host.queue.get(jid)["result"])["generation"]
+    assert generation["finish_reason"] == "stop" and generation["completion_tokens"] < 1024
 
 
 def test_work_beyond_capacity_waits_durably_in_the_queue(tmp_path):

@@ -8,7 +8,8 @@ from the operator machine (standard library only). Reproducible sequence:
      environment's (it also runs every child: `cce-inference` through CCE_PYTHON and measure.py);
   1. job-driven cycle: tunnel keeper + controller `serve` + one worker in the background, then ONE durable job is
      submitted; the evidence must show the start requested by demand (no manual start), the EC2 start, the verified
-     readiness and the job succeeded with a structured result;
+     readiness and the job succeeded with a complete structured result (the server ended it, not a limit, and it has
+     every field of the schema); job-cycle.json records why the generation ended, its limits and its token counts;
   2. host evidence through SSM (host facts, boot timeline of this cold start); the served artifact must be the
      manifest's AWS target (model id, file, alias, size and SHA-256 of its verification record), or the run fails;
      the server log of this boot is saved and every model load in it must prove that the weights are on the GPU
@@ -78,6 +79,25 @@ SPOT_NOT_COVERED = [
     "cold start from a stopped instance (boot and model load from the persistent volume)",
     "controlled stop by the controller (a one-time Spot Instance can only be terminated)",
 ]
+# The job of the cycle. Its schema is finite on purpose: llama-server turns it into a grammar, and a string or an array
+# without a maximum lets a model that does not close its answer spend max_tokens (first On-Demand run: 3072 of 3072
+# tokens, `output_truncated`). The longest answer it admits plus the reasoning budget fits in max_tokens.
+JOB: dict[str, Any] = {
+    "messages": [
+        {"role": "system", "content": "Clasificá el texto y listá entidades sensibles. Respondé solo JSON."},
+        {"role": "user", "content": "Texto sintético de validación: reunión de equipo sin datos reales."},
+    ],
+    "schema": {
+        "type": "object",
+        "properties": {
+            "categoria": {"type": "string", "enum": ["COMERCIAL", "LEGAL", "FINANZAS", "GENERAL"]},
+            "entidades": {"type": "array", "maxItems": 4, "items": {"type": "string", "maxLength": 40}},
+        },
+        "required": ["categoria", "entidades"],
+        "additionalProperties": False,
+    },
+    "max_tokens": 3072,
+}
 # what llama-server logs per model load (b12329; the same patterns as bench/gpu-evidence.sh `loads`)
 LOAD_START = re.compile(r"load_model: loading model ")
 OFFLOAD = re.compile(r"load_tensors: offloaded (\d+)/(\d+) layers to GPU")
@@ -120,6 +140,21 @@ def _load_measure() -> Any:
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def job_answer(output: Any) -> dict[str, bool]:
+    """Whether the job's output is a whole answer of its schema, and whether a maximum of the schema may have cut it
+    (recorded, not judged: the cycle proves the path of a job, and the quality of the answers is measured apart)."""
+    props = JOB["schema"]["properties"]
+    most, longest = props["entidades"]["maxItems"], props["entidades"]["items"]["maxLength"]
+    if not isinstance(output, dict) or set(output) != set(props) or not isinstance(output["entidades"], list):
+        return {"complete": False, "at_schema_limit": False}
+    items = output["entidades"]
+    fits = len(items) <= most and all(isinstance(x, str) and len(x) <= longest for x in items)
+    return {
+        "complete": fits and output["categoria"] in props["categoria"]["enum"],
+        "at_schema_limit": fits and (len(items) == most or any(len(x) == longest for x in items)),
+    }
 
 
 def profile_slots(name: str) -> int:
@@ -426,22 +461,7 @@ class Validation:
         self.start_bg("controller", [str(CLI), "serve"])
         self.start_bg("worker", [str(CLI), "work"])
         job = self.ev / "job.json"
-        payload = {
-            "messages": [
-                {"role": "system", "content": "Clasificá el texto y listá entidades sensibles. Respondé solo JSON."},
-                {"role": "user", "content": "Texto sintético de validación: reunión de equipo sin datos reales."},
-            ],
-            "schema": {
-                "type": "object",
-                "properties": {
-                    "categoria": {"type": "string", "enum": ["COMERCIAL", "LEGAL", "FINANZAS", "GENERAL"]},
-                    "entidades": {"type": "array", "items": {"type": "string"}},
-                },
-                "required": ["categoria", "entidades"],
-            },
-            "max_tokens": 3072,
-        }
-        job.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        job.write_text(json.dumps(JOB, ensure_ascii=False), encoding="utf-8")
         t_submit = time.time()
         jid = self.cli("submit", str(job)).stdout.strip()
         self.log(f"job {jid} submitted; waiting for the job-driven start (no manual start)")
@@ -461,7 +481,10 @@ class Validation:
         self.save("job-result.json", record)
         demand = [e for e in events if e["kind"] == "start_requested" and e["ts"] >= t_submit - 1]
         ready = [e for e in events if e["kind"] == "ready"]
-        result = json.loads(record["result"]) if isinstance(record.get("result"), str) else record.get("result")
+        result = json.loads(record.get("result") or "{}")
+        answer = job_answer(result.get("output"))
+        # counts only (controller llama.py generation_stats): of the answer, or of the one that was rejected
+        generation = result.get("generation") or json.loads(record.get("error_detail") or "{}")
         start = (
             {"running_instance_adopted": any(e["kind"] == "adopted_running_instance" for e in events)}
             if self.spot
@@ -473,7 +496,7 @@ class Validation:
             "ec2_started": "ec2_running_observed" in marks,
             "verified_ready": bool(ready) and ready[0].get("code") in ("canary_ok", "models_ok"),
             "job_succeeded": record.get("status") == "succeeded",
-            "structured_result": isinstance(result, dict) and isinstance(result.get("output"), dict),
+            "structured_result": answer["complete"] and generation.get("finish_reason") == "stop",
         }
         timeline = {
             **marks,
@@ -483,11 +506,22 @@ class Validation:
             "job_started": record.get("started_at"),
             "job_finished": record.get("finished_at"),
         }
-        self.summary["steps"]["job_cycle"] = {"job_id": jid, "checks": checks, "timeline": timeline}
+        self.summary["steps"]["job_cycle"] = {
+            "job_id": jid,
+            "checks": checks,
+            "timeline": timeline,
+            "error_code": record.get("error_code"),
+            "generation": generation,
+            "at_schema_limit": answer["at_schema_limit"],
+        }
         self.save("job-cycle.json", self.summary["steps"]["job_cycle"])
         if not all(checks.values()):
-            raise ValidationFailed(f"job-driven cycle: {checks}")
-        self.log(f"job-driven cycle verified: {checks}")
+            raise ValidationFailed(f"job-driven cycle: {checks}; job: {record.get('error_code')} {generation}")
+        self.log(f"job-driven cycle verified: {checks}; generation: {generation}")
+        if answer["at_schema_limit"]:
+            self.log(
+                "WARNING: the job's answer reached a maximum of its schema: the model may not have ended it itself"
+            )
 
     # --- 2. host evidence -------------------------------------------------------------------------------------------
 

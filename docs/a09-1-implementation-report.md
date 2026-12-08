@@ -40,7 +40,7 @@ Suite del controlador (`deploy/inference/controller/tests`, 99 pruebas): reglas 
 
 ### 2.3 GPU real
 
-**Ninguna medición.** El 2026-12-07 una instancia Spot llegó a lanzarse, sin ejecutar el modelo (§2.16); otra cargó el modelo el 2026-12-08 (UTC), sin medición ni prueba de que estuviera en la GPU (§2.17). Lo que sigue describe el estado de la entrega inicial: no se levantó ninguna instancia ni se ejecutó ningún modelo: la cuota de instancias G/VT es 0 vCPU (Q-A09-01, solicitud abierta) y no hay autorización de gasto (Q-A09-02). El Mac de desarrollo (M1, 16 GiB) no puede alojar los GGUF (19,4 GB Q4_K_M; 28,6 GB Q8_0). La «prueba real de inferencia estructurada» de A09-1 queda **pendiente** (§4).
+**Ninguna medición.** El 2026-12-07 una instancia Spot llegó a lanzarse, sin ejecutar el modelo (§2.16); otra cargó el modelo el 2026-12-08 (UTC), sin medición ni prueba de que estuviera en la GPU (§2.17); ese día una On-Demand lo cargó completo en la GPU, probado, y su primer trabajo quedó truncado antes de las mediciones (§2.18). Lo que sigue describe el estado de la entrega inicial: no se levantó ninguna instancia ni se ejecutó ningún modelo: la cuota de instancias G/VT es 0 vCPU (Q-A09-01, solicitud abierta) y no hay autorización de gasto (Q-A09-02). El Mac de desarrollo (M1, 16 GiB) no puede alojar los GGUF (19,4 GB Q4_K_M; 28,6 GB Q8_0). La «prueba real de inferencia estructurada» de A09-1 queda **pendiente** (§4).
 
 ### 2.4 Correcciones de la revisión 1 (sobre `889e2fe`)
 
@@ -317,6 +317,37 @@ Rama `fix/a09-1-gpu-offload-evidence`, desde `7b7a97e` (§2.16, todavía sin mer
 
 **No verificado.** En GPU real: que `check-gpu.sh` vea la L40S con las restricciones de la unidad, las líneas de `load_tensors` de `b12329` con CUDA y el reparto de memoria previsto. No se lanzó ni se cambió nada en AWS. GitHub Actions no se ejecutó para este cambio.
 
+### 2.18 Salida truncada del primer trabajo por demanda (encargo del usuario, 2026-12-08)
+
+Rama `fix/a09-1-watchdog-date-format`, sobre `0e5820f` (incluye §2.16 y §2.17). E-A09-64 y E-A09-65.
+
+**Evidencia A (AWS real, búsqueda ejecutada por el usuario; leída de su evidencia local).** El intento 33 lanzó una `g6e.xlarge` On-Demand en `us-west-2a`. **Verificado en GPU real por primera vez:** `check-gpu.sh` vio la L40S; las dos cargas (provisión y arranque por demanda) dieron `offloaded 65/65`, 25 972 MiB en `CUDA0` y 1288 MiB en el host; el trabajo encendió la instancia y el canario verificó la disponibilidad en 229 s. El trabajo terminó en `output_invalid:output_truncated` y la campaña no empezó. Limpieza verificada. **Sigue sin haber ninguna medición de los perfiles.**
+
+**Confirmado.**
+
+- La señal es `finish_reason = "length"` de `llama-server`: `LlamaClient` la traduce a `output_truncated` y el ejecutor a `output_invalid:output_truncated`.
+- El límite fue `max_tokens` del trabajo: 3072 tokens generados de 3072, en 129 s (23,7 tokens/s).
+- No intervinieron la ventana de contexto (46 tokens de prompt, 3117 de 8192, `truncated = 0`) ni el plazo de 180 s.
+- El esquema del trabajo admitía una respuesta sin fin: arreglo sin `maxItems` y strings sin `maxLength`.
+
+**Inferido, no observado.** Que el razonamiento se cortó en 512 y los otros 2500 tokens, aproximadamente, fueron un JSON que no cerraba. Lo apoyan el muestreador de `b12329` y la corrida externa (mismo build y presupuesto; Q4_K_M, otro prompt y otro esquema, también sin máximos): sus 175 respuestas terminaron en `stop` con 514 a 652 tokens. Las líneas que lo habrían mostrado existían en el nivel 4 y quedaron en el tramo recortado del log: el progreso, una línea cada 3 s, ocupó el final.
+
+**No se puede saber del intento 33.** Qué escribió el modelo: un string interminable, elementos repetidos u otra cosa. La respuesta no se guarda y el detalle del error estaba vacío.
+
+**Corrección.** El trabajo y `measure.py`, que tenía el mismo defecto y era el paso siguiente, usan esquemas finitos. `max_tokens`, el contexto y el presupuesto de razonamiento no cambian. Una salida truncada se sigue rechazando, y `structured_result` ahora exige `stop` y todos los campos. Instrumentación en E-A09-65.
+
+**Evidencia A (sin GPU NVIDIA ni AWS).** `llama-server` de Homebrew (build 11669, no es `b12329`) con los argumentos del servicio, un GGUF sintético y sesgos que le impiden cerrar strings o arreglos. Con el esquema del intento 33: `length`, 3072 tokens, 511 caracteres de razonamiento y 2552 de JSON abierto, `truncated = 0`. Con los esquemas nuevos: `stop` y JSON válido, con 581 a 871 tokens. Es un modelo sin entrenar: prueba el mecanismo, no qué hará Qwen. Las reglas de la gramática se leyeron en el código del commit fijado.
+
+**Evidencia S (simulado, macOS).** El servidor simulado puede no cerrar nunca una respuesta. Con el código anterior, la secuencia completa falla como el intento 33; con el nuevo, termina validada con arranque por demanda. Además: cota de la respuesta más larga de cada esquema, detalle sin contenido, respuestas incompletas rechazadas y las líneas del razonamiento conservadas en el log.
+
+| Ambiente | Comando | Resultado |
+|---|---|---|
+| macOS | `cd deploy/inference/controller && uv run pytest -q -rs` | **335 aprobadas**, 1 omitida (guardia de inactividad: necesita `/proc/uptime`) |
+| macOS | `uv run pytest -q tests/test_a09_aws_validation_local.py` | **14 aprobadas** |
+| macOS | ruff, formato y mypy; `shellcheck -S warning`; `build_template.py --check`; `check` de los dos comandos; `check_doc_links.py` | sin hallazgos; al día; 0 errores; `bad 0` |
+
+**No verificado.** Que Qwen Q8_0 cierre el trabajo en GPU real y toda la campaña de perfiles. No se lanzó ni se cambió nada en AWS. GitHub Actions no se ejecutó para este cambio.
+
 ## 3. Trazabilidad AC-A09-1
 
 | AC | Prueba / evidencia | Nivel | Resultado |
@@ -408,7 +439,7 @@ aws ec2 describe-instances --instance-ids "$IID" --query 'Reservations[0].Instan
 Qué hace `gpu-validation.py` (contrato §6.2) y qué deja en `$RUN`:
 
 1. Verificación previa sin efectos (`preflight.json`, con el artefacto objetivo): instancia `stopped`, estado del controlador nuevo, evidencia fuera del repositorio, perfiles definidos (con sus slots), `model_alias` del controlador = alias de Q8_0 e intérprete del controlador (también para los procesos hijos).
-2. Ciclo disparado por trabajo: túnel SSM (`tunnel.log`), `serve` (`controller.log`) y un worker (`worker.log`); encola un trabajo sintético (`job.json`) y exige el arranque por demanda, `running`, la readiness verificada por el canario real y el trabajo `succeeded` con salida estructurada (`job-cycle.json` con la línea de tiempo envío → pedido de arranque → `running` observado → `ready` → fin; `events.json`, `job-result.json`). Es la **prueba real de inferencia estructurada** (AC-A09-1-19) y la primera medición del **arranque en frío** desde EBS.
+2. Ciclo disparado por trabajo: túnel SSM (`tunnel.log`), `serve` (`controller.log`) y un worker (`worker.log`); encola un trabajo sintético (`job.json`) y exige el arranque por demanda, `running`, la readiness verificada por el canario real y el trabajo `succeeded` con salida estructurada completa (`job-cycle.json` con cómo terminó la generación, sus límites y conteos, y la línea de tiempo envío → pedido de arranque → `running` observado → `ready` → fin; `events.json`, `job-result.json`). Es la **prueba real de inferencia estructurada** (AC-A09-1-19) y la primera medición del **arranque en frío** desde EBS.
 3. Hechos del host y línea de tiempo del arranque (`host-facts.json` con GPU, driver, CUDA, AMI, runtime, `CCE_MODEL_ID` y el registro de verificación del archivo servido, que debe coincidir con Q8_0 del manifiesto; `model-record.json`; `boot-timings.json` con arranque del kernel, inicio de la unidad, «loading model», «model loaded» y «listening»). Junto con `job-cycle.json` separan arranque EC2, arranque del SO, carga de pesos y tiempo hasta readiness.
 4. Campaña con la instancia disponible, en el orden de `--profiles` (por defecto `reference-8k-1slot`, `candidate-16k-1slot`, `candidate-16k-2slot`): `load-P.json` (cambio de perfil y reinicio; memoria en el host), `limits-P.json`, `run-P-c1.json`, `run-P-c2.json` con dos slots, `run-P-overload.json` en el primero (3 a la vez sobre 1 slot: cola), `parity-P/` en el primero (calidad de Q8_0 con la metodología del ZIP y el artefacto registrado, aparte del 43/50 de Q4_K_M), y `verdict-P.json` sobre todos ellos (una medición fallida queda como `status: failed`, nunca se omite). Se detiene en el primer perfil que no pasa y lo registra como escalamiento (D-A09-05).
 5. Con la instancia en `running`: perfil original restituido en `server.env` por Run Command y verificado (rige desde el próximo arranque).

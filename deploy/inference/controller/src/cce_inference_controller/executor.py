@@ -236,8 +236,12 @@ class Worker:
         except TransientInferenceError as exc:
             return self.queue.fail(job, exc.code, retryable=True)
         except OutputInvalidError as exc:
-            return self.queue.fail(job, f"output_invalid:{exc.code}", retryable=False)
+            detail = {**exc.detail, "n_ctx_slot": n_ctx}
+            return self.queue.fail(job, f"output_invalid:{exc.code}", retryable=False, detail=detail)
         except InferenceError as exc:  # pragma: no cover - closed hierarchy
             return self.queue.fail(job, exc.code, retryable=False)
-        ok = self.queue.complete(job, {"output": res["output"], "usage": res["usage"], "timings": res["timings"]})
+        generation = {**res["generation"], "n_ctx_slot": n_ctx}
+        ok = self.queue.complete(
+            job, {"output": res["output"], "usage": res["usage"], "timings": res["timings"], "generation": generation}
+        )
         return "succeeded" if ok else "lease_lost"
