@@ -10,7 +10,7 @@ Use it as a library inside your own application or run it as a standalone HTTP s
 
 > **Status: release candidate `0.8.0rc1`, not published to PyPI.** The code paths below are implemented and tested with **simulated** detection. Validation with a real model on a GPU is still pending, so there are no detection-quality results yet. See [Status and limits](#status-and-limits) before using it with real data.
 
-**Contents:** [What it does](#what-it-does) · [Quickstart](#quickstart) · [Use it as a library](#use-it-as-a-library) · [Run it as a service](#run-it-as-a-service) · [Use it with Claude Code](#use-it-with-claude-code) · [Status and limits](#status-and-limits) · [Documentation](#documentation) · [Contributing, security and license](#contributing-security-and-license)
+**Contents:** [What it does](#what-it-does) · [Quickstart](#quickstart) · [Inference model and hardware](#inference-model-and-hardware) · [Use it as a library](#use-it-as-a-library) · [Run it as a service](#run-it-as-a-service) · [Use it with Claude Code](#use-it-with-claude-code) · [Status and limits](#status-and-limits) · [Documentation](#documentation) · [Contributing, security and license](#contributing-security-and-license)
 
 ## What it does
 
@@ -88,6 +88,47 @@ The engine does not bundle a model. It calls an *inference adapter* that you con
 | What it is for | Learning, development and tests | Your data, once you have evaluated the model |
 
 There is no automatic fallback between them. If the real endpoint fails, the analysis fails.
+
+## Inference model and hardware
+
+What you need depends on where detection runs.
+
+**Simulated (the quickstart).** Python 3.13 and SQLite are enough. There is no GPU, no model server and no weights to download.
+
+**Remote inference.** The engine connects to a `llama-server` endpoint through the URL, model alias and API key that you configure. The machine that runs the engine needs no GPU and stores no weights: the hardware requirements below apply to the model server.
+
+That server receives the content to analyze **in its original form, before protection**: your text and any auxiliary context, the text extracted from documents, and the model replies checked during restoration. Use a server you trust with that data. The reference server does not provide TLS, so keep it on a private network or put TLS in front of it.
+
+**Self-hosted inference.** You run the model server yourself. The repository includes a reference deployment for AWS and another for your own hardware.
+
+### Reference configuration
+
+The reference model is **Qwen3.6-27B**, in the GGUF files published by `ggml-org/Qwen3.6-27B-GGUF`, served by llama.cpp `b12329`. The [deployment manifest](deploy/inference/manifest.json) pins the exact revision, sizes and SHA-256 hashes.
+
+| | AWS | On-premise |
+|---|---|---|
+| Model ID and alias | `qwen3.6-27b-q8_0` | `qwen3.6-27b-q4km` |
+| Quantization | Q8_0 | Q4_K_M |
+| Weights file | `Qwen3.6-27B-Q8_0.gguf`, 28.6 GB (26.6 GiB) | `Qwen3.6-27B-Q4_K_M.gguf`, 19.4 GB (18.1 GiB) |
+| Machine | EC2 `g6e.xlarge`: 4 vCPU, 32 GiB RAM. `g6e.2xlarge` (8 vCPU, 64 GiB) is the alternative when EC2 has no capacity | Linux x64 with systemd; no reference CPU or RAM |
+| GPU | One NVIDIA L40S, 48 GB, in either size | NVIDIA with 24 GB or more, and a driver that supports CUDA 13.5 (or 12.8 with `--variant cuda-12.8`) |
+| Disk | 40 GiB weights volume (the template requires at least 30) and 80 GiB root volume (at least 75) | Room for the weights file, which the installer checks, plus the runtime |
+
+Both start with an 8,192-token context and one request at a time, with all model layers on the GPU. If the model does not fit in GPU memory, the server fails to start instead of falling back to the CPU.
+
+These are target configurations, **not tested minimums**. The project has not measured the minimum RAM or GPU memory for either one; the 24 GB figure is the installer's stated requirement, not a measurement.
+
+### GPU startup validation: pending
+
+This project has not yet started either configuration on a real GPU. As of December 7, 2026, the AWS validation attempts had failed for lack of EC2 capacity, without starting an instance. Startup and load times, memory use, latency and throughput are therefore unmeasured. The engine's adapter and the server controller have been tested only against a simulated `llama-server`.
+
+### Model quality evaluation: pending
+
+Starting correctly on a GPU would not show that the model detects sensitive data well. That is a [separate evaluation](docs/a09-2-evaluation-plan.md), which has not been run, and its acceptance thresholds are not approved yet.
+
+The only earlier result is an external run of **Q4_K_M** on an RTX 5090 (32 GiB): 43 of 50 Spanish cases passed under strict scoring. It used a different prompt and not this engine's adapter, so it does not validate the engine or Q8_0.
+
+To install and operate the model server, see [Inference deployment](docs/inference-deployment.md) ([AWS](docs/inference-deployment.md#4-aws), [on-premise](docs/inference-deployment.md#5-on-premise)) and the [operator guide](docs/operator-guide.md).
 
 ## Use it as a library
 
@@ -295,7 +336,7 @@ To protect content from an application that is not written in Python, you need a
 
 - **Docker Compose and PostgreSQL:** [`deploy/service/`](deploy/service/README.md) has a reference image, built from a verified wheel, and a Compose file with PostgreSQL. It is a starting point without TLS, replicas or backups. The test matrix covers PostgreSQL 15 to 18.
 - **Workers:** documents are processed by a separate worker. `cawbase-content-engine worker` runs analysis jobs; [`examples/worker_host.py`](examples/worker_host.py) also runs DOCX and PDF protection jobs.
-- **llama-server:** set `CAWBASE_CONTENT_ENGINE_INFERENCE_ADAPTER=llama_server` and the endpoint variables listed in [Installation and operations](docs/installation-and-operations.md#19-a09-2--configuración-del-adaptador-llama-server-implementado). [Inference deployment](docs/inference-deployment.md) covers hosting the model on AWS or on your own hardware.
+- **llama-server:** set `CAWBASE_CONTENT_ENGINE_INFERENCE_ADAPTER=llama_server` and the endpoint variables listed in [Installation and operations](docs/installation-and-operations.md#19-a09-2--configuración-del-adaptador-llama-server-implementado). See [Inference model and hardware](#inference-model-and-hardware) for the reference model and what it needs; [Inference deployment](docs/inference-deployment.md) covers hosting it on AWS or on your own hardware.
 - **Operations:** migrations, upgrades, backups and recovery are in the [operator guide](docs/operator-guide.md).
 
 ## Use it with Claude Code
