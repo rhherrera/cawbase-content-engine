@@ -281,6 +281,61 @@ def test_a_systemctl_that_does_nothing_is_caught(host: Host, value: str, verb: s
     assert r.returncode == 1 and f"idle guard {message}" in r.stderr
 
 
+# A query whose answer is not the required state fails the configuration, whatever its exit status: is-enabled and
+# is-active exit non-zero both for "disabled"/"inactive" and for an error, so the status alone proves nothing.
+QUERY_FAILURES = [
+    pytest.param("1", "", id="no-bus"),  # error on stderr, nothing on stdout
+    pytest.param("4", "", id="query-error"),
+    pytest.param("1", "unknown", id="unknown"),
+    pytest.param("0", "masked", id="unexpected-0"),
+    pytest.param("1", "masked", id="unexpected-1"),
+]
+
+
+@pytest.mark.parametrize(("rc", "answer"), QUERY_FAILURES)
+@pytest.mark.parametrize(
+    ("verb", "unit"),
+    [("is-enabled", TIMER), ("is-active", TIMER), ("is-active", GUARD_SERVICE)],
+    ids=["timer-enabled", "timer-active", "service-active"],
+)
+def test_false_fails_when_a_state_query_does_not_confirm_it(host: Host, verb: str, unit: str, rc: str, answer: str):
+    host.previous_bootstrap()
+    r = host.configure("--enable", "false", "--idle-min", "120", FAKE_SYSTEMCTL_ANSWER=f"{verb} {unit} {rc} {answer}")
+    assert r.returncode == 1 and "idle guard disabled" not in r.stdout
+    assert "idle guard not disabled" in r.stderr and f"{unit}" in r.stderr
+
+
+@pytest.mark.parametrize(
+    ("verb", "unit", "answer"),
+    [
+        ("is-enabled", TIMER, "0 enabled"),
+        ("is-active", TIMER, "0 active"),
+        ("is-active", TIMER, "3 activating"),
+        ("is-active", GUARD_SERVICE, "0 active"),
+        ("is-active", GUARD_SERVICE, "3 deactivating"),
+    ],
+)
+def test_false_fails_when_systemd_reports_the_guard_still_on(host: Host, verb: str, unit: str, answer: str):
+    host.previous_bootstrap()
+    r = host.configure("--enable", "false", "--idle-min", "120", FAKE_SYSTEMCTL_ANSWER=f"{verb} {unit} {answer}")
+    assert r.returncode == 1 and "idle guard not disabled" in r.stderr
+
+
+@pytest.mark.parametrize("unit", [TIMER, GUARD_SERVICE])
+def test_false_accepts_a_failed_unit_as_not_running(host: Host, unit: str):
+    """A guard run that failed leaves the unit "failed" after stop: it is not running, so the guard is off."""
+    host.previous_bootstrap()
+    r = host.configure("--enable", "false", "--idle-min", "120", FAKE_SYSTEMCTL_ANSWER=f"is-active {unit} 3 failed")
+    assert r.returncode == 0 and r.stdout.strip() == "idle guard disabled"
+
+
+@pytest.mark.parametrize(("rc", "answer"), QUERY_FAILURES)
+@pytest.mark.parametrize("verb", ["is-enabled", "is-active"])
+def test_true_fails_when_a_state_query_does_not_confirm_it(host: Host, verb: str, rc: str, answer: str):
+    r = host.configure("--enable", "true", "--idle-min", "120", FAKE_SYSTEMCTL_ANSWER=f"{verb} {TIMER} {rc} {answer}")
+    assert r.returncode == 1 and "idle guard not enabled" in r.stderr and "idle guard enabled" not in r.stdout
+
+
 def test_the_script_ignores_no_systemctl_error():
     code = (SERVER / "configure-idle-guard.sh").read_text()
     assert "|| true" not in code and "2>/dev/null" not in code
@@ -433,6 +488,8 @@ def test_the_bundle_is_exactly_the_transformed_sources():
     guard = files["server/idle-guard.sh"].decode()
     assert "-H @-" in guard and "Bearer $(head" not in guard
     assert "read -r -d ''" in guard and "/proc/sys/kernel/random/boot_id" in guard and "/proc/uptime" not in guard
+    configure = files["server/configure-idle-guard.sh"].decode()
+    assert 'is is-enabled "$T" disabled' in configure and "--quiet" not in configure
     assert "server/configure-idle-guard.sh" in files
     assert "--enable-idle-guard) GUARD=$2" in files["aws/bootstrap.sh"].decode()
 

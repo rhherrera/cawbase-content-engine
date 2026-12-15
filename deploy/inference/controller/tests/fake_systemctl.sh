@@ -5,6 +5,9 @@
 # the unit file, start/stop need a loaded unit, is-enabled exits 1 and is-active 3 when not.
 #   FAKE_SYSTEMCTL_FAIL=<verb>   that verb fails (exit 1), as a real systemctl error
 #   FAKE_SYSTEMCTL_NOOP=<verb>   that verb exits 0 without doing anything (a lying systemctl)
+#   FAKE_SYSTEMCTL_ANSWER="<verb> <unit> <exit> [<state>]"   that query of that unit prints <state> and exits <exit>;
+#                                without <state> it prints nothing on stdout and an error on stderr (no bus, a
+#                                failed query)
 #   FAKE_SYSTEMCTL_ROOT=<dir>    enable/disable/is-enabled go to the real systemctl at FAKE_SYSTEMCTL_REAL with
 #                                --root=<dir>: offline, it reads the unit files and writes the [Install] symlinks
 #                                that a boot follows
@@ -20,6 +23,13 @@ verb=${args[0]}; unit=${args[1]:-}
 if [ "${FAKE_SYSTEMCTL_FAIL:-}" = "$verb" ]; then echo "Failed to $verb $unit: simulated failure" >&2; exit 1; fi
 if [ "${FAKE_SYSTEMCTL_NOOP:-}" = "$verb" ]; then exit 0; fi
 say() { [ "$quiet" = 1 ] || echo "$1"; }
+if [ -n "${FAKE_SYSTEMCTL_ANSWER:-}" ]; then
+  read -r a_verb a_unit a_rc a_out <<< "$FAKE_SYSTEMCTL_ANSWER"
+  if [ "$a_verb" = "$verb" ] && [ "$a_unit" = "$unit" ]; then
+    if [ -n "${a_out:-}" ]; then say "$a_out"; else echo "Failed to connect to bus: simulated" >&2; fi
+    exit "$a_rc"
+  fi
+fi
 need_file() { [ -e "$CCE_SYSTEMD_DIR/$unit" ] || { echo "Failed to $verb unit: Unit file $unit does not exist." >&2; exit 1; }; }
 need_loaded() { [ -e "$S/loaded/$unit" ] || { echo "Failed to $verb $unit: Unit $unit not loaded." >&2; exit 5; }; }
 real() { "${FAKE_SYSTEMCTL_REAL:?}" --root="$FAKE_SYSTEMCTL_ROOT" "$@"; }

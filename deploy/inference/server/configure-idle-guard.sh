@@ -14,8 +14,12 @@
 #   AWS-side watchdog (EventBridge Scheduler) and the controller's own idle rule are not touched by this script.
 #
 # A value other than true/false, or a non-numeric limit, is rejected before any change. Any systemctl failure fails
-# the script (no error is ignored), and the result is checked at the end with is-enabled / is-active. Paths can be
-# moved for tests: CCE_CONFIG_DIR (/etc/cce-inference), CCE_SYSTEMD_DIR (/etc/systemd/system).
+# the script (no error is ignored), and the result is checked at the end with is-enabled / is-active by the state
+# they print, not by their exit status: that status is non-zero both for "disabled"/"inactive" and for an error (no
+# bus, a failed query), so only the exact state required is success: enabled + active for true; disabled + inactive
+# (or failed: not running) for the timer and the guard service for false. Anything else (no answer, "unknown",
+# "activating", "masked", ...) fails with the state seen. Paths can be moved for tests: CCE_CONFIG_DIR
+# (/etc/cce-inference), CCE_SYSTEMD_DIR (/etc/systemd/system).
 set -euo pipefail
 
 ENABLE=""; IDLE_MIN=""
@@ -38,16 +42,23 @@ S=cce-inference-idle-guard.service
 echo "CCE_GUARD_IDLE_MIN=$IDLE_MIN" > "$CONF/idle-guard.env"
 install -m 0644 "$UNITS/$S" "$DEST/$S"
 install -m 0644 "$UNITS/$T" "$DEST/$T"
+# is VERB UNIT STATE...: the state `systemctl VERB UNIT` prints is one of STATE
+is() {
+  local got="" s
+  if got=$(systemctl "$1" "$2"); then :; fi
+  for s in "${@:3}"; do [ "$got" = "$s" ] && return 0; done
+  echo "$2 $1: '$got'" >&2
+  return 1
+}
 systemctl daemon-reload
 if [ "$ENABLE" = true ]; then
   systemctl enable --now "$T"
-  systemctl is-enabled --quiet "$T" && systemctl is-active --quiet "$T" || { echo "idle guard not enabled" >&2; exit 1; }
+  is is-enabled "$T" enabled && is is-active "$T" active || { echo "idle guard not enabled" >&2; exit 1; }
   echo "idle guard enabled ($IDLE_MIN min)"
 else
   systemctl disable --now "$T"
   systemctl stop "$S"
-  if systemctl is-enabled --quiet "$T" || systemctl is-active --quiet "$T" || systemctl is-active --quiet "$S"; then
-    echo "idle guard not disabled" >&2; exit 1
-  fi
+  is is-enabled "$T" disabled && is is-active "$T" inactive failed && is is-active "$S" inactive failed \
+    || { echo "idle guard not disabled" >&2; exit 1; }
   echo "idle guard disabled"
 fi
