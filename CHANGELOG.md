@@ -30,7 +30,17 @@ de los artefactos ya construidos de `0.8.0rc1`.
 ### Corregido
 - **Seguridad:** la guardia de inactividad del host AWS pasaba la API key en los argumentos de `curl`, visibles por
   inspección de procesos mientras corría. Ahora la entrega por la entrada estándar (`--header @-`); una clave con
-  caracteres de control, que podía agregar headers, no se envía.
+  caracteres de control, que podía agregar headers, no se envía; tampoco un archivo de clave con un byte NUL, que bash
+  descartaba al leerlo y convertía en otra clave.
+- **Seguridad:** `bench/parity.sh` pasaba la API key en los argumentos de `curl` y la exportaba a todos sus procesos.
+  Ahora `curl` la recibe por la entrada estándar y solo `benchmark.py ejecutar` recibe `LOCAL_LLM_API_KEY`. El
+  benchmark externo, sus hashes y sus criterios no cambian.
+- La guardia de inactividad del host AWS casi nunca apagaba un servidor sano sin trabajo: el instante de arranque que
+  calculaba (`date +%s` menos `/proc/uptime`) alternaba un segundo dentro del mismo arranque, y cada cambio se tomaba
+  por un reinicio que contaba como actividad. Ahora el arranque se identifica con el `boot_id` del kernel y su
+  instante es `btime` de `/proc/stat`; si no puede leerlos, la guardia no hace nada. Los límites no cambian.
+- `configure-idle-guard.sh` exige el estado que systemd imprime: un error de consulta ya no se toma por una guardia
+  desactivada.
 - La limpieza de `a09-aws-validation` espera el borrado que CloudFormation ya inició, en lugar de informar
   `CLEANUP FAILED`.
 - Las fechas del watchdog de `a09-aws-validation` llevan milisegundos (`yyyy-MM-ddTHH:mm:ss.SSSZ`), como exige
