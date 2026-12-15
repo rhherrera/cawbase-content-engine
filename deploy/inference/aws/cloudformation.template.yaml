@@ -114,6 +114,18 @@ Parameters:
     MinValue: 90
     MaxValue: 1440
     Description: Instance-side backstop; must exceed the controller's 60-minute idle rule plus the readiness limit.
+  EnableIdleGuard:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      true (default, the behaviour of earlier stacks): the instance powers itself off after GuardIdleMinutes without
+      inference activity (stopped; Spot: terminated). false: that local guard is disabled for real (timer disabled
+      and stopped, also after a reboot) and the instance stays on, and billed, without traffic until something else
+      stops it: only for an operator or external orchestrator that manages the instance lifecycle, its shutdown and
+      its cost. GuardIdleMinutes stays valid and has no effect then. The AWS-side watchdog (WatchdogStart) and the
+      controller's own idle rule do not depend on this parameter. Applied by the first-boot bootstrap: changing it
+      on an existing stack does not reconfigure the host (re-run server/configure-idle-guard.sh on it).
 
 Conditions:
   HasClientSg: !Not [!Equals [!Ref ClientSecurityGroupId, ""]]
@@ -262,7 +274,7 @@ Resources:
             echo '${Bundle}' | base64 -d | tar -xz -C /opt/cce-inference/src
             /opt/cce-inference/src/aws/bootstrap.sh --volume-id ${WeightsVolume} --region ${AWS::Region} \
               --api-key-param ${ApiKeyParameterName} --model __MODEL_ID__ --profile ${ServerProfile} \
-              --guard-idle-min ${GuardIdleMinutes}
+              --guard-idle-min ${GuardIdleMinutes} --enable-idle-guard ${EnableIdleGuard}
           - Bundle: __BUNDLE_B64__
 
   Watchdog:

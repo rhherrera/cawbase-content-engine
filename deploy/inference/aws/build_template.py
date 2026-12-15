@@ -50,6 +50,7 @@ WORST_CASE = {
     "ApiKeyParameterName": "/" + "x" * 255,
     "ServerProfile": "x" * 40,
     "GuardIdleMinutes": "1440",
+    "EnableIdleGuard": "false",  # AllowedValues true/false: the longer one
 }
 
 

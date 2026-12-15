@@ -6,7 +6,8 @@
 # shutdown behaviour set to "stop", poweroff stops (not terminates) the instance; the controller then sees it
 # stopped and reconciles.
 #
-# Run by cce-inference-idle-guard.timer every 5 minutes. State: /var/lib/cce-inference/idle-guard.state
+# Run by cce-inference-idle-guard.timer every 5 minutes (when EnableIdleGuard is true, the default; see
+# configure-idle-guard.sh). State: /var/lib/cce-inference/idle-guard.state
 #
 # The API key (first line of CCE_API_KEY_FILE, without a trailing CR) reaches curl on its standard input
 # (--header @-), written by the printf builtin: it is never a process argument, an exported variable, a file or a
