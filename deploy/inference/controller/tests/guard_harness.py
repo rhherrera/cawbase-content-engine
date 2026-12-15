@@ -40,13 +40,18 @@ def synthetic_key() -> str:
     return "cce-synthetic-test-key-" + secrets.token_hex(24)
 
 
-def make_shims(bindir: Path, logdir: Path) -> None:
+def make_shims(bindir: Path, logdir: Path, names: list[str] = SHIMMED, custom: dict[str, str] | None = None) -> None:
+    """custom: shell code run by the shim of that name after logging, in place of `exec <real> "$@"`."""
     bindir.mkdir(parents=True, exist_ok=True)
-    logdir.mkdir(parents=True, exist_ok=True)
+    (logdir / "procs").mkdir(parents=True, exist_ok=True)
     env_bin = shutil.which("env") or "/usr/bin/env"
-    for name in SHIMMED:
+    for name in names:
         real = shutil.which(name)
-        if name == "systemctl":
+        if custom and name in custom:
+            if real is None:
+                continue
+            run = custom[name].replace("{real}", real)
+        elif name == "systemctl":
             run = f'printf "%s\\n" "$*" >> "{logdir}/systemctl"; exit 0'
         elif real is None:
             continue
@@ -64,9 +69,20 @@ def make_shims(bindir: Path, logdir: Path) -> None:
             "#!/bin/bash\n"
             f'printf \'%s\\0\' {name} "$@" >> "{logdir}/argv"; printf \'\\n\' >> "{logdir}/argv"\n'
             f'{env_bin} -0 >> "{logdir}/env"; printf \'\\n\' >> "{logdir}/env"\n'
+            # one pair of files per process too: concurrent processes interleave the shared logs above
+            f'p="{logdir}/procs/$$-$RANDOM$RANDOM"; printf \'%s\\0\' {name} "$@" > "$p.argv"; {env_bin} -0 > "$p.env"\n'
             f"{run}\n"
         )
         shim.chmod(0o755)
+
+
+def processes(logdir: Path) -> list[tuple[list[str], bytes]]:
+    """(argv, environment) of every shimmed process, each pair recorded by that process alone (no order)."""
+    out = []
+    for argv_file in sorted((logdir / "procs").glob("*.argv")):
+        argv = [a.decode(errors="replace") for a in argv_file.read_bytes().split(b"\0")[:-1]]
+        out.append((argv, argv_file.with_suffix(".env").read_bytes()))
+    return out
 
 
 def argv_calls(logdir: Path) -> list[list[str]]:
