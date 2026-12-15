@@ -187,7 +187,7 @@ def test_cloudformation_template_is_generated_from_the_sources():
     assert "up to date" in r.stdout
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="needs /proc/uptime (Linux host)")
+@pytest.mark.skipif(sys.platform != "linux", reason="needs Linux /proc (btime, boot_id)")
 def test_idle_guard_dry_run(tmp_path: Path):
     from fake_llama_server import FakeLlama
 

@@ -2,8 +2,10 @@
 
 - Every external command the guard may run (curl, date, cut, grep, ..., systemctl) is reached through a shim directory
   first in PATH: each shim appends its argv and its environment to log files and then runs the real command, so the
-  logs hold what any process created by the guard received. `date +%s` and `cut ... /proc/uptime` can be pinned
-  (CCE_TEST_NOW, CCE_TEST_UPTIME) so that idle time is deterministic and the guard also runs where /proc is absent.
+  logs hold what any process created by the guard received. `date +%s` can be pinned (CCE_TEST_NOW) so that idle time
+  is deterministic; so can `cut ... /proc/uptime` (CCE_TEST_UPTIME), which only the guard before Q-A09-12 read.
+  The boot sources of the guard (btime of /proc/stat, the kernel boot_id) are files written by run_guard and passed
+  through CCE_GUARD_PROC_STAT / CCE_GUARD_BOOT_ID, so the guard also runs where /proc is absent (macOS).
   The systemctl shim never runs the real one: it records the call and exits 0 (no real poweroff).
 - RecordingServer is a minimal HTTP server that requires `Authorization: Bearer <key>` on /metrics and records the
   header names and the Authorization value of every request (compared in memory, never printed).
@@ -27,6 +29,8 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+BOOT_ID = "6f1c2d3e-4a5b-4c6d-8e7f-0a1b2c3d4e5f"  # a well-formed synthetic boot_id
 
 SHIMMED = ["curl", "date", "cut", "head", "grep", "sort", "tr", "awk", "mkdir", "dirname", "cat", "sed", "systemctl"]
 
@@ -236,12 +240,24 @@ def run_guard(
     prepend_path: Path | None = None,
     sample: bool = False,
     secret: str = "",
+    btime: int | None = None,
+    boot_id: str = BOOT_ID,
 ) -> GuardRun:
+    """btime defaults to CCE_TEST_NOW - CCE_TEST_UPTIME (the boot those two describe); both boot sources are written to
+    files under tmp/proc for this run (extra_env can point the guard elsewhere)."""
     bindir, logdir, tmpdir = tmp / "shims", tmp / "logs", tmp / "tmpdir"
     if not bindir.exists():
         make_shims(bindir, logdir)
     tmpdir.mkdir(exist_ok=True)
     state = tmp / "state" / "idle-guard.state"
+    now = int((extra_env or {}).get("CCE_TEST_NOW") or 1000000)
+    uptime = int((extra_env or {}).get("CCE_TEST_UPTIME") or 10000)
+    proc = tmp / "proc"
+    proc.mkdir(exist_ok=True)
+    (proc / "stat").write_text(
+        f"cpu  1 2 3 4 5 6 7 0 0 0\nintr 1 0\nctxt 99\nbtime {now - uptime if btime is None else btime}\nprocesses 7\n"
+    )
+    (proc / "boot_id").write_text(boot_id + "\n")
     full: dict[str, str | None] = {
         "PATH": (f"{prepend_path}:" if prepend_path else "") + f"{bindir}:{os.environ['PATH']}",
         "HOME": str(tmp),
@@ -254,15 +270,17 @@ def run_guard(
         "CCE_GUARD_IDLE_MIN": "120",
         "CCE_TEST_NOW": "1000000",
         "CCE_TEST_UPTIME": "10000",
+        "CCE_GUARD_PROC_STAT": str(proc / "stat"),
+        "CCE_GUARD_BOOT_ID": str(proc / "boot_id"),
         **(extra_env or {}),
     }
     env = {k: v for k, v in full.items() if v is not None}  # None in extra_env removes a variable
     cmd = ["bash", *bash_args, str(script)]
     if sample and secret and ProcSampler.available():
         with ProcSampler(secret) as sampler:
-            proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60, check=False)
+            done = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60, check=False)
         hits = sampler.hits
     else:
-        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60, check=False)
+        done = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60, check=False)
         hits = set()
-    return GuardRun(proc, logdir, state, hits)
+    return GuardRun(done, logdir, state, hits)

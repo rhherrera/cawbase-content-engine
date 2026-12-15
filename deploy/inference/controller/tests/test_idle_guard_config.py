@@ -432,6 +432,7 @@ def test_the_bundle_is_exactly_the_transformed_sources():
         assert files[rel] == expected, rel
     guard = files["server/idle-guard.sh"].decode()
     assert "-H @-" in guard and "Bearer $(head" not in guard
+    assert "read -r -d ''" in guard and "/proc/sys/kernel/random/boot_id" in guard and "/proc/uptime" not in guard
     assert "server/configure-idle-guard.sh" in files
     assert "--enable-idle-guard) GUARD=$2" in files["aws/bootstrap.sh"].decode()
 
