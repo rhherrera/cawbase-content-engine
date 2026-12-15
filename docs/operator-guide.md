@@ -102,7 +102,8 @@ Plantilla `deploy/inference/aws/cloudformation.yaml` (comprobá que esté al dí
 `python3 deploy/inference/aws/build_template.py --check`). Parámetros que da el operador: `VpcId`, `SubnetId`,
 `AvailabilityZone`, `ClientSecurityGroupId` o `ClientCidr` (quién llega al endpoint), `ImageId` (DLAMI *Base OSS Nvidia
 Driver GPU, Ubuntu 24.04*, fijada por id), `InstanceType` (`g6e.xlarge` | `g6e.2xlarge`), `ApiKeyParameterName` (un
-SecureString de SSM que creás antes) y, opcionalmente, volúmenes, perfil del servidor y la guardia de inactividad.
+SecureString de SSM que creás antes) y, opcionalmente, volúmenes, perfil del servidor y la guardia de inactividad
+(`GuardIdleMinutes`, 120 por defecto; `EnableIdleGuard`, `true` por defecto, ver §5.3).
 El primer arranque descarga el GGUF fijado y lo verifica por SHA-256 antes de servir.
 
 ### 5.2 Endpoint privado, readiness y permisos
@@ -124,7 +125,19 @@ Con el controlador (`deploy/inference/bin/cce-inference`, configuración desde `
 | `stop --wait 1900` | pausa el autoarranque y **drena**: no despacha más, espera el trabajo activo y detiene |
 | `serve` | bucle del controlador (autoarranque por demanda, autoapagado tras 60 min sin actividad) |
 
-Respaldo si el controlador muere: guardia de la instancia (120 min sin actividad ⇒ detener).
+Respaldo si el controlador muere: guardia de la instancia (120 min sin actividad ⇒ detener; Spot: terminar), activa
+por defecto. Un stack que no declara `EnableIdleGuard` la conserva.
+
+**Desactivar la guardia local (`EnableIdleGuard=false`; D-A09-16, posterior a los artefactos ya construidos de esta
+candidata).** Solo si un operador o un orquestador externo administra el ciclo de vida de la instancia y la necesita
+encendida durante períodos largos sin tráfico. Con `false` el timer queda deshabilitado y detenido, también tras un
+reinicio, y nada en el host la apaga por inactividad: **sigue facturando** (≈ 1,86 USD/h en `g6e.xlarge` On-Demand,
+más EBS) hasta que algo la detenga. Quien la desactiva debe tener su propio apagado, recuperación ante fallos y
+control de recursos y costos. No cambia la regla de 60 min del controlador ni el watchdog absoluto
+(`WatchdogStart`/`WatchdogEnd`), que siguen funcionando si los usás. El valor se aplica en el primer arranque: en un
+stack existente, cambiarlo no reconfigura el host; ejecutá en él (SSM Session Manager)
+`sudo /opt/cce-inference/src/server/configure-idle-guard.sh --enable false --idle-min 120` (o `--enable true`) o
+reemplazá la instancia. Detalle: [despliegue §4.3](inference-deployment.md#43-guardia-local-de-inactividad-enableidleguard).
 
 ### 5.4 Recuperación y costos residuales
 

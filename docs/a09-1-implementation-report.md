@@ -1,6 +1,8 @@
 # Informe de implementación de A09-1
 
 > **Estado: A09-1 implementada y VALIDADA EN GPU REAL el 2026-12-08, con Qwen3.6-27B Q8_0 en una `g6e.2xlarge` (NVIDIA L40S, Spot, `us-west-2b`) y el alcance de D-A09-13 ([§2.19](#219-validación-en-gpu-real-2026-12-08), [§2.20](#220-paridad-de-q8_0-y-sesión-de-cierre-2026-12-08)); cerrada por el usuario (2026-12-08, D-A09-15).** `g6e.xlarge` arrancó y cargó el modelo en GPU (§2.18), pero no completó la validación. On-premise (Q4_K_M) no se probó en hardware real. Las secciones 2.1 a 2.18 conservan la evidencia y el estado de cada entrega: cuando dicen que la GPU está pendiente, describen ese momento. Contrato: [inference-deployment.md](inference-deployment.md); matriz: [especificación](features/A09-1-despliegue-de-inferencia-y-operacion.md); decisiones: [A09-decisions](decisions/A09-decisions.md).
+>
+> **Modificación posterior al cierre (2026-12-15, D-A09-16):** credencial de la guardia fuera de los argumentos de curl y parámetro `EnableIdleGuard`, en la rama `fix/inference-idle-guard-security-and-configuration`; probada con simulaciones en macOS y Linux local, sin AWS; no mergeada ni aceptada ([§2.21](#221-modificación-posterior-al-cierre-credencial-de-la-guardia-y-enableidleguard-2026-12-15)).
 
 ## 1. Qué se entregó
 
@@ -393,6 +395,39 @@ Son artefactos y equipos distintos: cada resultado vale solo para el suyo, y un 
 
 **Limpieza.** La sesión terminó con salida 0. Lecturas independientes de AWS en las dos regiones lo confirmaron: instancia `terminated`, ningún volumen, solicitud Spot cancelada, los dos stacks de la sesión en `DELETE_COMPLETE`, sin schedules, clave de API de la corrida borrada de SSM y stacks base en `g6e.xlarge`. Quedan los registros de cada corrida en SSM, que impiden repetir un id. También quedan, de las corridas del 2026-11-25 y del 2026-12-02, seis claves de API sin servidor; no se tocaron.
 
+### 2.21 Modificación posterior al cierre: credencial de la guardia y `EnableIdleGuard` (2026-12-15)
+
+**Encargo.** Modificación puntual aprobada por el usuario después del cierre de A09 (D-A09-16), rama `fix/inference-idle-guard-security-and-configuration` desde `main` en `d386010`. No reabre A09: modelo, cuantización, runtime, perfiles, umbrales, resultados, controlador, buscador y validación no cambian; tampoco el paquete del motor (`src/`, versión `0.8.0rc1`, esquema, dependencias). Evidencia anterior (§2.1 a §2.20) sin cambios.
+
+**1. Credencial en los argumentos de curl (E-A09-67).** `idle-guard.sh` construía el header con `curl -H "Authorization: Bearer $(head -n1 "$KEY_FILE")"`: la clave quedaba en el argv de curl, legible en `/proc/<pid>/cmdline` y con `ps` mientras corría, y en el paquete embebido en `cloudformation.yaml`. Se acreditó antes de corregir, con una clave sintética aleatoria que no se imprime: sobre el script de `d386010` (repositorio y copia embebida), 20 de las nuevas pruebas fallaron (macOS, curl 8.7.1): la clave estaba en el argv registrado de curl, en la traza de `bash -x`, y un CR dentro de la clave agregó un header `X-Injected`. La prueba `test_harness_detects_the_previous_implementation_exposing_the_key` conserva la línea anterior y comprueba que el arnés la detecta (argv registrado y, en Linux, `/proc`). Corrección: `read` y `printf` (builtins) y `curl -fsS -m 5 -H @-`; una clave vacía o con caracteres de control no se envía (métricas sin leer, aviso sin el valor); `xtrace` y `allexport` apagados dentro de la sustitución. Se conservan el límite de 5 s, el no seguimiento de redirecciones, el `|| true` de la lectura y todo el cálculo de inactividad, el estado y el apagado.
+
+**2. `EnableIdleGuard` (D-A09-16, E-A09-68).** Parámetro `String`, `["true", "false"]`, predeterminado `"true"`; `GuardIdleMinutes` sigue en 120, 90 y 1440. La plantilla pasa `--enable-idle-guard ${EnableIdleGuard}` a `bootstrap.sh` (predeterminado `true`; otro valor, rechazado con los argumentos, antes de cambiar nada), que habilita y reinicia el servidor y después llama a `server/configure-idle-guard.sh`. Con `false`: unidades instaladas, timer deshabilitado y detenido, servicio *oneshot* detenido; nada lo vuelve a arrancar en un reinicio. Ningún otro recurso de la plantilla depende del parámetro (watchdog, Spot, comportamiento de apagado, volúmenes, IAM).
+
+**Tamaño del *user data*** (`build_template.py --report`):
+
+| | `d386010` | tras la corrección de la credencial | final |
+|---|---|---|---|
+| `bundle_b64_bytes` | 14 864 | 15 020 | 15 500 |
+| `user_data_worst_case_bytes` (límite 16 384) | 15 465 (margen 919) | 15 621 (763) | **16 127 (257)** |
+| `template_bytes` | 27 496 | 27 652 | 29 082 |
+
+Para caber, la documentación nueva va en las cabeceras de los scripts (el generador no las embebe) y los mensajes embebidos son cortos. No se quitó ninguna verificación ni se tocó el límite. Dos generaciones seguidas dan el mismo archivo (SHA-256 `6660719f…4ede28`); `--check` al día. Una prueba compara cada archivo del paquete embebido con su fuente transformada por el generador, y las pruebas de la guardia y de la configuración ejecutan también la copia embebida.
+
+**Evidencia** (S: simulada; ninguna prueba usa AWS, GPU, root ni un apagado real):
+
+| Ambiente | Comando | Resultado |
+|---|---|---|
+| macOS (Apple M1, bash 3.2.57, curl 8.7.1, uv) | pruebas nuevas de la guardia sobre el script de `d386010`, antes de corregir | 20 fallidas, 29 aprobadas: exposición acreditada (argv, traza, header inyectado) |
+| macOS | `cd deploy/inference/controller && uv run pytest -q -rs` (árbol final) | **480 aprobadas**, 3 omitidas (necesitan Linux: `/proc/uptime` y dos con `systemctl --root`), 0 fallos |
+| macOS, línea base | la misma suite sobre una copia de `d386010` (`git archive`, sin repositorio) | 340 aprobadas, 1 omitida, 1 fallo ajeno: `checkout.commit` vacío porque la copia no es un repositorio git |
+| Linux local (Docker `ubuntu:24.04`, aarch64; bash 5.2.21, curl 8.5.0, systemd 255, Python 3.12.3) | `tests/test_idle_guard.py`, `tests/test_idle_guard_config.py` y `test_idle_guard_dry_run`, con muestreo de `/proc` y `systemctl --root` reales | **142 aprobadas**, sin omisiones |
+| Linux local (Docker `python:3.13-bookworm`, aarch64; bash 5.2.15, curl 7.88.1, Python 3.13.18) | suite completa del controlador (copia del árbol en un repositorio git temporal) | **481 aprobadas**, 2 omitidas (sin `systemctl` en la imagen; cubiertas en Ubuntu) |
+| macOS | ruff, formato, mypy del controlador y de la raíz; ShellCheck `-S warning` de `deploy/inference`; `build_template.py --check`; `check` de la validación y del buscador sin credenciales; `tests/test_a09_aws_validation_local.py`; enlaces | sin hallazgos; `bad 0` |
+
+**Hallazgo preexistente, no corregido (Q-A09-12).** El `BOOT` de la guardia oscila ±1 s: en Ubuntu 24.04 (Docker), 604 de 2000 muestras de la fórmula dieron el otro valor y 92 de 300 ejecuciones reales de la guardia, con contadores quietos, cambiaron `last_boot`; cada cambio con métricas legibles cuenta como actividad. Probablemente impide que la guardia apague un servidor sano e inactivo. Queda abierto para decisión del usuario.
+
+**No verificado / pendiente.** Nada se ejecutó en AWS: ni `validate-template`, ni un stack, ni un arranque con `EnableIdleGuard=false` o `true`, ni la persistencia real tras un reinicio de EC2, ni un cambio del parámetro en un stack existente (actualizar el *user data* detiene y arranca la instancia y no reconfigura el host; documentado, no probado). El YAML se analizó solo localmente, lo que no prueba que CloudFormation acepte la plantilla. Los contenedores fueron `aarch64`; el host real es `x86_64`. GitHub Actions no ejecuta las pruebas del controlador. Los artefactos ya construidos de la candidata `0.8.0rc1` (paquete de despliegue incluido) no contienen este cambio; no se reconstruyeron.
+
 ## 3. Trazabilidad AC-A09-1
 
 | AC | Prueba / evidencia | Nivel | Resultado |
@@ -413,7 +448,7 @@ Son artefactos y equipos distintos: cada resultado vale solo para el suyo, y un 
 | 14 | `test_input_over_the_admitted_context_is_rejected_explicitly`, `test_work_beyond_capacity_waits_durably_in_the_queue`, `test_two_slots_admit_two_in_flight` | S | cumplido; límites reales en G (§2.19) |
 | 15 | `validate-template` (también la plantilla regenerada para `g6e.xlarge` + Q8_0, 2026-11-20: válida, `CAPABILITY_IAM`, `InstanceType` = `g6e.xlarge`, `WeightsVolumeGiB` = 40); `test_cloudformation_template_is_generated_from_the_sources`; `test_template_selects_g6e_and_q8_0_with_a_volume_that_fits_it` | A, S | cumplido; stacks reales creados y borrados en G (§2.17 a §2.19) |
 | 16 | `onprem/install.sh` revisado con shellcheck; mismo runtime/unidad; Q4_K_M por defecto: `test_existing_on_premise_q4_k_m_installation_keeps_working`, `test_on_premise_installer_defaults_to_q4_k_m_without_aws`, ciclo CLI `onprem-legacy-q4km` | D, S | cumplido en S; **pendiente** en hardware |
-| 17 | `test_idle_guard_dry_run` | S (Linux) | cumplido en Linux; omitida en macOS |
+| 17 | `test_idle_guard_dry_run` | S (Linux) | cumplido en Linux; omitida en macOS. Desde §2.21, además `test_idle_guard.py` (script real, credencial) y `test_idle_guard_config.py` (`EnableIdleGuard`), en macOS y Linux |
 | 18 | herramientas probadas contra el servidor falso; memoria en el host: `test_measure.py`; alias servido: `test_measurements_require_the_served_alias` | S | medido en G en `g6e.2xlarge` (§2.19), salvo el arranque desde `stopped`: fuera del alcance del cierre (D-A09-13), no aprobado |
 | 19 | §2.19 (canario y trabajo estructurado), §2.20 (paridad) | G | cumplido: el camino funciona; la calidad se informa aparte |
 | 20 | contrato §4.1–§4.2; API de precios | D, A | cumplido |
@@ -525,7 +560,7 @@ No se ejecutaron `pytest -m dist` ni las validaciones Linux en Docker del motor 
 - `bootstrap.sh` y la plantilla se ejecutaron completos en AWS (§2.19). `onprem/install.sh` solo se validó estáticamente y en contenedores; no se ejecutó completo en un host real.
 - El estado del controlador y el ejecutor de prueba comparten un SQLite local; B01 debe ofrecer la misma serialización entre la decisión de apagado y el despacho.
 - La paridad depende del ZIP externo y sus datos de evaluación (fuera de Git).
-- El paquete del host en el *user data* ocupa 15 204 bytes en base64 (límite de EC2: 16 384 bytes con el envoltorio); queda poco margen para agregar archivos al paquete.
+- El paquete del host en el *user data* ocupa 15 500 bytes en base64 (desde §2.21; antes, 15 204 y luego 14 864): el peor caso del *user data* es 16 127 de 16 384 bytes con el envoltorio. Quedan 257 bytes para agregar algo al paquete.
 - El perfil original se restituye en `server.env` sin reiniciar el servidor (`--no-restart`): rige desde el próximo arranque; hasta la parada, el proceso en marcha conserva el último perfil medido. Si la limpieza no logra detener la instancia (salida 4), puede quedar encendida con ese perfil en memoria.
 - `gpu-validation.py` detiene el controlador durante la campaña de perfiles para que no apague por inactividad bajo las mediciones (que no pasan por la cola); en ese tramo la parada la garantiza el propio script. El autoapagado real a los 60 min no se mide en la L4: se prueba con reloj controlado (AC-A09-1-10).
 - Si la máquina del operador se apaga o pierde la red durante la corrida, la limpieza del proceso no puede ejecutarse; quedan como respaldo el schedule de parada creado con la instancia, la guardia de inactividad de la instancia (120 min) y `a09-aws-validation cleanup` al volver.
