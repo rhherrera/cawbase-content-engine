@@ -434,3 +434,35 @@ def test_the_bundle_is_exactly_the_transformed_sources():
     assert "-H @-" in guard and "Bearer $(head" not in guard
     assert "server/configure-idle-guard.sh" in files
     assert "--enable-idle-guard) GUARD=$2" in files["aws/bootstrap.sh"].decode()
+
+
+def test_bundled_scripts_lose_only_comment_lines():
+    """The bundle drops whole-line comments to save user data: every other line is kept, in order; a dropped line is
+    never inside a here-document or a quoted string, and every bundled script still parses (bash -n)."""
+    files = bundle_files()
+    for rel, data in files.items():
+        if not rel.endswith(".sh"):
+            continue
+        source = (DEPLOY / rel).read_text().split("\n")
+        bundled = data.decode().split("\n")
+        assert bundled[0] == source[0] and bundled[1].startswith(f"# deploy/inference/{rel} in the repository")
+        kept = iter(bundled[2:])
+        heredoc_end: str | None = None
+        quotes = 0
+        for i, line in enumerate(source[1:], 1):
+            comment = line.lstrip().startswith("#") and not line.lstrip().startswith("# shellcheck")
+            if heredoc_end is None and comment:
+                assert quotes % 2 == 0, f"{rel}:{i + 1}: dropped inside a quoted string"
+                continue
+            if i <= 2 and line.startswith("#"):
+                continue  # rest of the documentation header
+            assert next(kept) == line, f"{rel}:{i + 1}: code line changed"
+            if heredoc_end is not None:
+                heredoc_end = None if line.strip() == heredoc_end else heredoc_end
+                continue
+            quotes += line.split(" #", 1)[0].count("'") if "<<" not in line else 0
+            m = re.search(r"<<-?\s*['\"]?(\w+)['\"]?\s*$", line)
+            heredoc_end = m.group(1) if m else None
+        assert list(kept) == [], rel
+        check = subprocess.run(["bash", "-n"], input=data, capture_output=True, check=False)
+        assert check.returncode == 0, rel
