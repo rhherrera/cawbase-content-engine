@@ -8,7 +8,9 @@
 Bundled: manifest.json reduced to the AWS target model (generated from the full manifest: same id, file, URL, size
 and SHA-256), server/ (scripts, units, profiles), aws/bootstrap.sh, bench/host-facts.sh, bench/boot-timings.sh,
 bench/gpu-evidence.sh and bench/mem-sample.sh. In the bundled shell scripts the documentation header (the comment
-block right after the shebang) is replaced by a pointer to the file in the repository; the code is unchanged. The
+block right after the shebang) is replaced by a pointer to the file in the repository, and the other whole-line
+comments are dropped too, except `# shellcheck` directives and lines inside a here-document; the code is unchanged
+(the tests compare every code line with the source). The
 AWS target comes from manifest.json (`targets.aws` and `aws`): instance type and its allowed capacity alternatives
 (`aws.instance_types`), model id, file and the minimum weights volume, computed from the exact artifact size. EC2
 limits raw user data to 16 KiB: the build renders the user data script with the bundle and the longest values the
@@ -50,6 +52,7 @@ WORST_CASE = {
     "ApiKeyParameterName": "/" + "x" * 255,
     "ServerProfile": "x" * 40,
     "GuardIdleMinutes": "1440",
+    "EnableIdleGuard": "false",  # AllowedValues true/false: the longer one
 }
 
 
@@ -103,16 +106,32 @@ def host_manifest() -> bytes:
     return (json.dumps(host, indent=1) + "\n").encode()
 
 
+HEREDOC = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?\s*$")
+
+
 def host_script(rel: str, data: bytes) -> bytes:
-    """A bundled shell script without its documentation header (comment lines right after the shebang)."""
+    """A bundled shell script without comment lines: its documentation header (the comment lines right after the
+    shebang) becomes a pointer to the repository; other whole-line comments are dropped, except `# shellcheck`
+    directives and here-document bodies, which are kept verbatim."""
     lines = data.decode().split("\n")
     if not lines[0].startswith("#!"):
         return data
     i = 1
     while i < len(lines) and lines[i].startswith("#") and not lines[i].startswith("# shellcheck"):
         i += 1
-    pointer = f"# deploy/inference/{rel} in the repository documents this script (header not bundled)"
-    return "\n".join([lines[0], pointer, *lines[i:]]).encode()
+    body, end = [], None
+    for line in lines[i:]:
+        if end is not None:  # inside a here-document: data, not comments
+            body.append(line)
+            end = None if line.strip() == end else end
+            continue
+        if line.lstrip().startswith("#") and not line.lstrip().startswith("# shellcheck"):
+            continue
+        body.append(line)
+        m = HEREDOC.search(line)
+        end = m.group(1) if m else None
+    pointer = f"# deploy/inference/{rel} in the repository documents this script (comments not bundled)"
+    return "\n".join([lines[0], pointer, *body]).encode()
 
 
 def bundle() -> str:

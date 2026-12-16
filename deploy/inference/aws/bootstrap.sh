@@ -2,20 +2,25 @@
 # First-boot provisioning of the GPU host (run once by cloud-init user data, as root). Idempotent: safe to re-run.
 #
 #   bootstrap.sh --volume-id vol-... --region us-east-1 --api-key-param /cce/inference/api-key \
-#                --model qwen3.6-27b-q8_0 [--profile reference-8k-1slot]
+#                --model qwen3.6-27b-q8_0 [--profile reference-8k-1slot] [--guard-idle-min 120] \
+#                [--enable-idle-guard true|false]
 #
 # 1. format (first time only) and mount the persistent weights EBS volume at /srv/cce-inference;
 # 2. install the pinned llama.cpp runtime (SHA-256 verified) and check that it sees a CUDA device as the service will
 #    (same user and restrictions): without one the bootstrap fails here, before downloading the weights;
 # 3. install the selected GGUF (--model, an id of manifest.json; the template passes the manifest's AWS target) on
 #    the weights volume (size and SHA-256 verified, atomic; skipped when already verified);
-# 4. install server.env (model id, file and alias from the manifest), the systemd unit (artifact check before every
-#    start, then the server) and the idle guard timer.
+# 4. install server.env (model id, file and alias from the manifest) and the systemd unit (artifact check before every
+#    start, then the server), and start the server;
+# 5. configure the idle guard apart from the server (server/configure-idle-guard.sh): --enable-idle-guard true (the
+#    default, also when the argument is absent, as in earlier invocations) enables and starts its timer; false leaves
+#    it disabled and stopped (EnableIdleGuard of the template). Any other value is rejected before any change. Its
+#    output is captured by an assignment, so that a failure of the configuration stops the bootstrap.
 # Every phase writes a timestamp to /var/lib/cce-inference/bootstrap.log (evidence for boot timing).
 set -euo pipefail
 
 SRC=/opt/cce-inference/src
-VOLUME_ID=""; REGION=""; KEY_PARAM=""; MODEL=""; PROFILE=reference-8k-1slot; GUARD_MIN=120
+VOLUME_ID=""; REGION=""; KEY_PARAM=""; MODEL=""; PROFILE=reference-8k-1slot; GUARD_MIN=120; GUARD=true
 while [ $# -gt 0 ]; do
   case "$1" in
     --volume-id) VOLUME_ID=$2; shift 2 ;;
@@ -24,9 +29,12 @@ while [ $# -gt 0 ]; do
     --model) MODEL=$2; shift 2 ;;
     --profile) PROFILE=$2; shift 2 ;;
     --guard-idle-min) GUARD_MIN=$2; shift 2 ;;
+    --enable-idle-guard) GUARD=$2; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+case "$GUARD" in true|false) ;; *) echo "bad --enable-idle-guard" >&2; exit 2 ;; esac
+case "$GUARD_MIN" in ''|*[!0-9]*) echo "bad --guard-idle-min" >&2; exit 2 ;; esac
 [ -n "$VOLUME_ID" ] && [ -n "$REGION" ] && [ -n "$KEY_PARAM" ] && [ -n "$MODEL" ] || { echo "missing arguments" >&2; exit 2; }
 [ -f "$SRC/server/profiles/$PROFILE.env" ] || { echo "unknown profile $PROFILE" >&2; exit 2; }
 
@@ -78,7 +86,7 @@ if ! "$SRC/server/install-model.sh" --model "$MODEL" --dir /srv/cce-inference/mo
 fi
 mark "model installed and verified"
 
-# 4. configuration and units
+# 4. inference server
 cat > /etc/cce-inference/server.env <<EOF
 CCE_RUNTIME_DIR=/opt/cce-inference/runtime
 CCE_MODEL_ID=$MODEL
@@ -91,15 +99,14 @@ CCE_API_KEY_FILE=/etc/cce-inference/api-key
 CCE_API_KEY_SSM_PARAM=$KEY_PARAM
 CCE_AWS_REGION=$REGION
 EOF
-echo "CCE_GUARD_IDLE_MIN=$GUARD_MIN" > /etc/cce-inference/idle-guard.env
 chown cce-inference:cce-inference /etc/cce-inference/server.env
 "$SRC/server/run-server.sh" --check  # the unit runs the same check before every start
 install -m 0644 "$SRC/server/cce-inference.service" /etc/systemd/system/cce-inference.service
-install -m 0644 "$SRC/server/cce-inference-idle-guard.service" /etc/systemd/system/cce-inference-idle-guard.service
-install -m 0644 "$SRC/server/cce-inference-idle-guard.timer" /etc/systemd/system/cce-inference-idle-guard.timer
 systemctl daemon-reload
-systemctl enable cce-inference.service cce-inference-idle-guard.timer
+systemctl enable cce-inference.service
 systemctl restart cce-inference.service
-systemctl start cce-inference-idle-guard.timer
+# 5. idle guard
+guard=$("$SRC/server/configure-idle-guard.sh" --enable "$GUARD" --idle-min "$GUARD_MIN")
+mark "$guard"
 "$SRC/bench/host-facts.sh" > /var/lib/cce-inference/host-facts.json 2>/dev/null || true
 mark "units installed; server started"

@@ -12,7 +12,17 @@
 # The summary reports THIS artifact's result apart from the historical 43/50, which belongs to Q4_K_M
 # (Qwen3.6-27B-Q4_K_M.gguf): another artifact, never pooled with it. The server must run reference-8k-1slot.
 # Output (raw outputs, metrics) goes to --out, never to Git.
+#
+# The API key (first line of --key-file, without a trailing CR) stays in an unexported shell variable: curl gets the
+# header on its standard input (--header @-, written by the printf builtin), never in its arguments, and only
+# `benchmark.py ejecutar`, the one process of the package that reads LOCAL_LLM_API_KEY (to send the header itself;
+# the proxy forwards it), gets that variable in its environment. A key file with an empty first line, a control
+# character or a NUL byte is rejected before any request. None of this depends on a clean starting shell: xtrace and
+# allexport are turned off first (also under bash -x / -a or SHELLOPTS), and KEY, whole and LOCAL_LLM_API_KEY are unset
+# so that no export attribute inherited from the caller survives (bash keeps it on reassignment, even on a local).
 set -euo pipefail
+set +xa
+unset KEY whole LOCAL_LLM_API_KEY
 
 PKG=""; BASE=""; KEY_FILE=""; OUT=""; REPS=3; PORT=18767; MODEL=""; ARTIFACT=""
 while [ $# -gt 0 ]; do
@@ -37,9 +47,16 @@ sha() { shasum -a 256 "$1" 2>/dev/null | cut -d' ' -f1 || sha256sum "$1" | cut -
   || { echo "evaluacion.jsonl does not match the reference hash" >&2; exit 1; }
 mkdir -p "$OUT"
 case "$OUT" in "$(git rev-parse --show-toplevel 2>/dev/null || echo /nonexistent)"*) echo "--out must be outside the repository" >&2; exit 2 ;; esac
-LOCAL_LLM_API_KEY=$(head -n1 "$KEY_FILE")
-export LOCAL_LLM_API_KEY
-curl -fsS -m 10 -H "Authorization: Bearer $LOCAL_LLM_API_KEY" "${BASE%/}/v1/models" > "$OUT/models.json" \
+usable_key() {  # read -d '' succeeds only if it meets a NUL, which plain read would drop from the key
+  local LC_ALL=C whole=""  # only its status matters
+  # shellcheck disable=SC2034
+  ! IFS= read -r -d '' whole < "$KEY_FILE" && [ -n "$KEY" ] && [[ $KEY != *[[:cntrl:]]* ]]
+}
+KEY=""
+{ IFS= read -r KEY || [ -n "$KEY" ]; } < "$KEY_FILE" || { echo "cannot read --key-file (missing, unreadable or empty)" >&2; exit 2; }
+KEY=${KEY%$'\r'}
+usable_key || { echo "--key-file: empty first line, a control character or a NUL byte" >&2; exit 2; }
+printf 'Authorization: Bearer %s\n' "$KEY" | curl -fsS -m 10 -H @- "${BASE%/}/v1/models" > "$OUT/models.json" \
   || { echo "cannot list the served models at $BASE" >&2; exit 1; }
 python3 -I -c 'import json, sys
 ids = [m.get("id") for m in json.load(open(sys.argv[1])).get("data", [])]
@@ -54,7 +71,7 @@ for _ in $(seq 1 50); do grep -q "proxy listo" "$OUT/proxy.log" && break; sleep 
 
 cd "$BENCH"  # benchmark.py reads prompt_sistema.txt and privado/ relative to itself
 for r in $(seq 1 "$REPS"); do
-  python3 -I "$BENCH/benchmark.py" ejecutar --inputs "$NIGHT/entradas/evaluacion.jsonl" \
+  LOCAL_LLM_API_KEY=$KEY python3 -I "$BENCH/benchmark.py" ejecutar --inputs "$NIGHT/entradas/evaluacion.jsonl" \
     --base-url "http://127.0.0.1:$PORT/v1" --model "$MODEL" --output "$OUT/evaluacion-r$r-i1.jsonl" \
     --max-tokens 3072 --timeout 180
   python3 -I "$BENCH/benchmark.py" evaluar --predictions "$OUT/evaluacion-r$r-i1.jsonl" --split evaluacion \

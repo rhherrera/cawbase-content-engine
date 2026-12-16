@@ -1,6 +1,8 @@
 # Informe de implementación de A09-1
 
 > **Estado: A09-1 implementada y VALIDADA EN GPU REAL el 2026-12-08, con Qwen3.6-27B Q8_0 en una `g6e.2xlarge` (NVIDIA L40S, Spot, `us-west-2b`) y el alcance de D-A09-13 ([§2.19](#219-validación-en-gpu-real-2026-12-08), [§2.20](#220-paridad-de-q8_0-y-sesión-de-cierre-2026-12-08)); cerrada por el usuario (2026-12-08, D-A09-15).** `g6e.xlarge` arrancó y cargó el modelo en GPU (§2.18), pero no completó la validación. On-premise (Q4_K_M) no se probó en hardware real. Las secciones 2.1 a 2.18 conservan la evidencia y el estado de cada entrega: cuando dicen que la GPU está pendiente, describen ese momento. Contrato: [inference-deployment.md](inference-deployment.md); matriz: [especificación](features/A09-1-despliegue-de-inferencia-y-operacion.md); decisiones: [A09-decisions](decisions/A09-decisions.md).
+>
+> **Modificación posterior al cierre (2026-12-15, D-A09-16):** credencial de la guardia fuera de los argumentos de curl y parámetro `EnableIdleGuard`, en la rama `fix/inference-idle-guard-security-and-configuration`; probada con simulaciones en macOS y Linux local, sin AWS; no mergeada ni aceptada ([§2.21](#221-modificación-posterior-al-cierre-credencial-de-la-guardia-y-enableidleguard-2026-12-15)). Segunda ronda en la misma rama, tras la revisión independiente del usuario: Q-A09-12 corregida, claves con NUL rechazadas, estado de systemd verificado por su valor y clave de `parity.sh` fuera de argv ([§2.22](#222-segunda-ronda-identidad-del-arranque-nul-systemd-y-paritysh-2026-12-15)); sin AWS, no mergeada ni aceptada.
 
 ## 1. Qué se entregó
 
@@ -393,6 +395,122 @@ Son artefactos y equipos distintos: cada resultado vale solo para el suyo, y un 
 
 **Limpieza.** La sesión terminó con salida 0. Lecturas independientes de AWS en las dos regiones lo confirmaron: instancia `terminated`, ningún volumen, solicitud Spot cancelada, los dos stacks de la sesión en `DELETE_COMPLETE`, sin schedules, clave de API de la corrida borrada de SSM y stacks base en `g6e.xlarge`. Quedan los registros de cada corrida en SSM, que impiden repetir un id. También quedan, de las corridas del 2026-11-25 y del 2026-12-02, seis claves de API sin servidor; no se tocaron.
 
+### 2.21 Modificación posterior al cierre: credencial de la guardia y `EnableIdleGuard` (2026-12-15)
+
+**Encargo.** Modificación puntual aprobada por el usuario después del cierre de A09 (D-A09-16), rama `fix/inference-idle-guard-security-and-configuration` desde `main` en `d386010`. No reabre A09: modelo, cuantización, runtime, perfiles, umbrales, resultados, controlador, buscador y validación no cambian; tampoco el paquete del motor (`src/`, versión `0.8.0rc1`, esquema, dependencias). Evidencia anterior (§2.1 a §2.20) sin cambios.
+
+**1. Credencial en los argumentos de curl (E-A09-67).** `idle-guard.sh` construía el header con `curl -H "Authorization: Bearer $(head -n1 "$KEY_FILE")"`: la clave quedaba en el argv de curl, legible en `/proc/<pid>/cmdline` y con `ps` mientras corría, y en el paquete embebido en `cloudformation.yaml`. Se acreditó antes de corregir, con una clave sintética aleatoria que no se imprime: sobre el script de `d386010` (repositorio y copia embebida), 20 de las nuevas pruebas fallaron (macOS, curl 8.7.1): la clave estaba en el argv registrado de curl, en la traza de `bash -x`, y un CR dentro de la clave agregó un header `X-Injected`. La prueba `test_harness_detects_the_previous_implementation_exposing_the_key` conserva la línea anterior y comprueba que el arnés la detecta (argv registrado y, en Linux, `/proc`). Corrección: `read` y `printf` (builtins) y `curl -fsS -m 5 -H @-`; una clave vacía o con caracteres de control no se envía (métricas sin leer, aviso sin el valor); `xtrace` y `allexport` apagados dentro de la sustitución. Se conservan el límite de 5 s, el no seguimiento de redirecciones, el `|| true` de la lectura y todo el cálculo de inactividad, el estado y el apagado.
+
+**2. `EnableIdleGuard` (D-A09-16, E-A09-68).** Parámetro `String`, `["true", "false"]`, predeterminado `"true"`; `GuardIdleMinutes` sigue en 120, 90 y 1440. La plantilla pasa `--enable-idle-guard ${EnableIdleGuard}` a `bootstrap.sh` (predeterminado `true`; otro valor, rechazado con los argumentos, antes de cambiar nada), que habilita y reinicia el servidor y después llama a `server/configure-idle-guard.sh`. Con `false`: unidades instaladas, timer deshabilitado y detenido, servicio *oneshot* detenido; nada lo vuelve a arrancar en un reinicio. Ningún otro recurso de la plantilla depende del parámetro (watchdog, Spot, comportamiento de apagado, volúmenes, IAM).
+
+**Tamaño del *user data*** (`build_template.py --report`):
+
+| | `d386010` | tras la corrección de la credencial | final |
+|---|---|---|---|
+| `bundle_b64_bytes` | 14 864 | 15 020 | 15 500 |
+| `user_data_worst_case_bytes` (límite 16 384) | 15 465 (margen 919) | 15 621 (763) | **16 127 (257)** |
+| `template_bytes` | 27 496 | 27 652 | 29 082 |
+
+Para caber, la documentación nueva va en las cabeceras de los scripts (el generador no las embebe) y los mensajes embebidos son cortos. No se quitó ninguna verificación ni se tocó el límite. Dos generaciones seguidas dan el mismo archivo (SHA-256 `6660719f…4ede28`); `--check` al día. Una prueba compara cada archivo del paquete embebido con su fuente transformada por el generador, y las pruebas de la guardia y de la configuración ejecutan también la copia embebida.
+
+**Evidencia** (S: simulada; ninguna prueba usa AWS, GPU, root ni un apagado real):
+
+| Ambiente | Comando | Resultado |
+|---|---|---|
+| macOS (Apple M1, bash 3.2.57, curl 8.7.1, uv) | pruebas nuevas de la guardia sobre el script de `d386010`, antes de corregir | 20 fallidas, 29 aprobadas: exposición acreditada (argv, traza, header inyectado) |
+| macOS | `cd deploy/inference/controller && uv run pytest -q -rs` (árbol final) | **480 aprobadas**, 3 omitidas (necesitan Linux: `/proc/uptime` y dos con `systemctl --root`), 0 fallos |
+| macOS, línea base | la misma suite sobre una copia de `d386010` (`git archive`, sin repositorio) | 340 aprobadas, 1 omitida, 1 fallo ajeno: `checkout.commit` vacío porque la copia no es un repositorio git |
+| Linux local (Docker `ubuntu:24.04`, aarch64; bash 5.2.21, curl 8.5.0, systemd 255, Python 3.12.3) | `tests/test_idle_guard.py`, `tests/test_idle_guard_config.py` y `test_idle_guard_dry_run`, con muestreo de `/proc` y `systemctl --root` reales | **142 aprobadas**, sin omisiones |
+| Linux local (Docker `python:3.13-bookworm`, aarch64; bash 5.2.15, curl 7.88.1, Python 3.13.18) | suite completa del controlador (copia del árbol en un repositorio git temporal) | **481 aprobadas**, 2 omitidas (sin `systemctl` en la imagen; cubiertas en Ubuntu) |
+| macOS | ruff, formato, mypy del controlador y de la raíz; ShellCheck `-S warning` de `deploy/inference`; `build_template.py --check`; `check` de la validación y del buscador sin credenciales; `tests/test_a09_aws_validation_local.py`; enlaces | sin hallazgos; `bad 0` |
+
+**Hallazgo preexistente, no corregido (Q-A09-12).** El `BOOT` de la guardia oscila ±1 s: en Ubuntu 24.04 (Docker), 604 de 2000 muestras de la fórmula dieron el otro valor y 92 de 300 ejecuciones reales de la guardia, con contadores quietos, cambiaron `last_boot`; cada cambio con métricas legibles cuenta como actividad. Probablemente impide que la guardia apague un servidor sano e inactivo. Queda abierto para decisión del usuario.
+
+**No verificado / pendiente.** Nada se ejecutó en AWS: ni `validate-template`, ni un stack, ni un arranque con `EnableIdleGuard=false` o `true`, ni la persistencia real tras un reinicio de EC2, ni un cambio del parámetro en un stack existente (actualizar el *user data* detiene y arranca la instancia y no reconfigura el host; documentado, no probado). El YAML se analizó solo localmente, lo que no prueba que CloudFormation acepte la plantilla. Los contenedores fueron `aarch64`; el host real es `x86_64`. GitHub Actions no ejecuta las pruebas del controlador. Los artefactos ya construidos de la candidata `0.8.0rc1` (paquete de despliegue incluido) no contienen este cambio; no se reconstruyeron.
+
+### 2.22 Segunda ronda: identidad del arranque, NUL, systemd y `parity.sh` (2026-12-15)
+
+**Encargo.** Tras su revisión independiente de la §2.21, el usuario autorizó en la misma rama cuatro correcciones acotadas (decisiones, rev. 24): Q-A09-12, claves con NUL, la verificación de systemd al deshabilitar y la clave de `bench/parity.sh`. Los límites de inactividad (120/90/1440), `EnableIdleGuard`, el controlador, la validación, el benchmark externo, el modelo, los hashes, el runtime y los resultados históricos no cambian; `src/`, `pyproject.toml` y `uv.lock` siguen idénticos a `d386010`. Evidencia anterior (§2.1 a §2.21) sin cambios.
+
+**1. Identidad del arranque (Q-A09-12, E-A09-69).** Causa: `BOOT=$(( $(date +%s) - $(cut -d. -f1 /proc/uptime) ))` resta dos valores truncados a segundos; según la fracción del instante, el resultado alterna entre dos segundos dentro del mismo arranque. La guardia tomaba cada cambio por un reinicio, reiniciaba el estado y, con métricas legibles, contaba la ejecución como actividad. Corrección: la identidad es el `boot_id` del kernel (`/proc/sys/kernel/random/boot_id`) y el instante es `btime` de `/proc/stat`, ambos validados antes de usarlos; ya no se lee `/proc/uptime`. `btime` sola no alcanza porque se mueve si el reloj de pared salta (NTP); un salto así no reinicia nada. Un estado de la versión anterior (sin `last_boot_id`) se reinicia contando desde ahora, lo que solo puede retrasar un apagado. Si una de las fuentes falta o es inválida, la guardia sale con 1 antes de leer métricas, sin tocar el estado ni apagar; con systemd 255 real, el timer siguió disparando el servicio fallido (4 ejecuciones en 14 s con un intervalo de prueba de 3 s). No se agregó ninguna tolerancia.
+
+Pruebas deterministas, con reloj controlado y sin apagado real (`CCE_GUARD_DRY_RUN=1` y un `systemctl` que solo registra):
+
+- *Reproducción*: `LEGACY_GUARD`, la guardia de `d386010`, con la misma alternancia de un segundo que se midió en Linux, registra dos arranques distintos y nunca pasa de 0 min de inactividad en 150 min sin tráfico.
+- *Misma línea de tiempo con la guardia corregida*: una sola identidad; inactividad de 0, 5, 10… 150 min; apaga desde los 120.
+- *Bordes del límite*: 119 min 59 s, sin apagado; 120 min, apagado; 125 min, apagado.
+- *Sin métricas*: la cuenta empieza en `btime`.
+- *Actividad*: contadores que cambian o una solicitud en curso reinician la cuenta; `/health` no la toca (solo se mueven otras líneas).
+- *Reinicio real*: un `boot_id` nuevo reinicia el estado, con métricas y sin ellas.
+- *Salto del reloj*: con el mismo `boot_id`, no es un reinicio.
+- *Estado de la versión anterior*: no adelanta ningún apagado.
+- *Fuentes inválidas* (12 casos): falta el archivo, falta `btime`, `btime` vacío, con texto, negativo, repetido o con `$(…)`, y un `boot_id` faltante, vacío, mal formado, en mayúsculas o demasiado largo. En todos: salida 1, estado intacto, ninguna solicitud y ningún `poweroff`.
+
+**2. Clave con NUL (E-A09-70).** `read` de bash descarta los NUL, de modo que `clave\0X-Injected: 1` llegaba como otra clave de aspecto válido. La prueba anterior lo admitía con una excepción. Ahora la guardia y `parity.sh` detectan un NUL en cualquier posición del archivo con `read -r -d ''` (builtin, sin procesos ni temporales) y no hacen la solicitud. La prueba no tiene excepción: seis variantes con NUL y las cuatro de caracteres de control exigen ninguna solicitud HTTP y ningún curl.
+
+**3. Verificación de systemd (E-A09-71).** Con `false`, la condición anterior (`if is-enabled || is-active || is-active; then falla`) tomaba cualquier código distinto de cero como confirmación. Un error de comunicación con systemd, una consulta fallida o un estado `activating`/`deactivating` pasaban por «guardia desactivada». Ahora se compara el estado impreso con el exigido y se informa en stderr el valor visto. `failed` cuenta como «no en marcha»: con systemd 255 real, tras `systemctl stop`, el servicio de una ejecución fallida sigue en `failed`; sin aceptarlo, la configuración fallaría en ese caso.
+
+**4. `bench/parity.sh` (E-A09-72).** La clave iba en el argv de `curl` hacia `/v1/models` y `LOCAL_LLM_API_KEY` se exportaba a todos los procesos del script. En el paquete externo solo `benchmark.py ejecutar` lee esa variable (para enviar el header); `proxy_esquema.py` reenvía `Authorization` y `evaluar` no la usa. Se comprobó con una búsqueda de texto en el código del ZIP, sin ejecutarlo ni modificarlo. Ahora `curl -H @-` recibe la clave por la entrada estándar y solo ese proceso recibe la variable. Un archivo de clave vacío, con caracteres de control o con NUL se rechaza con salida 2 antes de cualquier solicitud; un CRLF final se quita (antes rompía el header). Hashes, parámetros y criterios sin cambios.
+
+**5. *User data* (E-A09-73).** El paquete ya no lleva las líneas que son solo comentario (salvo `# shellcheck` y el contenido de *here-documents*). Una prueba compara cada línea de código de cada script con su fuente, rechaza una línea quitada dentro de comillas y pasa `bash -n` por cada script embebido.
+
+| | `d386010` | §2.21 | final |
+|---|---|---|---|
+| `bundle_b64_bytes` | 14 864 | 15 500 | 15 344 |
+| `user_data_worst_case_bytes` (límite 16 384) | 15 465 (margen 919) | 16 127 (257) | **15 971 (413)** |
+| `template_bytes` | 27 496 | 29 082 | 28 926 |
+
+Dos generaciones seguidas dan el mismo archivo (SHA-256 `797ca92e…0b065ffc44`); `--check` al día; el paquete embebido coincide con las fuentes transformadas.
+
+**Evidencia** (S: simulada; ninguna prueba usa AWS, GPU, root del host ni un apagado real; clave sintética aleatoria, nunca impresa):
+
+| Ambiente | Comando | Resultado |
+|---|---|---|
+| macOS (Apple M1, bash 3.2.57, curl 8.7.1, uv) | pruebas nuevas sobre el código de `a191d3b` (copia con `git archive`), antes de corregir | **107 fallidas**: 10 de NUL (cinco de las seis variantes, en las dos copias), 42 de la identidad del arranque, 4 por el campo nuevo del estado (`last_boot_id`), 38 de systemd (30 de consultas fallidas con `false`, 4 de `activating`/`deactivating` tomados por apagado, 4 de `masked` con salida 0 aceptado con `true`) y 13 de `parity.sh` (clave en el argv de curl; con CRLF ni siquiera autenticaba). La reproducción de Q-A09-12 usa la fórmula anterior y pasa en ambos árboles |
+| macOS | `cd deploy/inference/controller && uv run pytest -q -rs` (árbol final) | **611 aprobadas**, 5 omitidas (necesitan Linux: `/proc` real en tres, `systemctl --root` en dos; cubiertas en Ubuntu), 0 fallos |
+| Linux local (Docker `ubuntu:24.04`, aarch64; bash 5.2.21, curl 8.5.0, systemd 255, Python 3.12.3) | guardia, configuración, `parity.sh` y `test_idle_guard_dry_run`, con `/proc` real | **275 aprobadas**, sin omisiones (sobre `git archive HEAD` y antes sobre el árbol de trabajo) |
+| Linux local (Docker `ubuntu:24.04`), `/proc` y reloj reales, 300 ejecuciones seguidas con contadores quietos | fórmula anterior frente a la corregida | Anterior: el arranque registrado cambió en 8 de 300 ejecuciones y 4 contaron como actividad (en otra corrida, 5 y 3; en la §2.21, 92 de 300: la frecuencia depende de la fracción de segundo del arranque). Corregida: 0 cambios y 0 actividades, un solo `boot_id`. La prueba `test_real_proc_gives_one_identity_over_many_runs` repite este control con la guardia corregida dentro de la suite |
+| Linux local (Docker `ubuntu:24.04` con systemd 255 como PID 1, contenedor desechable) | `configure-idle-guard.sh` real; el `ExecStart` de la guardia es un stub | `true`, `true`, `false`, `false`, `true`: todos con salida 0 y el estado pedido (`enabled/active` o `disabled/inactive`); `false` tras una ejecución fallida: servicio `failed`, aceptado; sin el socket de systemd: salida 1; timer con un servicio que falla: sigue disparando |
+| Linux local (Docker `python:3.13-bookworm`, aarch64) | suite completa del controlador | **614 aprobadas**, 2 omitidas (sin `systemctl` en la imagen; cubiertas en Ubuntu); `git archive HEAD` en un repositorio git temporal |
+| macOS | ruff, formato y mypy del controlador y de la raíz; ShellCheck `-S warning` de `deploy/inference`; `build_template.py` (`--check`, `--report`); `git diff --check`; enlaces | sin hallazgos |
+
+**No verificado / pendiente.** Lo mismo que en la §2.21: nada se ejecutó en AWS. En particular, no se verificó en EC2 real (`x86_64`, AMI objetivo) que `btime` y el `boot_id` se comporten igual tras un *stop/start* de la instancia; los contenedores comparten el kernel de la VM de Docker. `parity.sh` no se ejecutó contra el ZIP real ni contra un servidor real.
+
+### 2.23 Credencial con un entorno inicial no confiable (2026-12-15)
+
+**Encargo.** Corrección puntual autorizada por el usuario tras su revisión de los ocho commits hasta `4ef0a60` (decisiones, rev. 25, E-A09-74). El usuario reprodujo el defecto con valores sintéticos.
+
+**Causa.** Bash conserva el atributo de exportación de un nombre exportado cuando se le asigna otro valor, incluso si se declara `local`. Efectos:
+- `idle-guard.sh`: con `key` exportada por el entorno, la clave llegaba al entorno de curl.
+- `parity.sh`: con `KEY` exportada, llegaba al entorno de 16 procesos.
+- `parity.sh` con `bash -a`: exportaba la clave.
+- `parity.sh` con `bash -x`: escribía la clave en stderr.
+
+**Corrección.** `read_metrics` hace `export -n key nul` después de `set +xa` y antes de leer la clave. `parity.sh` empieza con `set +xa` y `unset KEY whole LOCAL_LLM_API_KEY`. La entrega a curl por la entrada estándar y a `benchmark.py ejecutar` por asignación no cambia; tampoco la lógica de inactividad, systemd, autenticación, benchmark ni plantilla.
+
+**Pruebas.** Scripts reales con una clave sintética que nunca se imprime, en cuatro variantes:
+- entorno con `key`/`nul` (guardia) o `KEY`/`whole`/`LOCAL_LLM_API_KEY` (paridad) exportadas de antemano;
+- `bash -x`;
+- `bash -a`;
+- `bash -x -a` combinado con las variables exportadas.
+
+En cada variante se exige:
+- la clave no aparece en ningún argv ni en stdout o stderr;
+- ningún proceso recibe la clave en su entorno salvo `benchmark.py ejecutar`;
+- la autenticación funciona.
+
+Sobre el código de `4ef0a60` fallaron 8 de los 12 casos: los cuatro con variables exportadas de la guardia (repositorio y copia embebida) y los cuatro de `parity.sh`. Con la corrección pasan los 12.
+
+**Tamaño.** `bundle_b64_bytes` 15 352; *user data* en el peor caso **15 979 de 16 384** (margen 405); plantilla 28 934 bytes. Dos generaciones dan el mismo SHA-256 (`27580106…ccdf3fc3`); `--check` al día.
+
+| Ambiente | Comando | Resultado |
+|---|---|---|
+| macOS | `test_idle_guard.py`, `test_idle_guard_config.py`, `test_parity_key.py`, `test_model_selection.py`, `test_scripts.py` | **307 aprobadas**, 5 omitidas (necesitan Linux; cubiertas abajo), 0 fallos |
+| Linux local (Docker `ubuntu:24.04`, con muestreo de `/proc`) | guardia, configuración, `parity.sh`, selección de modelo y `test_idle_guard_dry_run` | **304 aprobadas**, sin omisiones |
+| macOS | ShellCheck `-S warning`, ruff, formato y mypy del controlador, `build_template.py --check`, `git diff --check` | sin hallazgos |
+
+Sin AWS.
+
 ## 3. Trazabilidad AC-A09-1
 
 | AC | Prueba / evidencia | Nivel | Resultado |
@@ -413,7 +531,7 @@ Son artefactos y equipos distintos: cada resultado vale solo para el suyo, y un 
 | 14 | `test_input_over_the_admitted_context_is_rejected_explicitly`, `test_work_beyond_capacity_waits_durably_in_the_queue`, `test_two_slots_admit_two_in_flight` | S | cumplido; límites reales en G (§2.19) |
 | 15 | `validate-template` (también la plantilla regenerada para `g6e.xlarge` + Q8_0, 2026-11-20: válida, `CAPABILITY_IAM`, `InstanceType` = `g6e.xlarge`, `WeightsVolumeGiB` = 40); `test_cloudformation_template_is_generated_from_the_sources`; `test_template_selects_g6e_and_q8_0_with_a_volume_that_fits_it` | A, S | cumplido; stacks reales creados y borrados en G (§2.17 a §2.19) |
 | 16 | `onprem/install.sh` revisado con shellcheck; mismo runtime/unidad; Q4_K_M por defecto: `test_existing_on_premise_q4_k_m_installation_keeps_working`, `test_on_premise_installer_defaults_to_q4_k_m_without_aws`, ciclo CLI `onprem-legacy-q4km` | D, S | cumplido en S; **pendiente** en hardware |
-| 17 | `test_idle_guard_dry_run` | S (Linux) | cumplido en Linux; omitida en macOS |
+| 17 | `test_idle_guard_dry_run` | S (Linux) | cumplido en Linux; omitida en macOS. Desde §2.21, además `test_idle_guard.py` (script real, credencial) y `test_idle_guard_config.py` (`EnableIdleGuard`), en macOS y Linux; desde §2.22, identidad del arranque con reloj controlado (Q-A09-12) y 300 ejecuciones con `/proc` real en Linux |
 | 18 | herramientas probadas contra el servidor falso; memoria en el host: `test_measure.py`; alias servido: `test_measurements_require_the_served_alias` | S | medido en G en `g6e.2xlarge` (§2.19), salvo el arranque desde `stopped`: fuera del alcance del cierre (D-A09-13), no aprobado |
 | 19 | §2.19 (canario y trabajo estructurado), §2.20 (paridad) | G | cumplido: el camino funciona; la calidad se informa aparte |
 | 20 | contrato §4.1–§4.2; API de precios | D, A | cumplido |
@@ -520,12 +638,12 @@ No se ejecutaron `pytest -m dist` ni las validaciones Linux en Docker del motor 
 
 - La evidencia en GPU es de `g6e.2xlarge` Spot (§2.19, §2.20). `g6e.xlarge` tiene la misma GPU, pero la mitad de RAM (32 GiB) y no completó la validación. El perfil `candidate-32k-2slot` no se midió.
 - La calidad de Q8_0 con el adaptador del motor no alcanzó tres umbrales de A09-2; inglés, DOCX y PDF no se midieron.
-- Los scripts empaquetados en el *user data* no llevan su cabecera de documentación (límite de 16 KiB); la documentación está en el repositorio. El manifiesto del host contiene solo el modelo del destino AWS.
+- Los scripts empaquetados en el *user data* no llevan su cabecera de documentación ni sus líneas de comentario (límite de 16 KiB); la documentación está en el repositorio. El manifiesto del host contiene solo el modelo del destino AWS.
 - On-premise necesita ahora `python3` en el host (la verificación previa al arranque lee el manifiesto).
 - `bootstrap.sh` y la plantilla se ejecutaron completos en AWS (§2.19). `onprem/install.sh` solo se validó estáticamente y en contenedores; no se ejecutó completo en un host real.
 - El estado del controlador y el ejecutor de prueba comparten un SQLite local; B01 debe ofrecer la misma serialización entre la decisión de apagado y el despacho.
 - La paridad depende del ZIP externo y sus datos de evaluación (fuera de Git).
-- El paquete del host en el *user data* ocupa 15 204 bytes en base64 (límite de EC2: 16 384 bytes con el envoltorio); queda poco margen para agregar archivos al paquete.
+- El paquete del host en el *user data* ocupa 15 352 bytes en base64 (desde §2.23; 15 344 en §2.22; 15 500 en §2.21; antes, 15 204 y luego 14 864): el peor caso del *user data* es 15 979 de 16 384 bytes con el envoltorio. Quedan 405 bytes para agregar algo al paquete.
 - El perfil original se restituye en `server.env` sin reiniciar el servidor (`--no-restart`): rige desde el próximo arranque; hasta la parada, el proceso en marcha conserva el último perfil medido. Si la limpieza no logra detener la instancia (salida 4), puede quedar encendida con ese perfil en memoria.
 - `gpu-validation.py` detiene el controlador durante la campaña de perfiles para que no apague por inactividad bajo las mediciones (que no pasan por la cola); en ese tramo la parada la garantiza el propio script. El autoapagado real a los 60 min no se mide en la L4: se prueba con reloj controlado (AC-A09-1-10).
 - Si la máquina del operador se apaga o pierde la red durante la corrida, la limpieza del proceso no puede ejecutarse; quedan como respaldo el schedule de parada creado con la instancia, la guardia de inactividad de la instancia (120 min) y `a09-aws-validation cleanup` al volver.
