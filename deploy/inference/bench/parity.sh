@@ -17,8 +17,12 @@
 # header on its standard input (--header @-, written by the printf builtin), never in its arguments, and only
 # `benchmark.py ejecutar`, the one process of the package that reads LOCAL_LLM_API_KEY (to send the header itself;
 # the proxy forwards it), gets that variable in its environment. A key file with an empty first line, a control
-# character or a NUL byte is rejected before any request.
+# character or a NUL byte is rejected before any request. None of this depends on a clean starting shell: xtrace and
+# allexport are turned off first (also under bash -x / -a or SHELLOPTS), and KEY, whole and LOCAL_LLM_API_KEY are unset
+# so that no export attribute inherited from the caller survives (bash keeps it on reassignment, even on a local).
 set -euo pipefail
+set +xa
+unset KEY whole LOCAL_LLM_API_KEY
 
 PKG=""; BASE=""; KEY_FILE=""; OUT=""; REPS=3; PORT=18767; MODEL=""; ARTIFACT=""
 while [ $# -gt 0 ]; do

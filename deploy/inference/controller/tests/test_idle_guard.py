@@ -24,6 +24,7 @@ from guard_harness import (
     RecordingServer,
     argv_calls,
     files_under,
+    processes,
     run_guard,
     synthetic_key,
 )
@@ -170,6 +171,47 @@ def test_shell_tracing_and_allexport_do_not_reveal_the_key(tmp_path: Path, guard
     assert not in_env, "key exported to a child process"
     assert leaks(tmp_path, key, run, allow=(key_file,)) == []
     assert not run.proc_hits
+
+
+# Variables the environment may already export: bash keeps the export attribute of such a name when the guard assigns
+# the key to it, even as a function's local. Placeholders only; the key comes from the key file.
+GUARD_TAINTED = {"key": "inherited", "nul": "inherited"}
+
+
+@pytest.mark.parametrize(
+    ("bash_args", "tainted"),
+    [
+        pytest.param((), True, id="exported-names"),
+        pytest.param(("-x",), False, id="xtrace"),
+        pytest.param(("-a",), False, id="allexport"),
+        pytest.param(("-x", "-a"), True, id="xtrace-allexport-exported-names"),
+    ],
+)
+def test_the_key_stays_private_whatever_the_starting_shell(
+    tmp_path: Path, guard: Path, key: str, key_file: Path, bash_args: tuple[str, ...], tainted: bool
+):
+    server = RecordingServer(key, delay_s=0.2)
+    try:
+        run = run_guard(
+            guard,
+            tmp_path,
+            key_file=key_file,
+            url=server.url,
+            bash_args=bash_args,
+            extra_env=dict(GUARD_TAINTED) if tainted else None,
+            sample=True,
+            secret=key,
+        )
+    finally:
+        server.stop()
+    assert run.rc == 0 and len(server.requests) == 1 and server.requests[0]["auth_ok"]
+    procs = processes(tmp_path / "logs")
+    in_argv = any(key in " ".join(argv) for argv, _ in procs)
+    in_env = [argv[0] for argv, env in procs if key.encode() in env]
+    assert not in_argv, "key in a process argument"
+    assert in_env == [], f"key in the environment of {in_env}"
+    assert not run.proc_hits, f"key seen in /proc: {sorted(run.proc_hits)}"
+    assert leaks(tmp_path, key, run, allow=(key_file,)) == []
 
 
 def test_a_crlf_key_file_still_authenticates(tmp_path: Path, guard: Path, key: str):

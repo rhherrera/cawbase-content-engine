@@ -135,13 +135,22 @@ def free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def run_parity(tmp: Path, key_file: Path, base: str, secret: str) -> GuardRun:
+def run_parity(
+    tmp: Path,
+    key_file: Path,
+    base: str,
+    secret: str,
+    *,
+    bash_args: tuple[str, ...] = (),
+    extra_env: dict[str, str] | None = None,
+) -> GuardRun:
     """Assert through GuardRun's rc, out(), err(), contains(): a failure never prints parity.sh's output."""
     bindir, logdir = tmp / "shims", tmp / "logs"
     make_shims(bindir, logdir, NAMES, {"shasum": SHA_SHIM, "sha256sum": SHA_SHIM})
     out = tmp / "out"
     env = {"PATH": f"{bindir}:{os.environ['PATH']}", "HOME": str(tmp), "LANG": "C.UTF-8", "TMPDIR": str(tmp)}
-    cmd = ["bash", str(PARITY), "--pkg", str(package(tmp)), "--base-url", base, "--key-file", str(key_file)]
+    env.update(extra_env or {})
+    cmd = ["bash", *bash_args, str(PARITY), "--pkg", str(package(tmp)), "--base-url", base, "--key-file", str(key_file)]
     cmd += ["--model", MODEL, "--out", str(out), "--reps", "1"]
     # PORT of the proxy is fixed in parity.sh (18767): the stand-in proxy binds it on 127.0.0.1 for this run only
     if ProcSampler.available():
@@ -174,6 +183,10 @@ def test_parity_authenticates_without_the_key_in_any_argv(tmp_path: Path, key: s
     finally:
         server.stop()
     assert run.rc == 0, "parity.sh failed"
+    only_benchmark_gets_the_key(tmp_path, run, server, key)
+
+
+def only_benchmark_gets_the_key(tmp_path: Path, run: GuardRun, server: Server, key: str) -> None:
     # authenticated for real: the model list (curl) and the run (benchmark.py through the proxy)
     paths = [(r["path"], r["auth_ok"]) for r in server.requests]
     assert paths == [("/v1/models", True), ("/v1/chat/completions", True)]
@@ -197,6 +210,38 @@ def test_parity_authenticates_without_the_key_in_any_argv(tmp_path: Path, key: s
     assert run.contains(key) == []
     written = [p for p in files_under(tmp_path / "out") if key.encode() in p.read_bytes()]
     assert written == []
+
+
+# Variables a caller may have exported before parity.sh runs: an exported name keeps its export attribute when the
+# script assigns the key to it (also as a function's local), so without care the key would reach every child process.
+# The values are placeholders; the key itself only comes from the key file.
+TAINTED = {"KEY": "inherited", "whole": "inherited", "LOCAL_LLM_API_KEY": "inherited-placeholder"}
+
+
+@pytest.mark.parametrize(
+    ("bash_args", "tainted"),
+    [
+        pytest.param((), True, id="exported-names"),
+        pytest.param(("-x",), False, id="xtrace"),
+        pytest.param(("-a",), False, id="allexport"),
+        pytest.param(("-x", "-a"), True, id="xtrace-allexport-exported-names"),
+    ],
+)
+def test_parity_keeps_the_key_whatever_the_starting_shell(
+    tmp_path: Path, key: str, bash_args: tuple[str, ...], tainted: bool
+):
+    key_file = write_key(tmp_path, key.encode() + b"\n")
+    server = Server(key)
+    try:
+        run = run_parity(
+            tmp_path, key_file, server.base, key, bash_args=bash_args, extra_env=TAINTED if tainted else None
+        )
+    finally:
+        server.stop()
+    assert run.rc == 0, "parity.sh failed"
+    only_benchmark_gets_the_key(tmp_path, run, server, key)
+    if "-x" in bash_args:
+        assert run.err("+ "), "tracing was on"
 
 
 @pytest.mark.parametrize(

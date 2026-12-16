@@ -35,6 +35,9 @@ de los artefactos ya construidos de `0.8.0rc1`.
 - **Seguridad:** `bench/parity.sh` pasaba la API key en los argumentos de `curl` y la exportaba a todos sus procesos.
   Ahora `curl` la recibe por la entrada estándar y solo `benchmark.py ejecutar` recibe `LOCAL_LLM_API_KEY`. El
   benchmark externo, sus hashes y sus criterios no cambian.
+- **Seguridad:** la guardia y `bench/parity.sh` ya no dependen de un entorno inicial limpio: una variable exportada de
+  antemano con el nombre que usan para la clave, `bash -a` o `bash -x` podían llevarla al entorno de otros procesos o a
+  stderr.
 - La guardia de inactividad del host AWS casi nunca apagaba un servidor sano sin trabajo: el instante de arranque que
   calculaba (`date +%s` menos `/proc/uptime`) alternaba un segundo dentro del mismo arranque, y cada cambio se tomaba
   por un reinicio que contaba como actividad. Ahora el arranque se identifica con el `boot_id` del kernel y su

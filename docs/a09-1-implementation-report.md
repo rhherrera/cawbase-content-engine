@@ -476,6 +476,41 @@ Dos generaciones seguidas dan el mismo archivo (SHA-256 `797ca92e…0b065ffc44`)
 
 **No verificado / pendiente.** Lo mismo que en la §2.21: nada se ejecutó en AWS. En particular, no se verificó en EC2 real (`x86_64`, AMI objetivo) que `btime` y el `boot_id` se comporten igual tras un *stop/start* de la instancia; los contenedores comparten el kernel de la VM de Docker. `parity.sh` no se ejecutó contra el ZIP real ni contra un servidor real.
 
+### 2.23 Credencial con un entorno inicial no confiable (2026-12-15)
+
+**Encargo.** Corrección puntual autorizada por el usuario tras su revisión de los ocho commits hasta `4ef0a60` (decisiones, rev. 25, E-A09-74). El usuario reprodujo el defecto con valores sintéticos.
+
+**Causa.** Bash conserva el atributo de exportación de un nombre exportado cuando se le asigna otro valor, incluso si se declara `local`. Efectos:
+- `idle-guard.sh`: con `key` exportada por el entorno, la clave llegaba al entorno de curl.
+- `parity.sh`: con `KEY` exportada, llegaba al entorno de 16 procesos.
+- `parity.sh` con `bash -a`: exportaba la clave.
+- `parity.sh` con `bash -x`: escribía la clave en stderr.
+
+**Corrección.** `read_metrics` hace `export -n key nul` después de `set +xa` y antes de leer la clave. `parity.sh` empieza con `set +xa` y `unset KEY whole LOCAL_LLM_API_KEY`. La entrega a curl por la entrada estándar y a `benchmark.py ejecutar` por asignación no cambia; tampoco la lógica de inactividad, systemd, autenticación, benchmark ni plantilla.
+
+**Pruebas.** Scripts reales con una clave sintética que nunca se imprime, en cuatro variantes:
+- entorno con `key`/`nul` (guardia) o `KEY`/`whole`/`LOCAL_LLM_API_KEY` (paridad) exportadas de antemano;
+- `bash -x`;
+- `bash -a`;
+- `bash -x -a` combinado con las variables exportadas.
+
+En cada variante se exige:
+- la clave no aparece en ningún argv ni en stdout o stderr;
+- ningún proceso recibe la clave en su entorno salvo `benchmark.py ejecutar`;
+- la autenticación funciona.
+
+Sobre el código de `4ef0a60` fallaron 8 de los 12 casos: los cuatro con variables exportadas de la guardia (repositorio y copia embebida) y los cuatro de `parity.sh`. Con la corrección pasan los 12.
+
+**Tamaño.** `bundle_b64_bytes` 15 352; *user data* en el peor caso **15 979 de 16 384** (margen 405); plantilla 28 934 bytes. Dos generaciones dan el mismo SHA-256 (`27580106…ccdf3fc3`); `--check` al día.
+
+| Ambiente | Comando | Resultado |
+|---|---|---|
+| macOS | `test_idle_guard.py`, `test_idle_guard_config.py`, `test_parity_key.py`, `test_model_selection.py`, `test_scripts.py` | **307 aprobadas**, 5 omitidas (necesitan Linux; cubiertas abajo), 0 fallos |
+| Linux local (Docker `ubuntu:24.04`, con muestreo de `/proc`) | guardia, configuración, `parity.sh`, selección de modelo y `test_idle_guard_dry_run` | **304 aprobadas**, sin omisiones |
+| macOS | ShellCheck `-S warning`, ruff, formato y mypy del controlador, `build_template.py --check`, `git diff --check` | sin hallazgos |
+
+Sin AWS.
+
 ## 3. Trazabilidad AC-A09-1
 
 | AC | Prueba / evidencia | Nivel | Resultado |
@@ -608,7 +643,7 @@ No se ejecutaron `pytest -m dist` ni las validaciones Linux en Docker del motor 
 - `bootstrap.sh` y la plantilla se ejecutaron completos en AWS (§2.19). `onprem/install.sh` solo se validó estáticamente y en contenedores; no se ejecutó completo en un host real.
 - El estado del controlador y el ejecutor de prueba comparten un SQLite local; B01 debe ofrecer la misma serialización entre la decisión de apagado y el despacho.
 - La paridad depende del ZIP externo y sus datos de evaluación (fuera de Git).
-- El paquete del host en el *user data* ocupa 15 344 bytes en base64 (desde §2.22; 15 500 en §2.21; antes, 15 204 y luego 14 864): el peor caso del *user data* es 15 971 de 16 384 bytes con el envoltorio. Quedan 413 bytes para agregar algo al paquete.
+- El paquete del host en el *user data* ocupa 15 352 bytes en base64 (desde §2.23; 15 344 en §2.22; 15 500 en §2.21; antes, 15 204 y luego 14 864): el peor caso del *user data* es 15 979 de 16 384 bytes con el envoltorio. Quedan 405 bytes para agregar algo al paquete.
 - El perfil original se restituye en `server.env` sin reiniciar el servidor (`--no-restart`): rige desde el próximo arranque; hasta la parada, el proceso en marcha conserva el último perfil medido. Si la limpieza no logra detener la instancia (salida 4), puede quedar encendida con ese perfil en memoria.
 - `gpu-validation.py` detiene el controlador durante la campaña de perfiles para que no apague por inactividad bajo las mediciones (que no pasan por la cola); en ese tramo la parada la garantiza el propio script. El autoapagado real a los 60 min no se mide en la L4: se prueba con reloj controlado (AC-A09-1-10).
 - Si la máquina del operador se apaga o pierde la red durante la corrida, la limpieza del proceso no puede ejecutarse; quedan como respaldo el schedule de parada creado con la instancia, la guardia de inactividad de la instancia (120 min) y `a09-aws-validation cleanup` al volver.

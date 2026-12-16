@@ -11,7 +11,9 @@
 #
 # The API key (first line of CCE_API_KEY_FILE, without a trailing CR) reaches curl on its standard input
 # (--header @-), written by the printf builtin: it is never a process argument, an exported variable, a file or a
-# line of a shell trace (read_metrics turns off xtrace and allexport; it runs in $(...), so the change stays there).
+# line of a shell trace (read_metrics turns off xtrace and allexport; it runs in $(...), so the change stays there),
+# even if the environment already exported a variable named key or nul: bash keeps that export attribute on a local
+# of the same name, so read_metrics removes it (export -n) before reading the key.
 # A key with a control character (CR, LF, tab, ESC, DEL), which could add headers, is not sent, nor a key file with a
 # NUL byte anywhere (read drops NULs, which would silently turn it into another key; `read -d ''` detects one): the
 # metrics are then unread, as with a missing key. curl does not follow redirects (no -L) and keeps its 5 s limit.
@@ -42,6 +44,7 @@ fi
 read_metrics() {
   set +xa
   local LC_ALL=C key="" nul=""
+  export -n key nul
   IFS= read -r -d '' key 2>/dev/null < "$KEY_FILE" && nul=1
   key=""
   { IFS= read -r key || [ -n "$key" ]; } 2>/dev/null < "$KEY_FILE" || return 0
